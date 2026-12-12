@@ -1,0 +1,43 @@
+[workspace]
+resolver = "3"
+members = ["crates/gguf", "crates/gpu", "crates/engine", "crates/registry", "crates/server", "crates/cli", "crates/ui"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+# Where the source code is: `/api/version` and the desktop UI point users here
+# (AGPL-3.0 section 13). A modified version run for others should point this at
+# its own source.
+repository = "https://github.com/420noscope-exe/vkllm"
+
+[workspace.dependencies]
+gguf = { path = "crates/gguf" }
+gpu = { path = "crates/gpu" }
+engine = { path = "crates/engine" }
+registry = { path = "crates/registry" }
+server = { path = "crates/server" }
+
+anyhow = "1"
+ash = "0.38"
+clap = { version = "4", features = ["derive"] }
+fancy-regex = "0.20"
+half = "2"
+memmap2 = "0.9"
+minijinja = { version = "3", features = ["loop_controls", "serde", "json", "preserve_order"] }
+minijinja-contrib = { version = "3", features = ["pycompat", "datetime"] }
+naga = { version = "30", features = ["wgsl-in", "spv-out"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+ureq = "3"
+
+[profile.release]
+debug = 1
+codegen-units = 16
+
+# Tokenizer/dequant/test code runs on the CPU; keep it reasonably fast in debug builds.
+[profile.dev.package."*"]
+opt-level = 2
+[profile.dev]
+opt-level = 1

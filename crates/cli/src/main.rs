@@ -1,0 +1,379 @@
+//! `vkllm` command-line interface.
+
+mod progress;
+mod run;
+
+pub use run::RunArgs;
+
+use std::sync::atomic::AtomicBool;
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use registry::{ModelName, Store};
+
+#[derive(Parser)]
+#[command(name = "vkllm", version, about = "Run LLMs on any Vulkan GPU, pooled across devices")]
+struct Cli {
+    /// Model directory for this run (repeatable; the first receives downloads).
+    /// Overrides $VKLLM_MODELS and `vkllm config models`.
+    #[arg(long = "models", id = "models_dir", global = true, value_name = "DIR")]
+    models_dir: Vec<std::path::PathBuf>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// List Vulkan devices.
+    Devices {
+        /// Also show memory types and limits.
+        #[arg(short, long)]
+        verbose: bool,
+    },
+    /// Chat with a model, or complete one prompt.
+    Run(RunArgs),
+    /// Measure prompt-processing and generation speed.
+    Bench(run::BenchArgs),
+    /// Serve the Ollama-compatible API (default 127.0.0.1:11434, or $OLLAMA_HOST).
+    Serve(ServeArgs),
+    /// Remove a model.
+    Rm { models: Vec<String> },
+    /// Copy a model under a new name.
+    Cp { source: String, destination: String },
+    /// Download a model from the Ollama registry (e.g. `qwen2.5:0.5b`).
+    Pull { model: String },
+    /// List downloaded models.
+    #[command(alias = "ls")]
+    List,
+    /// Show or change saved settings (where models are stored).
+    Config {
+        #[command(subcommand)]
+        action: Option<ConfigAction>,
+    },
+    /// Show a model's GGUF metadata and tensors.
+    Inspect {
+        /// Model name or path to a .gguf file.
+        model: String,
+        /// Also print every tensor.
+        #[arg(long)]
+        tensors: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ConfigAction {
+    /// Set the model directories. The first receives downloads (an existing
+    /// Ollama store works as-is); any others are only read from.
+    Models {
+        #[arg(required_unless_present = "reset", value_name = "DIR")]
+        dirs: Vec<std::path::PathBuf>,
+        /// Go back to the default directory.
+        #[arg(long, conflicts_with = "dirs")]
+        reset: bool,
+    },
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    // Let `vkllm list | head` end quietly instead of panicking on a closed
+    // pipe. The server keeps Rust's default (ignore SIGPIPE), because a client
+    // hanging up mid-stream must not kill it.
+    #[cfg(unix)]
+    if !matches!(cli.command, Command::Serve(_)) {
+        // SAFETY: called once at start-up, before any other threads exist.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    }
+    if let Command::Config { action } = cli.command {
+        return cmd_config(action, &cli.models_dir);
+    }
+    let store = Store::open(&cli.models_dir)?;
+    match cli.command {
+        Command::Devices { verbose } => cmd_devices(verbose),
+        Command::Pull { model } => cmd_pull(&store, &model),
+        Command::Run(args) => run::cmd_run(&store, args),
+        Command::Serve(args) => cmd_serve(store, args),
+        Command::Bench(args) => run::cmd_bench(&store, args),
+        Command::Config { .. } => unreachable!(),
+        Command::Rm { models } => {
+            for m in models {
+                store.delete(&ModelName::parse(&m)?)?;
+                println!("deleted '{m}'");
+            }
+            Ok(())
+        }
+        Command::Cp { source, destination } => {
+            store.copy(&ModelName::parse(&source)?, &ModelName::parse(&destination)?)?;
+            println!("copied '{source}' to '{destination}'");
+            Ok(())
+        }
+        Command::List => cmd_list(&store),
+        Command::Inspect { model, tensors } => cmd_inspect(&store, &model, tensors),
+    }
+}
+
+#[derive(clap::Args)]
+struct ServeArgs {
+    /// Address to listen on (default: $OLLAMA_HOST, else 127.0.0.1:11434).
+    #[arg(long)]
+    host: Option<String>,
+    /// Devices to run on: indices (`0,1`), vendor or name (`nvidia`), UUID prefix, `all`, `cpu`
+    /// (default: $VKLLM_DEVICES, else the devices saved by `vkllm-ui`, else every GPU).
+    #[arg(long, short = 'g')]
+    gpu: Option<String>,
+    /// Relative share of layers per device, e.g. `3,1` (default: $VKLLM_SPLIT, else the saved split, else speed-aware placement).
+    #[arg(long, value_delimiter = ',')]
+    split: Option<Vec<f32>>,
+    /// Default context length (default: $OLLAMA_CONTEXT_LENGTH, else by VRAM: 4K under 24 GiB, 32K under 48 GiB, else 256K).
+    #[arg(long)]
+    ctx: Option<usize>,
+    /// Default prompt batch size (requests can override it with `num_batch`).
+    #[arg(long, default_value_t = 512)]
+    batch: usize,
+    /// How long idle models stay loaded (default: $OLLAMA_KEEP_ALIVE, else 5m).
+    #[arg(long)]
+    keep_alive: Option<String>,
+    /// Never put weights in system memory; fail if they don't fit in VRAM.
+    #[arg(long)]
+    no_host_memory: bool,
+    /// Enable the Vulkan validation layer.
+    #[arg(long)]
+    validate: bool,
+}
+
+/// `vkllm serve`: resolves each setting (flag, then environment, then the
+/// saved config, then the default) and runs the server until killed.
+fn cmd_serve(store: Store, a: ServeArgs) -> Result<()> {
+    // Flags win, then the environment, then the saved config (`vkllm-ui`).
+    let saved = registry::Config::load().unwrap_or_default();
+    let host = a.host.or_else(|| std::env::var("OLLAMA_HOST").ok()).or(saved.host).unwrap_or_default();
+    let addr = server::parse_host(&host);
+    let ctx = a
+        .ctx
+        .or_else(|| std::env::var("OLLAMA_CONTEXT_LENGTH").ok().and_then(|v| v.parse().ok()))
+        .or(saved.num_ctx)
+        .unwrap_or(0);
+    let ka = a.keep_alive.or_else(|| std::env::var("OLLAMA_KEEP_ALIVE").ok()).or(saved.keep_alive).unwrap_or_else(|| "5m".into());
+    let keep_alive = server::parse_duration(&ka).with_context(|| format!("invalid keep-alive {ka:?}"))?;
+    let spec = a.gpu.or_else(|| std::env::var("VKLLM_DEVICES").ok()).or(saved.devices).unwrap_or_default();
+    let instance = gpu::Instance::new(false)?;
+    let devices = engine::devices::select(&instance.devices()?, &spec)?;
+    drop(instance);
+    let split = match a.split {
+        Some(s) => Some(s),
+        None => match std::env::var("VKLLM_SPLIT") {
+            Ok(v) => Some(v.split(',').map(|x| x.trim().parse::<f32>()).collect::<Result<Vec<_>, _>>().context("VKLLM_SPLIT")?),
+            Err(_) => saved.split,
+        },
+    };
+    let cfg = server::ServerConfig {
+        devices,
+        split,
+        num_ctx: ctx,
+        num_batch: a.batch,
+        keep_alive,
+        allow_host_memory: !a.no_host_memory,
+    };
+    server::serve(&addr, store, cfg, a.validate)
+}
+
+fn cmd_pull(store: &Store, model: &str) -> Result<()> {
+    let name = ModelName::parse(model)?;
+    let mut bar = progress::PullProgress::default();
+    registry::pull(store, &name, &mut |p| bar.update(p), &AtomicBool::new(false))?;
+    bar.finish();
+    Ok(())
+}
+
+fn cmd_list(store: &Store) -> Result<()> {
+    println!("{:<40} {:<14} {:<14} {:>9}  {}", "NAME", "ARCH", "ID", "SIZE", "MODIFIED");
+    let mut unsupported = false;
+    for m in store.list()? {
+        let arch = if m.is_tensor_model() {
+            m.pipeline(store).unwrap_or_else(|| "?".into())
+        } else {
+            m.model_path(store).and_then(gguf::read_architecture).unwrap_or_else(|_| "?".into())
+        };
+        let mark = if engine::Arch::from_name(&arch).is_some() || engine::image::supported(&arch) {
+            ""
+        } else {
+            unsupported = true;
+            " *"
+        };
+        println!(
+            "{:<40} {:<14} {:<14} {:>9}  {}",
+            m.name.display(),
+            format!("{arch}{mark}"),
+            &m.digest[..12],
+            progress::human_bytes(m.size()),
+            progress::ago(m.modified)
+        );
+    }
+    if unsupported {
+        println!("* architecture not supported yet");
+    }
+    Ok(())
+}
+
+/// Resolves a model name (or a direct .gguf path) to the weights file.
+pub(crate) fn resolve_gguf(store: &Store, model: &str) -> Result<std::path::PathBuf> {
+    let p = std::path::Path::new(model);
+    if p.extension().is_some_and(|e| e == "gguf") || p.is_file() {
+        return Ok(p.to_owned());
+    }
+    let name = ModelName::parse(model)?;
+    let local = store.get(&name)?.with_context(|| format!("model {name} not found; run `vkllm pull {model}`"))?;
+    local.model_path(store)
+}
+
+fn cmd_inspect(store: &Store, model: &str, tensors: bool) -> Result<()> {
+    let path = resolve_gguf(store, model)?;
+    let f = gguf::GgufFile::open(&path)?;
+    println!("file: {} (GGUF v{})", path.display(), f.version);
+    for (k, v) in &f.metadata {
+        let shown = match v {
+            gguf::Value::Array(a) => format!("[{} items]", a.len()),
+            gguf::Value::String(s) if s.len() > 120 => format!("{:?}... ({} chars)", &s[..s.floor_char_boundary(120)], s.len()),
+            other => format!("{other:?}"),
+        };
+        println!("  {k} = {shown}");
+    }
+    let mut by_type = std::collections::BTreeMap::<&str, (usize, u64)>::new();
+    for t in &f.tensors {
+        let e = by_type.entry(t.ty.name()).or_default();
+        e.0 += 1;
+        e.1 += t.n_bytes();
+    }
+    println!("tensors: {} ({})", f.tensors.len(), progress::human_bytes(f.tensor_bytes()));
+    for (ty, (n, bytes)) in by_type {
+        println!("  {ty:<6} {n:>5} tensors  {}", progress::human_bytes(bytes));
+    }
+    if tensors {
+        for t in &f.tensors {
+            println!("  {:<40} {:<6} {:?}", t.name, t.ty.name(), t.dims);
+        }
+    }
+    Ok(())
+}
+
+/// `vkllm devices [-v]`.
+fn cmd_devices(verbose: bool) -> Result<()> {
+    let instance = gpu::Instance::new(false)?;
+    let devices = instance.devices()?;
+    println!("{:<3} {:<44} {:<10} {:<7} {:>18}  {}", "#", "NAME", "TYPE", "VENDOR", "VRAM free / total", "DRIVER");
+    for d in &devices {
+        let vram = format!(
+            "{} / {}",
+            progress::human_bytes(d.device_local_available()),
+            progress::human_bytes(d.device_local_total())
+        );
+        println!(
+            "{:<3} {:<44} {:<10} {:<7} {:>18}  {}{}",
+            d.index,
+            d.name,
+            d.device_type.name(),
+            d.vendor.name(),
+            vram,
+            d.driver,
+            d.unsupported.as_ref().map(|w| format!("  [unusable: {w}]")).unwrap_or_default()
+        );
+        if verbose {
+            println!("    uuid {}  Vulkan {}.{}.{}", d.uuid_string(), d.api_version.0, d.api_version.1, d.api_version.2);
+            println!(
+                "    subgroup {}  max workgroup {}  shared mem {} KiB  max storage range {}  max alloc {}",
+                d.subgroup_size,
+                d.max_workgroup_invocations,
+                d.max_shared_memory / 1024,
+                progress::human_bytes(d.max_storage_buffer_range),
+                progress::human_bytes(d.max_allocation_size)
+            );
+            println!(
+                "    int8 dot product: {}",
+                match d.int8_dot {
+                    (_, true) => "accelerated",
+                    (true, false) => "supported, not accelerated",
+                    _ => "not supported",
+                }
+            );
+            for (i, h) in d.heaps.iter().enumerate() {
+                println!(
+                    "    heap {i}: {} (budget {}, used {}){}",
+                    progress::human_bytes(h.size),
+                    progress::human_bytes(h.budget),
+                    progress::human_bytes(h.usage),
+                    if h.device_local { " device-local" } else { "" }
+                );
+            }
+            for (i, (flags, heap)) in d.memory_types.iter().enumerate() {
+                println!("    type {i}: heap {heap} {flags:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `vkllm config [models ...]`: applies the change, then shows what is in effect.
+fn cmd_config(action: Option<ConfigAction>, flag_dirs: &[std::path::PathBuf]) -> Result<()> {
+    let mut cfg = registry::Config::load()?;
+    match action {
+        Some(ConfigAction::Models { reset: true, .. }) => {
+            cfg.models.clear();
+            let path = cfg.save()?;
+            println!("model directories reset to the default (saved in {})", path.display());
+        }
+        Some(ConfigAction::Models { dirs, .. }) => {
+            let mut saved = Vec::new();
+            for (i, d) in dirs.iter().enumerate() {
+                let d = std::path::absolute(d).unwrap_or_else(|_| d.clone());
+                let n = registry::normalize_dir(&d);
+                if n != d {
+                    println!("using {} (the model store inside {})", n.display(), d.display());
+                }
+                if i == 0 && !n.exists() {
+                    std::fs::create_dir_all(&n).with_context(|| format!("creating {}", n.display()))?;
+                    println!("created {}", n.display());
+                } else if !n.is_dir() {
+                    anyhow::bail!("{} is not a directory", n.display());
+                }
+                hint_loose_gguf(&n);
+                saved.push(n);
+            }
+            cfg.models = saved;
+            let path = cfg.save()?;
+            println!("saved to {}", path.display());
+        }
+        None => {}
+    }
+    // Show what is in effect now.
+    let store = Store::open(flag_dirs)?;
+    println!("config file: {}", registry::Config::path().map_or("(none)".into(), |p| p.display().to_string()));
+    println!("model directories ({}):", store.origin.describe());
+    let (chosen, _) = registry::chosen_dirs(flag_dirs)?;
+    let ollama = registry::ollama_stores();
+    for (i, dir) in store.dirs().into_iter().enumerate() {
+        let n = registry::count_models(dir);
+        let role = if i > 0 {
+            if ollama.iter().any(|o| o == dir) && !chosen.iter().any(|c| c == dir) { "Ollama's, read-only" } else { "read-only" }
+        } else if store.writable() {
+            "downloads go here"
+        } else {
+            "first, but read-only here: pull, cp and rm fail; models still run"
+        };
+        println!("  {}  ({n} models, {role})", dir.display());
+    }
+    if std::env::var_os("VKLLM_MODELS").is_some() && store.origin == registry::Origin::Env {
+        println!("note: $VKLLM_MODELS is set and takes precedence over the config file");
+    }
+    Ok(())
+}
+
+/// Points out .gguf files that aren't in Ollama's layout (they can be run by path).
+fn hint_loose_gguf(dir: &std::path::Path) {
+    let ggufs = registry::loose_gguf_count(dir);
+    if ggufs > 0 {
+        println!(
+            "note: {} has {ggufs} loose .gguf file(s) but no Ollama manifests; they won't show in `vkllm list`, \
+             but `vkllm run <path\\to\\file.gguf>` runs them directly",
+            dir.display()
+        );
+    }
+}

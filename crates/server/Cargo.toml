@@ -1,0 +1,16 @@
+[package]
+name = "server"
+description = "Ollama-compatible HTTP API (native /api and OpenAI-style /v1 routes) on top of the engine."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+engine.workspace = true
+gguf.workspace = true
+registry.workspace = true
+sha2.workspace = true
+serde.workspace = true
+serde_json.workspace = true

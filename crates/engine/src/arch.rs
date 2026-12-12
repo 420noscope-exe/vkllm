@@ -1,0 +1,623 @@
+//! Model hyperparameters and supported architectures.
+
+use anyhow::{Context, Result, bail, ensure};
+use gguf::GgufFile;
+
+/// Widest attention head the kernels handle.
+pub const MAX_HEAD_DIM: usize = 512;
+
+/// A model family the forward pass knows, from GGUF `general.architecture`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arch {
+    /// LLaMA 1-3, Mistral, TinyLlama, SmolLM, ...
+    Llama,
+    /// Qwen 2 / 2.5 (q/k/v biases).
+    Qwen2,
+    /// Qwen 3 dense (per-head q/k RMS norms).
+    Qwen3,
+    /// Qwen 3 mixture of experts (Qwen3-30B-A3B, Qwen3-Coder).
+    Qwen3Moe,
+    /// OpenAI gpt-oss: mixture of experts with MXFP4 experts, attention sinks,
+    /// alternating sliding-window layers and YaRN.
+    GptOss,
+    /// Google Gemma 3 (270M to 27B): five sliding-window layers per global
+    /// one, each with its own RoPE base (linear scaling on the global layers
+    /// only), q/k norms, norms after attention and the FFN, and GELU.
+    Gemma3,
+    /// Google Gemma 4 (dense): sliding-window layers with global layers
+    /// between them that have other head shapes, keys reused as values,
+    /// norms after attention and the FFN, GELU, and a final logit softcap.
+    Gemma4,
+    /// NVIDIA Nemotron-H (`nemotron_h`, `nemotron_h_moe`): a hybrid where each
+    /// block is one of a Mamba2 mixer, attention without positional encoding,
+    /// or a ReLU² feed-forward network (a mixture of experts with a shared
+    /// expert in the MoE models), each with its own pre-norm and residual.
+    NemotronH,
+    /// Meta Llama 3.2 Vision (`mllama`): a LLaMA 3 text model with gated
+    /// cross-attention layers between its blocks that attend to the image
+    /// encoder's output (see `vision.rs`).
+    Mllama,
+}
+
+impl Arch {
+    /// The family for a GGUF architecture name (`llama`, `mistral`, `qwen2`,
+    /// `qwen3`, `qwen3moe`, `gpt-oss`, `gptoss`, `gemma3`, `gemma4`,
+    /// `nemotron_h`, `nemotron_h_moe`, `mllama`), or `None` if unsupported.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "llama" | "mistral" => Arch::Llama,
+            "qwen2" => Arch::Qwen2,
+            "qwen3" => Arch::Qwen3,
+            "qwen3moe" => Arch::Qwen3Moe,
+            "gpt-oss" | "gptoss" => Arch::GptOss,
+            "gemma3" => Arch::Gemma3,
+            "gemma4" => Arch::Gemma4,
+            "nemotron_h" | "nemotron_h_moe" => Arch::NemotronH,
+            "mllama" => Arch::Mllama,
+            _ => return None,
+        })
+    }
+}
+
+/// How the router's logits become expert weights.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Gating {
+    /// Softmax over all experts, keep the top k (renormalised if `norm`).
+    SoftmaxTopK { norm: bool },
+    /// Keep the top k logits, softmax over those.
+    TopKSoftmax,
+    /// Nemotron-H: each expert's weight is sigmoid(logit); the top k are
+    /// picked by weight plus the layer's selection bias (`exp_probs_b`), then
+    /// their unbiased weights are renormalised (if `norm`) and multiplied by `scale`.
+    Sigmoid { norm: bool, scale: f32 },
+}
+
+/// Feed-forward activation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Activation {
+    /// silu(gate) * up
+    SwiGlu,
+    /// gpt-oss: clamp, sigmoid(alpha x), (up + 1)
+    SwiGluOai { alpha: f32, limit: f32 },
+    /// gelu(gate) * up, GELU with the tanh approximation (Gemma).
+    GeGlu,
+    /// relu(up)², with no gate (Nemotron-H).
+    ReluSqr,
+}
+
+/// What a block computes. Transformer models are all [`LayerKind::Transformer`];
+/// Nemotron-H gives each block exactly one mixer; Llama 3.2 Vision has
+/// [`LayerKind::CrossAttention`] blocks between its transformer blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayerKind {
+    /// Attention, then a feed-forward network.
+    Transformer,
+    /// A Mamba2 selective state-space mixer (no KV cache: a fixed-size state).
+    Mamba,
+    /// Attention only.
+    Attention,
+    /// A feed-forward network only (dense ReLU², or a mixture of experts).
+    Ffn,
+    /// Llama 3.2 Vision: gated attention to the image's tokens (queries from
+    /// the text, keys and values from the image encoder; no self-attention,
+    /// no RoPE), then a gated feed-forward network. Tokens before the image
+    /// (and every token when there is no image) pass through unchanged.
+    CrossAttention,
+}
+
+/// Mamba2 shapes (GGUF `ssm.*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ssm {
+    /// Width of the causal convolution (`ssm.conv_kernel`).
+    pub d_conv: usize,
+    /// Inner width: heads × head width (`ssm.inner_size`).
+    pub d_inner: usize,
+    /// State size per head dimension (`ssm.state_size`).
+    pub d_state: usize,
+    /// SSM heads, each with its own time step and decay (`ssm.time_step_rank`).
+    pub n_head: usize,
+    /// Groups sharing B and C, and the groups of the gated RMS norm (`ssm.group_count`).
+    pub n_group: usize,
+}
+
+impl Ssm {
+    /// Width of each SSM head.
+    pub fn head_dim(&self) -> usize {
+        self.d_inner / self.n_head
+    }
+
+    /// Channels through the convolution: x, B and C.
+    pub fn conv_channels(&self) -> usize {
+        self.d_inner + 2 * self.n_group * self.d_state
+    }
+
+    /// Rows of `ssm_in`: z, x, B, C and the time steps.
+    pub fn d_in_proj(&self) -> usize {
+        2 * self.d_inner + 2 * self.n_group * self.d_state + self.n_head
+    }
+
+    /// Floats of convolution state per layer: the last `d_conv - 1` inputs of each channel.
+    pub fn conv_state_len(&self) -> usize {
+        (self.d_conv - 1) * self.conv_channels()
+    }
+
+    /// Floats of recurrent state per layer: `d_state` per inner dimension.
+    pub fn ssm_state_len(&self) -> usize {
+        self.d_inner * self.d_state
+    }
+}
+
+/// The attention shape of one layer. Most models use one shape throughout;
+/// Gemma 4's global layers differ from its sliding-window layers.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayerAttn {
+    /// Key/value heads.
+    pub n_head_kv: usize,
+    /// Width of each query, key and value head.
+    pub head_dim: usize,
+    /// Leading dims of each head that RoPE rotates.
+    pub n_rot: usize,
+    /// RoPE frequency base.
+    pub rope_base: f32,
+    /// Whether the file's `rope_freqs` factors apply (LLaMA 3: every layer;
+    /// Gemma 4: global layers only, for its proportional RoPE).
+    pub rope_factors: bool,
+    /// Whether the model's context-extension scaling ([`HParams::rope_scaling`])
+    /// applies (every layer, except Gemma 3's sliding-window layers).
+    pub rope_scaled: bool,
+    /// Sliding window in positions, counting the query's own (0: full attention).
+    pub window: usize,
+    /// No `attn_v`: values are the key projection, before its norm and RoPE (Gemma 4 global layers).
+    pub v_from_k: bool,
+}
+
+/// How rotary position frequencies are stretched beyond the training context.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RopeScaling {
+    /// Plain RoPE.
+    None,
+    /// Positions divided by `factor`.
+    Linear { factor: f32 },
+    /// YaRN: frequencies between the `beta_fast` and `beta_slow` correction dims
+    /// are blended from interpolated to extrapolated (weight `ext_factor`), for a
+    /// model trained at `orig_ctx` and stretched by `factor`; attention is scaled
+    /// by `attn_factor` (times YaRN's log term).
+    Yarn { factor: f32, orig_ctx: f32, beta_fast: f32, beta_slow: f32, ext_factor: f32, attn_factor: f32 },
+}
+
+/// Hyperparameters read from GGUF metadata (`{arch}.*` keys), with
+/// architecture-specific defaults filled in.
+#[derive(Debug, Clone)]
+pub struct HParams {
+    /// Model family.
+    pub arch: Arch,
+    /// `general.architecture` as written in the file.
+    pub arch_name: String,
+    /// Transformer blocks.
+    pub n_layer: usize,
+    /// Hidden size (residual stream width).
+    pub n_embd: usize,
+    /// Query heads.
+    pub n_head: usize,
+    /// Key/value heads (fewer than `n_head` with GQA/MQA).
+    pub n_head_kv: usize,
+    /// Width of each query/key head.
+    pub head_dim: usize,
+    /// Width of each value head (must equal `head_dim` for now).
+    pub head_dim_v: usize,
+    /// Feed-forward hidden size of dense layers.
+    pub n_ff: usize,
+    /// Vocabulary size (rows of the output matrix).
+    pub n_vocab: usize,
+    /// Context length the model was trained for; caps the automatic context.
+    pub n_ctx_train: usize,
+    /// Leading dims of each head that RoPE rotates (partial rotary if < `head_dim`).
+    pub n_rot: usize,
+    /// RoPE frequency base (theta).
+    pub rope_base: f32,
+    /// Linear RoPE frequency scale from the file.
+    pub rope_freq_scale: f32,
+    /// 0: adjacent pairs (LLaMA), 1: halves (NeoX).
+    pub rope_mode: u32,
+    /// Context-extension scheme.
+    pub rope_scaling: RopeScaling,
+    /// RMS norm epsilon.
+    pub rms_eps: f32,
+    /// Mixture of experts (0 experts: dense).
+    pub n_expert: usize,
+    /// Experts each token is routed to.
+    pub n_expert_used: usize,
+    /// Feed-forward hidden size of each expert.
+    pub n_ff_exp: usize,
+    /// How router logits become expert weights.
+    pub gating: Gating,
+    /// Feed-forward activation.
+    pub activation: Activation,
+    /// Sliding-window size for the layers that use one (0: none).
+    pub sliding_window: usize,
+    /// Per-layer attention shapes (see [`HParams::attn`]); `n_head_kv`,
+    /// `head_dim` and `n_rot` above are the largest of these.
+    pub layers: Vec<LayerAttn>,
+    /// Factor applied to token embeddings (Gemma 3 and 4: sqrt(n_embd)).
+    pub embd_scale: f32,
+    /// Attention logit scale; `None` for the usual 1/sqrt(head_dim) (Gemma 4: 1;
+    /// Gemma 3 27B: 1/sqrt(n_embd / n_head)).
+    pub attn_scale: Option<f32>,
+    /// Values are RMS-normalized (without weights) before caching (Gemma 4).
+    pub v_norm: bool,
+    /// Norms on the attention and FFN outputs before the residual add
+    /// (`post_attention_norm`, `post_ffw_norm`; Gemma 3 and 4), and Gemma 4's
+    /// per-layer output scale.
+    pub sandwich_norms: bool,
+    /// Final logits become `cap * tanh(logits / cap)` (0: off; Gemma 4: 30;
+    /// Gemma 3 only if its file sets `final_logit_softcapping`).
+    pub logit_softcap: f32,
+    /// What each block computes (all [`LayerKind::Transformer`] but for Nemotron-H).
+    pub kinds: Vec<LayerKind>,
+    /// Mamba2 shapes, for models with [`LayerKind::Mamba`] blocks.
+    pub ssm: Option<Ssm>,
+    /// Feed-forward width of the shared expert next to the routed ones (Nemotron-H MoE; 0: none).
+    pub n_ff_shexp: usize,
+    /// Positions each cross-attention layer's cache holds: the most image
+    /// tokens one image yields (Llama 3.2 Vision: 4 tiles of 1601; 0 without
+    /// cross-attention layers).
+    pub n_cross_ctx: usize,
+}
+
+impl HParams {
+    /// Reads the hyperparameters of `f`; fails for unsupported architectures or
+    /// missing required keys.
+    pub fn from_gguf(f: &GgufFile) -> Result<Self> {
+        let arch_name = f.architecture().context("GGUF has no general.architecture")?.to_owned();
+        let Some(arch) = Arch::from_name(&arch_name) else {
+            bail!("architecture {arch_name:?} is not supported yet (supported: llama, mistral, qwen2, qwen3, qwen3moe, gpt-oss, gemma3, gemma4, nemotron_h, nemotron_h_moe, mllama)");
+        };
+        let key = |k: &str| format!("{arch_name}.{k}");
+        let req = |k: &str| f.get_u64(&key(k)).map(|v| v as usize).with_context(|| format!("missing {}", key(k)));
+        let n_embd = req("embedding_length")?;
+        let n_layer = req("block_count")?;
+        let n_head = req("attention.head_count")?;
+        // A single value, or (Gemma 4) one per layer.
+        // Nemotron-H: no KV heads marks a block without attention.
+        let hybrid = arch == Arch::NemotronH;
+        let kv_heads: Vec<usize> = match f.get_array(&key("attention.head_count_kv")).and_then(|a| a.as_i64_vec()) {
+            Some(v) => {
+                ensure!(v.len() == n_layer && v.iter().all(|&h| h > 0 || (hybrid && h == 0)), "bad per-layer {}", key("attention.head_count_kv"));
+                v.into_iter().map(|h| h as usize).collect()
+            }
+            None => vec![f.get_u64(&key("attention.head_count_kv")).map_or(n_head, |v| v as usize); n_layer],
+        };
+        let n_head_kv = kv_heads.iter().copied().max().unwrap_or(n_head);
+        // Nemotron-H: a block with neither KV heads nor a feed-forward width is
+        // a Mamba2 mixer, one with KV heads is attention, the rest are FFNs.
+        let ff_lens: Vec<usize> = match f.get_array(&key("feed_forward_length")).and_then(|a| a.as_i64_vec()) {
+            Some(v) => {
+                ensure!(v.len() == n_layer && v.iter().all(|&n| n >= 0), "bad per-layer {}", key("feed_forward_length"));
+                v.into_iter().map(|n| n as usize).collect()
+            }
+            None => vec![req("feed_forward_length")?; n_layer],
+        };
+        // Llama 3.2 Vision lists its cross-attention layers.
+        let cross: Vec<usize> = if arch == Arch::Mllama {
+            let v = f
+                .get_array(&key("attention.cross_attention_layers"))
+                .and_then(|a| a.as_i64_vec())
+                .with_context(|| format!("missing {}", key("attention.cross_attention_layers")))?;
+            ensure!(v.iter().all(|&l| l >= 0 && (l as usize) < n_layer), "bad {}", key("attention.cross_attention_layers"));
+            v.into_iter().map(|l| l as usize).collect()
+        } else {
+            Vec::new()
+        };
+        let kinds: Vec<LayerKind> = (0..n_layer)
+            .map(|l| match (hybrid, kv_heads[l] > 0, ff_lens[l] > 0) {
+                _ if cross.contains(&l) => LayerKind::CrossAttention,
+                (false, _, _) => LayerKind::Transformer,
+                (true, true, _) => LayerKind::Attention,
+                (true, false, true) => LayerKind::Ffn,
+                (true, false, false) => LayerKind::Mamba,
+            })
+            .collect();
+        // Image tokens per image: up to `max_num_tiles` tiles of a class
+        // token plus one per patch.
+        let n_cross_ctx = if cross.is_empty() {
+            0
+        } else {
+            let image = req("vision.image_size")?;
+            let patch = req("vision.patch_size")?;
+            ensure!(patch > 0 && image % patch == 0, "unsupported vision image size {image} (patches of {patch})");
+            req("vision.max_num_tiles")? * ((image / patch).pow(2) + 1)
+        };
+        let ssm = if kinds.contains(&LayerKind::Mamba) {
+            let s = Ssm {
+                d_conv: req("ssm.conv_kernel")?,
+                d_inner: req("ssm.inner_size")?,
+                d_state: req("ssm.state_size")?,
+                n_head: req("ssm.time_step_rank")?,
+                n_group: req("ssm.group_count")?,
+            };
+            ensure!(
+                s.d_conv >= 2 && s.n_head > 0 && s.n_group > 0 && s.d_inner % s.n_head == 0 && s.d_inner % s.n_group == 0 && s.n_head % s.n_group == 0,
+                "unsupported Mamba2 shape {s:?}"
+            );
+            Some(s)
+        } else {
+            None
+        };
+        let head_dim = f.get_u64(&key("attention.key_length")).map_or(n_embd / n_head, |v| v as usize);
+        let head_dim_v = f.get_u64(&key("attention.value_length")).map_or(head_dim, |v| v as usize);
+        let n_vocab = match f.get_u64(&key("vocab_size")) {
+            Some(v) => v as usize,
+            None => f.get_array("tokenizer.ggml.tokens").map(|a| a.len()).context("unknown vocabulary size")?,
+        };
+        // Ollama's first gpt-oss conversion ("gptoss") gives the factor but not the type.
+        let default_scaling = if arch == Arch::GptOss { "yarn" } else { "none" };
+        let rope_scale_type = f.get_str(&key("rope.scaling.type")).unwrap_or(default_scaling);
+        let rope_factor = f.get_f32(&key("rope.scaling.factor")).unwrap_or(1.0);
+        let rope_freq_scale = match rope_scale_type {
+            "linear" | "yarn" if rope_factor > 0.0 => 1.0 / rope_factor,
+            _ => 1.0,
+        };
+        let rope_scaling = match rope_scale_type {
+            "linear" if rope_factor > 1.0 => RopeScaling::Linear { factor: rope_factor },
+            "yarn" if rope_factor > 1.0 => RopeScaling::Yarn {
+                factor: rope_factor,
+                orig_ctx: f.get_f32(&key("rope.scaling.original_context_length")).unwrap_or(4096.0),
+                beta_fast: f.get_f32(&key("rope.scaling.yarn_beta_fast")).unwrap_or(32.0),
+                beta_slow: f.get_f32(&key("rope.scaling.yarn_beta_slow")).unwrap_or(1.0),
+                ext_factor: f.get_f32(&key("rope.scaling.yarn_ext_factor")).filter(|v| *v >= 0.0).unwrap_or(1.0),
+                attn_factor: f.get_f32(&key("rope.scaling.attn_factor")).unwrap_or(1.0),
+            },
+            _ => RopeScaling::None,
+        };
+        let n_expert = f.get_u64(&key("expert_count")).unwrap_or(0) as usize;
+        let n_rot = f.get_u64(&key("rope.dimension_count")).map_or(head_dim, |v| v as usize);
+        let rope_base = match f.get_f32(&key("rope.freq_base")) {
+            Some(b) => b,
+            None if arch == Arch::Gemma3 => f.get_f32(&key("rope.global.freq_base")).unwrap_or(1_000_000.0),
+            None => 10000.0,
+        };
+        let sliding_window = f.get_u64(&key("attention.sliding_window")).unwrap_or(0) as usize;
+        // Gemma 4 lists which layers are windowed; gpt-oss alternates, starting
+        // windowed; Gemma 3 has a global layer after every five windowed ones
+        // (or every n-th layer for a single `sliding_window_pattern` n, as in llama.cpp).
+        let swa_pattern: Vec<bool> = match f.get_array(&key("attention.sliding_window_pattern")) {
+            Some(gguf::Array::Bool(v)) => {
+                ensure!(v.len() == n_layer, "bad {}", key("attention.sliding_window_pattern"));
+                v.clone()
+            }
+            _ => {
+                let period = match arch {
+                    Arch::GptOss => 2,
+                    Arch::Gemma3 => f.get_u64(&key("attention.sliding_window_pattern")).map_or(6, |v| v as usize),
+                    _ => 0,
+                };
+                (0..n_layer).map(|l| period > 0 && (l + 1) % period != 0).collect()
+            }
+        };
+        // Gemma 3: windowed layers use their own RoPE base (llama.cpp's
+        // `rope.freq_base_swa`, Ollama's first conversion `rope.local.freq_base`;
+        // 10000 when absent) without the rope scaling; the global layers use
+        // `rope.freq_base` (or Ollama's `rope.global.freq_base`).
+        let rope_base_swa = f
+            .get_f32(&key("rope.freq_base_swa"))
+            .or_else(|| f.get_f32(&key("rope.local.freq_base")))
+            .unwrap_or(10000.0);
+        let layers: Vec<LayerAttn> = (0..n_layer)
+            .map(|l| {
+                let swa = swa_pattern[l] && sliding_window > 0;
+                let shape = LayerAttn {
+                    // Blocks without attention keep the model's shape (unused).
+                    n_head_kv: if kv_heads[l] > 0 { kv_heads[l] } else { n_head_kv },
+                    head_dim,
+                    n_rot,
+                    rope_base,
+                    rope_factors: true,
+                    rope_scaled: true,
+                    window: if swa { sliding_window } else { 0 },
+                    v_from_k: false,
+                };
+                if arch == Arch::Gemma3 && swa {
+                    return LayerAttn { rope_base: rope_base_swa, rope_scaled: false, ..shape };
+                }
+                // Nemotron-H's attention has no positional encoding.
+                if hybrid {
+                    return LayerAttn { n_rot: 0, ..shape };
+                }
+                if arch != Arch::Gemma4 {
+                    return shape;
+                }
+                let has_v = f.tensor(&format!("blk.{l}.attn_v.weight")).is_some();
+                if swa {
+                    let hd = f.get_u64(&key("attention.key_length_swa")).map_or(head_dim, |v| v as usize);
+                    LayerAttn {
+                        head_dim: hd,
+                        n_rot: f.get_u64(&key("rope.dimension_count_swa")).map_or(hd, |v| v as usize),
+                        rope_base: f.get_f32(&key("rope.freq_base_swa")).unwrap_or(rope_base),
+                        rope_factors: false,
+                        v_from_k: !has_v,
+                        ..shape
+                    }
+                } else {
+                    LayerAttn { v_from_k: !has_v, ..shape }
+                }
+            })
+            .collect();
+        let gemma4 = arch == Arch::Gemma4;
+        let gemma = matches!(arch, Arch::Gemma3 | Arch::Gemma4);
+        let mut hp = HParams {
+            arch,
+            n_layer,
+            n_embd,
+            n_head,
+            n_head_kv,
+            n_ff: ff_lens.iter().copied().max().unwrap_or(0),
+            n_vocab,
+            n_ctx_train: f.get_u64(&key("context_length")).map_or(4096, |v| v as usize),
+            n_rot: layers.iter().map(|a| a.n_rot).max().unwrap_or(n_rot),
+            rope_base,
+            rope_freq_scale,
+            rope_mode: match arch {
+                Arch::Llama | Arch::Mllama => 0,
+                Arch::Qwen2 | Arch::Qwen3 | Arch::Qwen3Moe | Arch::GptOss | Arch::Gemma3 | Arch::Gemma4 | Arch::NemotronH => 1,
+            },
+            rope_scaling,
+            rms_eps: f.get_f32(&key("attention.layer_norm_rms_epsilon")).unwrap_or(1e-5),
+            n_expert,
+            n_expert_used: f.get_u64(&key("expert_used_count")).unwrap_or(0) as usize,
+            n_ff_exp: f.get_u64(&key("expert_feed_forward_length")).map_or(0, |v| v as usize),
+            gating: match arch {
+                Arch::GptOss => Gating::TopKSoftmax,
+                Arch::NemotronH => Gating::Sigmoid {
+                    norm: f.get_bool(&key("expert_weights_norm")).unwrap_or(false),
+                    scale: f.get_f32(&key("expert_weights_scale")).filter(|&s| s > 0.0).unwrap_or(1.0),
+                },
+                _ => Gating::SoftmaxTopK { norm: f.get_bool(&key("expert_weights_norm")).unwrap_or(matches!(arch, Arch::Qwen3Moe | Arch::Gemma4)) },
+            },
+            activation: match arch {
+                Arch::GptOss => Activation::SwiGluOai { alpha: 1.702, limit: 7.0 },
+                Arch::Gemma3 | Arch::Gemma4 => Activation::GeGlu,
+                Arch::NemotronH => Activation::ReluSqr,
+                _ => Activation::SwiGlu,
+            },
+            sliding_window,
+            head_dim: layers.iter().map(|a| a.head_dim).max().unwrap_or(head_dim),
+            head_dim_v: if gemma4 { layers.iter().map(|a| a.head_dim).max().unwrap_or(head_dim_v) } else { head_dim_v },
+            layers,
+            embd_scale: if gemma { (n_embd as f32).sqrt() } else { 1.0 },
+            attn_scale: match arch {
+                Arch::Gemma4 => Some(1.0),
+                // Gemma 3 27B scales by its query_pre_attn_scalar, n_embd / n_head
+                // (168), not by the head width (128); llama.cpp tells it by its 62 layers.
+                Arch::Gemma3 if n_layer == 62 => Some(1.0 / ((n_embd / n_head) as f32).sqrt()),
+                _ => None,
+            },
+            v_norm: gemma4,
+            sandwich_norms: gemma,
+            logit_softcap: if gemma { f.get_f32(&key("final_logit_softcapping")).unwrap_or(0.0).max(0.0) } else { 0.0 },
+            kinds,
+            ssm,
+            n_ff_shexp: if hybrid { f.get_u64(&key("expert_shared_feed_forward_length")).unwrap_or(0) as usize } else { 0 },
+            n_cross_ctx,
+            arch_name: arch_name.clone(),
+        };
+        if hp.n_expert > 0 {
+            if hp.n_expert_used == 0 || hp.n_expert_used > hp.n_expert || hp.n_expert_used > 16 {
+                bail!("unsupported expert configuration ({} of {})", hp.n_expert_used, hp.n_expert);
+            }
+            if hp.n_ff_exp == 0 {
+                hp.n_ff_exp = hp.n_ff;
+            }
+        }
+        if matches!(hp.arch, Arch::Qwen3Moe | Arch::GptOss) && hp.n_expert == 0 {
+            bail!("{} model has no experts", hp.arch_name);
+        }
+        if hp.arch == Arch::NemotronH {
+            ensure!(
+                f.get_u64(&key("expert_group_count")).unwrap_or(1) <= 1,
+                "Nemotron-H with grouped expert routing is not supported yet"
+            );
+            ensure!(f.get_u64(&key("moe_latent_size")).unwrap_or(0) == 0, "Nemotron-H latent MoE (Nemotron 3 Super) is not supported yet");
+            ensure!(f.get_u64(&key("nextn_predict_layers")).unwrap_or(0) == 0, "Nemotron-H multi-token prediction layers are not supported yet");
+            ensure!(hp.n_expert == 0 || hp.n_ff_shexp > 0, "Nemotron-H MoE without a shared expert is not supported yet");
+        }
+        if hp.arch == Arch::Gemma4 {
+            ensure!(f.get_u64(&key("embedding_length_per_layer_input")).unwrap_or(0) == 0, "Gemma 4 per-layer embeddings (E2B/E4B) are not supported yet");
+            ensure!(f.get_u64(&key("attention.shared_kv_layers")).unwrap_or(0) == 0, "Gemma 4 shared KV layers (E2B/E4B) are not supported yet");
+        }
+        for (l, a) in hp.layers.iter().enumerate() {
+            if hp.n_head % a.n_head_kv != 0 {
+                bail!("layer {l}: head_count ({}) is not a multiple of head_count_kv ({})", hp.n_head, a.n_head_kv);
+            }
+            if a.head_dim % 2 != 0 || a.head_dim > MAX_HEAD_DIM || a.n_rot > a.head_dim || a.n_rot % 2 != 0 {
+                bail!("layer {l}: unsupported head size {} (rotary {})", a.head_dim, a.n_rot);
+            }
+        }
+        if hp.head_dim_v != hp.head_dim {
+            bail!("unsupported head sizes {} (keys) and {} (values)", hp.head_dim, hp.head_dim_v);
+        }
+        Ok(hp)
+    }
+
+    /// Attention shape of layer `l`.
+    pub fn attn(&self, l: usize) -> &LayerAttn {
+        &self.layers[l]
+    }
+
+    /// Sliding window of layer `l` (0: full attention).
+    pub fn layer_window(&self, l: usize) -> usize {
+        self.layers[l].window
+    }
+
+    /// Per-pair rotary frequencies (angle = position * `table[i]`) and the
+    /// magnitude scale for the model's widest rotary size and base, folding in
+    /// linear/LLaMA 3/YaRN scaling exactly as ggml's rope does.
+    /// `freq_factors`: the `rope_freqs` tensor (LLaMA 3, Gemma 4).
+    pub fn rope_table(&self, freq_factors: Option<&[f32]>) -> (Vec<f32>, f32) {
+        self.rope_table_for(self.n_rot, self.rope_base, freq_factors)
+    }
+
+    /// [`HParams::rope_table`] for layer `l`'s rotary size and base (and its
+    /// frequency factors and scaling, where they apply).
+    pub fn layer_rope_table(&self, l: usize, freq_factors: Option<&[f32]>) -> (Vec<f32>, f32) {
+        let a = &self.layers[l];
+        let scaling = if a.rope_scaled { self.rope_scaling } else { RopeScaling::None };
+        self.rope_table_scaled(a.n_rot, a.rope_base, freq_factors.filter(|_| a.rope_factors), scaling)
+    }
+
+    fn rope_table_for(&self, n: usize, base: f32, freq_factors: Option<&[f32]>) -> (Vec<f32>, f32) {
+        self.rope_table_scaled(n, base, freq_factors, self.rope_scaling)
+    }
+
+    fn rope_table_scaled(&self, n: usize, base: f32, freq_factors: Option<&[f32]>, scaling: RopeScaling) -> (Vec<f32>, f32) {
+        let base = base as f64;
+        let (freq_scale, ext, attn, dims) = match scaling {
+            RopeScaling::None => (1.0f64, 0.0f64, 1.0f64, (0.0, 0.0)),
+            RopeScaling::Linear { factor } => (1.0 / factor as f64, 0.0, 1.0, (0.0, 0.0)),
+            RopeScaling::Yarn { factor, orig_ctx, beta_fast, beta_slow, ext_factor, attn_factor } => {
+                let corr = |beta: f64| n as f64 * (orig_ctx as f64 / (beta * 2.0 * std::f64::consts::PI)).ln() / (2.0 * base.ln());
+                let lo = corr(beta_fast as f64).floor().max(0.0);
+                let hi = corr(beta_slow as f64).ceil().min(n as f64 - 1.0);
+                (1.0 / factor as f64, ext_factor as f64, attn_factor as f64, (lo, hi))
+            }
+        };
+        let table = (0..n / 2)
+            .map(|i| {
+                let mut inv = base.powf(-2.0 * i as f64 / n as f64);
+                if let Some(ff) = freq_factors {
+                    inv /= ff.get(i).copied().unwrap_or(1.0) as f64;
+                }
+                let mix = if ext != 0.0 {
+                    let y = (i as f64 - dims.0) / (dims.1 - dims.0).max(0.001);
+                    (1.0 - y.clamp(0.0, 1.0)) * ext
+                } else {
+                    0.0
+                };
+                (inv * (freq_scale * (1.0 - mix) + mix)) as f32
+            })
+            .collect();
+        let mscale = if ext != 0.0 { attn * (1.0 + 0.1 * (1.0 / freq_scale).ln()) } else { attn };
+        (table, mscale as f32)
+    }
+
+    /// Whether layer `l` attends to the text (and so has a KV cache of its tokens).
+    pub fn has_attention(&self, l: usize) -> bool {
+        matches!(self.kinds[l], LayerKind::Transformer | LayerKind::Attention)
+    }
+
+    /// Whether layer `l` is a cross-attention layer (Llama 3.2 Vision), whose
+    /// cache holds the image's keys and values ([`HParams::n_cross_ctx`] positions).
+    pub fn is_cross(&self, l: usize) -> bool {
+        self.kinds[l] == LayerKind::CrossAttention
+    }
+
+    /// Whether the model keeps a recurrent state (Mamba2 blocks), which can
+    /// only move forward: such caches can't be rewound or saved aside.
+    pub fn is_recurrent(&self) -> bool {
+        self.ssm.is_some()
+    }
+
+    /// Query heads per KV head (the GQA group size) of layer `l`.
+    pub fn n_rep(&self, l: usize) -> usize {
+        self.n_head / self.layers[l].n_head_kv
+    }
+}

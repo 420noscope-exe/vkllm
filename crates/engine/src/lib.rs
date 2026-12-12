@@ -1,0 +1,22 @@
+//! LLM inference on Vulkan compute.
+
+pub mod arch;
+pub mod devices;
+pub mod generate;
+pub mod image;
+pub mod gotmpl;
+pub mod json;
+pub mod kernels;
+pub mod chat;
+pub mod model;
+pub mod output;
+pub mod prompt;
+pub mod reference;
+pub mod sampler;
+pub mod repack;
+pub mod tokenizer;
+pub mod vision;
+
+pub use arch::{Activation, Arch, Gating, HParams, RopeScaling};
+pub use model::{LoadOptions, Model, ModelInfo, ShardInfo};
+pub use gpu;

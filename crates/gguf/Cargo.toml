@@ -1,0 +1,12 @@
+[package]
+name = "gguf"
+description = "GGUF model file reader (memory-mapped, zero-copy tensor data) and ggml quantization formats."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+half.workspace = true
+memmap2.workspace = true

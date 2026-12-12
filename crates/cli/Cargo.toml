@@ -1,0 +1,24 @@
+[package]
+name = "vkllm"
+description = "Run large language models on any Vulkan GPU (AMD, Intel, NVIDIA), pooled across devices."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "vkllm"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+engine.workspace = true
+gguf.workspace = true
+gpu.workspace = true
+registry.workspace = true
+server.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

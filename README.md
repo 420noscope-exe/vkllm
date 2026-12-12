@@ -1,0 +1,734 @@
+# vkllm
+
+Run large language models on **any Vulkan GPU** (AMD, Intel, NVIDIA), and pool
+GPUs of different vendors into one model, with no CUDA, ROCm, PyTorch or
+vendor SDKs. Written in Rust on top of [ash](https://github.com/ash-rs/ash).
+It downloads models straight from Ollama's registry and serves **Ollama's HTTP
+API** (plus the OpenAI-compatible routes), so it can replace Ollama in front of
+existing clients.
+
+Status: working on Linux (AMD iGPU via RADV, lavapipe) and Windows (four
+NVIDIA GTX 10/16-series GPUs pooled). macOS is not a target.
+
+## Quick start
+
+```bash
+cargo build --release
+./target/release/vkllm devices                 # what Vulkan can see
+./target/release/vkllm pull qwen2.5:0.5b       # from registry.ollama.ai
+./target/release/vkllm run qwen2.5:0.5b        # interactive chat
+./target/release/vkllm serve                   # Ollama API on 127.0.0.1:11434
+```
+
+Build needs only Rust (1.88+). Shaders are WGSL compiled to SPIR-V by
+[naga](https://github.com/gfx-rs/wgpu/tree/trunk/naga) at build time, so no
+shader compiler or Vulkan SDK is required. At runtime you need a Vulkan 1.1+
+driver (Mesa RADV/ANV/NVK, AMD, NVIDIA or Intel drivers).
+
+## Choosing devices
+
+`vkllm devices` lists every device with its index, type, vendor, free and total
+VRAM, driver and (with `-v`) memory heaps, subgroup size and limits:
+
+```
+#   NAME                                         TYPE       VENDOR   VRAM free / total  DRIVER
+0   AMD Radeon Graphics (RADV RENOIR)            integrated AMD        2.9 GB / 3.4 GB  radv Mesa 26.1.6
+1   llvmpipe (LLVM 20.1.2, 256 bits)             cpu        Mesa       2.9 GB / 6.0 GB  llvmpipe Mesa 26.1.6
+```
+
+Every command that loads a model takes `--gpu` / `-g`:
+
+| spec | meaning |
+|---|---|
+| `auto` (default) | every usable GPU (CPU drivers like lavapipe excluded) |
+| `0`, `0,2` | device indices |
+| `nvidia`, `amd`, `intel` | every device of that vendor |
+| `4090`, `"arc a770"` | name substring |
+| `6d657361-…` | UUID prefix (stable across reboots and reordering) |
+| `cpu` | CPU Vulkan drivers (useful for testing) |
+| `all` | every GPU |
+
+With several devices the model is split by layers. The devices run one after
+another, so by default vkllm measures each one's read speed at load, moves the
+fastest last (it also holds the output matrix) and fills the fastest devices
+first, up to 85% of their free memory. Only as many devices as the model needs
+are used: a small model runs on the fastest GPU alone, with no hand-offs.
+`--split 3,1` sets the shares explicitly instead (same order as `--gpu`). For the server, `VKLLM_DEVICES` and
+`VKLLM_SPLIT` provide the same defaults:
+
+```bash
+vkllm run llama3.2:1b --gpu nvidia,amd --split 2,1
+VKLLM_DEVICES=0,1 vkllm serve
+```
+
+How pooling works: each device holds a contiguous range of layers and their KV
+cache. A step runs device 0's layers, hands the hidden state (n_tokens ×
+n_embd floats, a few KB per token) to the next device through host memory, and
+so on. No peer-to-peer or vendor interop is needed, so any mix of vendors works.
+With the default context (chosen by VRAM, like Ollama), a model whose KV
+cache wouldn't fit gets a smaller context instead (not below 4,096 tokens),
+with a note. Weights, KV cache or scratch that still don't fit in VRAM go to
+system memory (still computed on the GPU, but much slower), with a warning;
+`serve --no-host-memory` turns that off.
+
+## Commands
+
+This is a summary. Every flag, environment variable and config key, and how
+device selection, layer splitting, memory, the kernels and benchmarking work,
+is in [docs/reference.md](docs/reference.md).
+
+| command | |
+|---|---|
+| `devices [-v]` | list Vulkan devices |
+| `pull <model>` | download (`qwen2.5:0.5b`, `user/model:tag`, `hf.co/org/repo:Q4_K_M`); resumes and verifies sha256 |
+| `list` | downloaded models, with their architecture (`*` marks ones not supported yet) |
+| `run <model> [prompt]` | chat (or one prompt); `--system`, `--raw`, `--think true\|false\|low\|medium\|high`, `--temperature`, `--seed`, `-n`, `--ctx`, `-v` timings, `--profile` per-kernel GPU time (`VKLLM_DEBUG_PROMPT=1` prints the rendered prompt). Image models: `--width`, `--height`, `--steps`, `--seed`, `-o file.png` (`VKLLM_IMAGE_SYNC=1` waits for each piece of GPU work, prints the slowest per stage and names the stage that fails) |
+| `serve` | Ollama-compatible server (`--host`, `--ctx`, `--batch`, `--keep-alive`, `--gpu`, `--split`, `--no-host-memory`) |
+| `bench <model>` | prompt-processing and generation speed (best/median of `-r` runs) |
+| `inspect <model\|file.gguf> [--tensors]` | GGUF metadata and tensor types |
+| `rm`, `cp` | delete / copy models |
+| `config [models <DIR>... \| models --reset]` | show or change where models are stored |
+
+All commands accept `--models <DIR>` to use other model directories for that run.
+
+`run` and `serve` accept `--validate` to run under the Khronos validation layer.
+`run`, `bench` and `serve` take `--gpu`/`-g`, `--split` and `--batch`.
+
+### Desktop UI
+
+`vkllm-ui` (built next to `vkllm`) is a small window for everything above:
+
+* **Devices**: tick the GPUs to use, enter split shares (or leave them empty
+  for the speed-aware default), measure each device's read speed, and save
+  them as the defaults that `vkllm serve` and `vkllm run` use.
+* **Server**: start and stop `vkllm serve` (address, context length,
+  keep-alive) and watch its log.
+* **Models**: choose the model folders (where models are read from and
+  which one downloads go to; read-only drives work), and list, pull (with
+  progress) and delete models.
+* **Chat**: talk to a model through the running server, or generate images
+  with an image model (size and steps next to the model picker).
+
+**Source code (AGPL-3.0)** in the status bar opens vkllm's source code in the
+browser.
+
+The server runs as a child process, so stopping it (or closing the window)
+frees all of its GPU memory. The saved defaults live in the config file
+(`vkllm config` shows where); flags and environment variables still win.
+
+### Image generation
+
+Ollama's image generation models work too: FLUX.2 [klein]
+(`x/flux2-klein:4b`) and Z-Image-Turbo (`x/z-image-turbo`):
+
+```bash
+vkllm run x/flux2-klein:4b "a corgi wearing sunglasses on a beach" --width 768 --height 512 -o corgi.png
+vkllm run x/z-image-turbo "a lighthouse on a cliff at sunset, oil painting" -o lighthouse.png
+curl http://localhost:11434/api/generate -d '{"model": "x/z-image-turbo", "prompt": "a lighthouse at sunset", "width": 1024, "height": 768}'
+```
+
+The API follows Ollama's: `width`, `height` and `steps` (default 1024×1024 and
+the model's step count, 4 for FLUX.2 [klein], 9 for Z-Image-Turbo) in the
+request, `completed`/`total` progress while streaming, and the PNG
+base64-encoded in `image` (in `message.images` on `/api/chat`). FLUX.2 runs on
+one device (the first of `--gpu`, else the GPU with the most free memory) with
+4-bit weights. Z-Image-Turbo keeps Ollama's 8-bit weights exactly (vkllm's
+`Q8_A` format) and needs about 12 GB, so it is placed across GPUs like an LLM:
+text encoder, then transformer layers, then VAE, each GPU filled to 85% of its
+free memory, the hidden state handed over once per step. Both decode large
+images in overlapping 512-pixel tiles so memory stays flat. Like LLMs, an
+image model is unloaded when another model loads. Details:
+[docs/reference.md](docs/reference.md#image-generation).
+
+### Asking about images
+
+Llama 3.2 Vision (`llama3.2-vision:11b`) answers questions about a picture
+(PNG, JPEG or WebP):
+
+```bash
+vkllm run llama3.2-vision:11b "What is in this picture?" --image photo.jpg
+curl http://localhost:11434/api/chat -d '{"model": "llama3.2-vision:11b", "messages": [{"role": "user", "content": "What is in this picture?", "images": ["<base64>"]}]}'
+```
+
+The API follows Ollama's: base64 `images` on a chat message or on
+`/api/generate`, and OpenAI `image_url` parts with `data:` URLs. Like Ollama,
+the model sees one image per conversation: that of the latest message with
+one. The image encoder runs once per image (about 10 s on a GTX 1660 SUPER)
+and its result stays cached for the rest of the chat. Details:
+[docs/reference.md](docs/reference.md#llama-32-vision).
+
+### Model storage
+
+Models are stored in Ollama's on-disk layout (`manifests/` + `blobs/`), so an
+existing Ollama model folder works as-is, including one on another drive:
+
+```bash
+vkllm config models D:\ollama\models            # save it (Windows example)
+vkllm config models /mnt/big/ollama ~/.local/share/vkllm/models   # several
+vkllm config                                     # show what is in effect
+vkllm config models --reset                      # back to the default
+vkllm --models E:\models list                    # just for one command (works with serve too)
+```
+
+The first directory receives downloads; the others are only read (so `rm`
+won't delete from them). Any of them may be on a read-only drive: models there
+run normally, and only `pull`, `cp` and `rm` need the first one to be writable
+(they explain what to do if it isn't; see
+[Read-only model folders](docs/reference.md#read-only-model-folders)).
+`vkllm-ui` shows and changes the same list in its Models tab (**Model
+folders**: Add or Browse…, Use for downloads, Remove). You can point at the store itself, at Ollama's
+`.ollama` folder, or at its `blobs`/`manifests` folder. Precedence:
+`--models`, then `$VKLLM_MODELS` (a path list, `;`-separated on Windows and
+`:` elsewhere), then the saved setting, then the default
+(`~/.local/share/vkllm/models`, `%LOCALAPPDATA%\vkllm\models` on Windows).
+Settings live in `~/.config/vkllm/config.json` (`%APPDATA%\vkllm\config.json`
+on Windows; `$VKLLM_CONFIG` overrides the location).
+
+Ollama's own stores (`$OLLAMA_MODELS`, `~/.ollama/models`,
+`/usr/share/ollama/.ollama/models`) are always searched read-only as well, so
+models Ollama downloaded are found without downloading again. Loose `.gguf`
+files (not in Ollama's layout) don't appear in `list`, but run directly by path:
+`vkllm run D:\models\some-model.gguf`.
+
+## Ollama API compatibility
+
+`vkllm serve` listens on `$OLLAMA_HOST` (default `127.0.0.1:11434`) and honours
+`OLLAMA_CONTEXT_LENGTH`, `OLLAMA_KEEP_ALIVE` and `OLLAMA_ORIGINS`. It reports
+Ollama version 0.12.6.
+
+| endpoint | status |
+|---|---|
+| `GET /`, `GET /api/version` | ✓ (`/api/version` also has `vkllm`, its own version, `license` and `source`, the source code URL) |
+| `POST /api/generate` | ✓ streaming and not, `system`, `raw`, `context`, `suffix` (fill-in-the-middle for models with FIM tokens), `template` (classic Go templates: `.System` `.Prompt` `.Response` `.Suffix`, `if/else`), `options`, `keep_alive`, `think`, `format`, `images` (Llama 3.2 Vision) |
+| `POST /api/chat` | ✓ streaming and not, `tools` → `tool_calls`, `think` → `message.thinking`, `format`, `options`, `keep_alive`, `message.images` (Llama 3.2 Vision) |
+| `POST /api/embed`, `POST /api/embeddings` | ✓ mean pooling of the final hidden states (`embed` L2-normalises like Ollama; `truncate`, `dimensions`) |
+| `GET /api/tags`, `POST /api/show`, `GET /api/ps` | ✓ with details, `model_info` from GGUF, capabilities (`completion`, `tools`, `thinking`, `insert`, `vision`), parameters, modelfile |
+| `POST /api/pull` | ✓ streamed progress |
+| `POST /api/create` | ✓ from an existing model (`from`) or uploaded GGUF (`files`), with `template`, `system`, `parameters`, `messages`, `license` |
+| `POST /api/copy`, `DELETE /api/delete` | ✓ |
+| `HEAD/POST /api/blobs/:digest` | ✓ (uploads stream to disk and are sha256-checked) |
+| `POST /api/push` | ✗ returns 501 |
+| `POST /v1/chat/completions` | ✓ streaming (SSE, `stream_options.include_usage`), tools, `response_format`, `reasoning_effort`, `image_url` parts as `data:` URLs (Llama 3.2 Vision) |
+| `POST /v1/completions`, `POST /v1/embeddings`, `GET /v1/models[/:id]` | ✓ |
+
+Prompts are built the way Ollama builds them: the model's Ollama template (Go
+`text/template`, run by our own interpreter with Ollama's data model and
+functions) wins, then the Jinja template embedded in the GGUF, then ChatML.
+
+Behaviour follows Ollama: one request runs at a time (others queue), a model
+stays loaded for `keep_alive` (default 5m; `0` unloads immediately, negative
+keeps it forever), an empty prompt just loads or unloads, KV-cache prefixes are
+reused between requests (up to 4 earlier caches of 256+ tokens are kept aside,
+in VRAM or else system memory, so a long chat survives Open WebUI's title, tag
+and follow-up requests in between), and a model created from another one with the same
+weights reuses the loaded GPU copy.
+
+The context length (`num_ctx`, `--ctx`, `OLLAMA_CONTEXT_LENGTH`) defaults, like
+Ollama's, to the total VRAM of the devices in use: 4K tokens under 24 GiB, 32K
+under 48 GiB, 256K above (never more than the model was trained for). Clients
+such as Open WebUI attach long tool lists to every chat, so a 4K context fills
+quickly. A prompt longer than the context keeps its start and end; when
+generation fills the context, the first `num_keep` tokens stay, the older half
+of the rest is dropped and generation continues (Ollama's context shift).
+
+Known gaps:
+
+* **Images**: only Llama 3.2 Vision takes them, one per conversation;
+  other models (LLaVA, Gemma 3 and 4 vision) answer requests with images with
+  an error, and remote image URLs (OpenAI `image_url` that isn't a `data:`
+  URL) are refused.
+* **`format` with a JSON schema** is constrained to valid JSON only; the schema
+  itself is not yet enforced (`"json"` is exact).
+* `options` that only make sense for llama.cpp (`num_gpu`, `num_thread`,
+  `use_mmap`, …) are ignored; `num_ctx` and `num_batch` are honoured.
+* Embedding-specific architectures (BERT, nomic-bert) are not supported yet.
+
+## Models and formats
+
+Architectures: **llama** (Llama 1-3.x, Mistral, TinyLlama, SmolLM), **qwen2**
+(Qwen 2/2.5, DeepSeek-R1 distills, with q/k/v biases), **qwen3** (dense, with
+per-head q/k norms and thinking), **qwen3moe** (Qwen3-30B-A3B, Qwen3-Coder:
+mixture of experts), **gpt-oss** (MXFP4 experts, attention sinks, alternating
+128-token sliding windows, YaRN, harmony output with reasoning/answer/tool
+channels), **gemma4** (the dense 12B and 31B: 1024-token sliding-window layers
+with a global layer every sixth, whose heads are 512 wide and whose values are
+the keys; post-attention/FFN norms, GELU, logit softcap, thinking and tool-call
+channels; the 26B mixture of experts, with a dense MLP beside 128 experts;
+speculative decoding with the bundled draft model, see the
+[reference](docs/reference.md#speculative-decoding-with-gemma-4s-draft-model);
+the E2B/E4B per-layer embeddings and vision are not supported yet), **gemma3**
+(270M to 27B, text only: five 512- or 1024-token sliding-window layers per
+global one, each kind with its own RoPE base, linear rope scaling on the
+global layers only, q/k norms, post-attention/FFN norms, GELU; see the
+[reference](docs/reference.md#gemma-3)), **nemotron_h** and
+**nemotron_h_moe** (NVIDIA Nemotron-H, e.g. nemotron-3-nano:4b and
+nemotron-cascade-2:30b: Mamba2 blocks with a fixed-size recurrent state,
+attention blocks without positional encoding and ReLU² FFN blocks, or 128
+ReLU² experts with sigmoid routing and a shared expert; thinking and
+Qwen3-Coder-style XML tool calls through a port of Ollama's
+`nemotron-3-nano` renderer; see the
+[reference](docs/reference.md#nemotron-h-mamba2-hybrid)), **mllama** (Llama
+3.2 Vision 11B: Llama 3.1's text layers with gated cross-attention layers
+reading an image encoder's states; the 32+8-layer encoder with Meta's tiling
+of up to four 560-pixel tiles runs on the GPU; see the
+[reference](docs/reference.md#llama-32-vision)). Tied embeddings, llama3
+and proportional rope frequency factors, linear and YaRN rope scaling,
+GQA/MQA, partial rotary and per-layer head shapes are handled.
+
+Weight formats with GPU kernels: F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0,
+Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, MXFP4 (all Ollama `Q*_K_M/S`, `Q4_0`, `Q8_0`,
+`F16` and gpt-oss tags), plus vkllm's own Q8_A for image models' MLX 8-bit
+weights. IQ* formats are not supported yet.
+
+qwen3moe, gpt-oss, gemma3 and both Nemotron-H variants are checked against
+the CPU reference on their real weights (a few layers, see Testing).
+gpt-oss:20b, qwen3-coder:30b (qwen3moe), gemma3:270m, nemotron-3-nano:4b and
+nemotron-cascade-2:30b run end to end on the four-GPU Windows machine (see
+[vkllm vs Ollama](#vkllm-vs-ollama)); gemma3 1B and 4B also on the Linux
+laptop's Radeon iGPU. Both of Ollama's gpt-oss
+conversions load: the current one (`gpt-oss`, llama.cpp layout) and the first
+one (`gptoss`), whose weights are byte-identical but whose tensor names and
+metadata differ (`engine/tests/gptoss_compat.rs` checks they give identical
+results).
+
+Tokenizers: byte-level BPE (`gpt2`: Llama 3, Qwen, SmolLM, Nemotron-H's
+Tekken vocabulary, … with their pre-tokenizer rules), SentencePiece (`llama`:
+Llama 2, Mistral, TinyLlama, Gemma 3, whose ordinary text matches llama.cpp's
+Gemma 4 test vectors) and Gemma 4's SentencePiece-style BPE (`gemma4`, checked
+against llama.cpp's test vectors).
+
+## Performance
+
+For four NVIDIA cards on Windows, side by side with Ollama, see
+[vkllm vs Ollama](#vkllm-vs-ollama) below.
+
+Measured with `vkllm bench -p 512 -n 64` on an AMD Ryzen 5 5500U (Vega 7 iGPU,
+RADV, shared DDR4; ~19 GB/s usable GPU bandwidth). Best of several runs: this
+laptop varies a lot run to run (DPM clocks, the desktop sharing the memory
+bus).
+
+| model | weights | prompt (pp512) | generation |
+|---|---|---|---|
+| smollm2:135m (F16) | 271 MB | 1030 tok/s | 54 tok/s |
+| qwen2.5:0.5b (Q4_K_M) | 398 MB | 620 tok/s | 41.5 tok/s |
+| qwen3:0.6b (Q4_K_M) | 523 MB | 247 tok/s | 34 tok/s |
+| tinyllama 1.1B (Q4_0) | 638 MB | 210 tok/s | 27 tok/s |
+| llama3.2:1b (Q8_0) | 1.3 GB | 158 tok/s | 13.5 tok/s |
+
+Generation reads every weight once per token, so it is bound by memory
+bandwidth: the matrix-vector kernels reach 17-19 GB/s here, which is this
+machine's ceiling (`cargo test --release -p engine --test bandwidth -- --ignored
+--nocapture` measures it). The prompt matmul reaches ~750 GFLOP/s (about half of
+the iGPU's FP32 peak) on large shapes.
+
+To see where generation time goes on your GPUs:
+
+* `vkllm run <model> "<prompt>" -v --profile` prints the GPU time per generated
+  token (averaged over the reply) per kernel and, with several GPUs, per device
+  with its three slowest kernels, plus the host time per token (recording
+  commands, waiting for the GPUs, the rest) (profiling puts a barrier between all
+  dispatches, so it runs a little slower than normal);
+  `VKLLM_PROFILE_SHAPES=1` also splits matrix products by shape;
+* `cargo test --release -p engine --test bandwidth decode -- --ignored --nocapture`
+  measures the matrix-vector kernels per weight format at gpt-oss-20b shapes
+  (`VKLLM_TEST_DEVICE=<index>` picks the GPU), once per rows-per-subgroup
+  variant. A format well below the others is limited by its decoding
+  arithmetic or its input reads rather than by memory;
+* each GPU's matrix-vector kernels compute 1, 2 or 4 rows per subgroup,
+  picked per weight format when a model loads by timing all three on that
+  GPU (the load line shows the formats using more than one, e.g.
+  `gemv MXFP4=2`). More rows reuse each input load and keep more weight loads
+  in flight, which helps GPUs that aren't limited by memory.
+  `VKLLM_GEMV_ROWS=1|2|4` fixes the count for every format instead.
+
+What the engine does for speed:
+
+* weights stay in their quantized form on the GPU; each kernel dequantizes in
+  registers (formats with unaligned blocks are repacked on upload without padding);
+* Q4_K and Q6_K blocks are rewritten on upload with their scale products
+  precomputed as f16 (11% and 7% more VRAM for those weights), so the decoder
+  does no scale unpacking or multiplies: their matrix-vector kernels were
+  limited by that arithmetic and got 9–14% faster
+  ([details](docs/reference.md#q4_k-and-q6_k-layouts));
+* decode uses a subgroup-per-row matrix-vector kernel with coalesced loads;
+  prompts use a 128×128-tiled matmul with register prefetching, and short
+  batches (up to 32 tokens, e.g. a new chat turn after the cached prefix) a
+  128×32-tiled one, so they aren't padded to 128 tokens
+  (`VKLLM_SMALL_MATMUL=<n>` moves the cut-off, 0 turns it off);
+* on GPUs with hardware 8-bit dot products (NVIDIA Pascal and newer, see
+  `vkllm devices -v`), prompt batches over Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K,
+  Q6_K, MXFP4 and Q8_A weights use 8-bit integer matmuls instead: the
+  activations are quantized to int8 per 32 values (like llama.cpp's Q8_1) and
+  the weights decoded to int8 sub-blocks (`VKLLM_INT8=0` turns this off, `=1`
+  forces it where the dot product is only emulated, which is much slower).
+  Mixture-of-experts layers multiply each expert with all of its tokens at
+  once this way, instead of one token at a time (with the 256-token
+  micro-batches below, qwen3-coder:30b pp512 260 → 559 tok/s, gpt-oss:20b
+  212 → 628). When a model loads, both paths are timed
+  on each GPU and the 8-bit one is kept only where it's faster; with its
+  64 × 128 tiles (4 × 8 outputs per thread, to stay in a GTX 1070's
+  registers) it is about twice as fast as float on both a GTX 1070 and a GTX
+  1660 SUPER ([details](docs/reference.md#prompt-matmuls-large-small-and-8-bit)). Image generation keeps the float matmuls
+  unless `VKLLM_INT8_IMAGES=1` (exactly `1`; any other value or unset is off)
+  opts its transformer in; the 8-bit path must also be on for the device as
+  above, so on GPUs that only emulate the dot product ("supported, not
+  accelerated") it also needs `VKLLM_INT8=1`, and `VKLLM_INT8=0` overrides it.
+  Emulated, images are ~8.4× slower (Renoir iGPU, 256², 4 steps). Quality was
+  checked on 2026-11-29 against the float path: no visible regression (mean
+  SSIM 0.92 over 8 seeded pairs);
+* prompt attention reads the f16 KV cache directly in 64-query × 64-key
+  register tiles with an online softmax, never writing a scores matrix
+  (1.6–1.8× faster at 6,000 tokens on the test iGPU; `VKLLM_FLASH_ATTN=0` uses
+  the three-kernel path); token generation does scores, softmax and values in
+  one pass too ("flash decoding": the positions are split across ~64
+  workgroups, whose partial results one small kernel merges), 1.4× faster
+  generation at 4,000 tokens of context on the test iGPU
+  (`VKLLM_FLASH_DECODE=0` uses the old kernels);
+* the Q/K norms (Qwen3), RoPE and the KV-cache write run as one kernel per
+  layer;
+* barriers are inserted only where a dispatch depends on an earlier one, and
+  descriptor sets are created once and reused (keyed by a buffer id that is
+  never reused, since drivers recycle the handles of destroyed buffers);
+* the token embedding stays on the host (one row per token, like llama.cpp),
+  saving its VRAM; tied output weights are uploaded once, to the last device;
+* the repetition penalties and top-k selection run on the GPU, so only the
+  top-k candidates (not every logit) cross to the host per token; sampling
+  needs all logits only with `top_k` 0 or above 256, or with JSON output;
+* with several GPUs, each one's commands are recorded while the previous one
+  computes, and a prompt longer than 128 tokens is cut into 128-token
+  micro-batches (256 for mixture-of-experts models) pipelined across the
+  GPUs, so all of them compute at once (`VKLLM_PIPELINE_CHUNK=<n>` changes
+  the size, `0` turns it off). With the
+  8-bit timing above, gemma4:31b on four GTX 10/16-series cards went from 25
+  to 101 tok/s at pp512 and from 22 to 113 at pp2048 (219 at pp512 with the
+  current 8-bit kernel);
+* on Windows with NVIDIA, set NVIDIA Control Panel → Power management mode to
+  "Prefer maximum performance" for multi-GPU runs. Otherwise each card drops
+  to 500–900 MHz while it waits its turn, and gemma4:31b's GPU time per token
+  is 209 ms instead of 132;
+* pipelines are cached on disk (`~/.cache/vkllm`);
+* long prompt batches are split into several queued submissions so no GPU job
+  runs long enough to trip driver hang detection.
+
+## vkllm vs Ollama
+
+Measured on a Windows machine with four NVIDIA cards
+([hardware below](#test-machine)), with every model installed in its
+Ollama except the embedding model (mxbai-embed-large). Both engines got
+identical requests through the Ollama API
+([`tools/bench_vs_ollama.py`](tools/bench_vs_ollama.py)): a 530–630-token
+prompt (a passage about lighthouses and a request for a long essay; the count
+depends on the model's tokenizer and template), `num_ctx` 8192, 256 generated
+tokens, a fixed seed and the model's default sampling, one warm-up request,
+then the median of three runs. The speeds are each server's own
+`prompt_eval` and `eval` timings: **pp** is prompt tokens per second, **tg**
+generated tokens per second, the faster of each pair in bold. Each engine
+chose its own GPUs, as it would for a user. Ollama 0.40.19 ran its CUDA 12
+llama.cpp backend with flash attention on (2026-12-02); vkllm ran on
+2026-12-03 with the build that made prompts faster (8-bit prompt kernels for
+Pascal, mixture-of-experts prompts on the 8-bit path; in main since
+2026-12-05).
+
+| model | weights | GPUs used (Ollama / vkllm) | Ollama pp | vkllm pp | Ollama tg | vkllm tg |
+|---|---|---|---|---|---|---|
+| llama3.2:1b | Q8_0 | 1 / 1 | **3693** | 1831 | 78.8 | **158** |
+| gemma3:270m | Q8_0 | 1 / 1 | 6120 | **7219** | 106 | **266** |
+| nemotron-3-nano:4b | Q4_K_M | 1 / 1 | 591 | **781** | 39.6 | **63.8** |
+| qwen2.5:7b | Q4_K_M | 1 / 2 | **520** | 343 | 26.0 | **41.9** |
+| llama3.2-vision:11b | Q4_K_M | – / 2 | FAIL² | 425¹ | FAIL² | 33.4¹ |
+| llava:13b (text only) | Q4_0 | 4 / 3 | 226 | **427** | 15.6 | **20.6** |
+| deepseek-r1:14b | Q4_K_M | 4 / 2 | 149 | **267** | 12.3 | **19.0** |
+| gpt-oss:20B | MXFP4 | 4 / 3 | 351 | **608** | 25.5 | **47.3** |
+| gemma4:26b (MoE) | Q4_K_M | 4 / 4 | 120 | **467** | 8.9 | **37.9** |
+| gemma4:26b, temperature 0 | | 4 / 4 | 120 | **448** | 8.7 | **27.9** |
+| qwen3-coder:30b (MoE) | Q4_K_M | 4 / 4 | 379 | **577** | 24.8 | **47.6** |
+| nemotron-cascade-2:30b (MoE) | Q4_K_M | 4 / 4 | 36.2 | **487** | 14.0³ | **46.1** |
+| gemma4:31b | Q4_K_M | 4 / 4 | 22.3⁴ | **197** | 3.0⁴ | **8.3** |
+| gemma4:31b, temperature 0 | | 4 / 4 | 22.3⁴ | **189** | 2.9⁴ | **6.4** |
+| deepseek-r1:32b | Q4_K_M | 4 / 4 | 86.8 | **190** | 5.8 | **8.3** |
+
+| image model, 1024×1024 | Ollama | vkllm |
+|---|---|---|
+| x/flux2-klein:4b, 4 steps | FAIL⁵ | 56.8 s per image (12.3 s per step), one GPU; first load 35 s |
+| x/z-image-turbo, 9 steps | FAIL⁵ | 179 s per image (19.2 s per step), two GPUs; first load 57 s |
+
+1. Text only, same settings. The image timings in this note are from the
+   build that added Llama 3.2 Vision (2026-12-03); the image encoder doesn't
+   use the kernels the prompt-speed change touched. With an image, the
+   prompt also runs the image encoder. A 4-tile photo takes 10.0 s in the
+   encoder on the GTX 1660 SUPER, plus 0.9 s for the cross-attention keys
+   and values. Generation then runs at 26.6 tok/s, because every token also
+   attends to the image's 6404 tokens. A follow-up question about the same
+   image skips the encoder (0.4 s prompt).
+2. Ollama 0.40.19 can't load it either: "unknown model architecture: 'mllama'".
+3. Ollama keeps about 3 GB of the 26 GB it loads (weights and cache) in
+   system memory; generation varied from 10.7 to 21 tok/s between runs.
+4. At `num_ctx` 8192, Ollama fits 46 of gemma4:31b's 61 layers on the GPUs
+   and runs the rest on the CPU. vkllm fits the whole model.
+5. Ollama on Windows: "image generation models are not currently supported".
+
+What the numbers show:
+
+* vkllm generates faster on every model both engines ran: 1.3–2× on most,
+  2.5× on gemma3:270m, 2.8× on gemma4:31b, 3.3× on nemotron-cascade-2:30b and
+  4.3× on gemma4:26b.
+* vkllm also processes prompts faster on every model spread over two or more
+  of Ollama's cards, the mixture-of-experts models included (gpt-oss 1.7×,
+  qwen3-coder 1.5×, gemma4:26b 3.9×, nemotron-cascade-2:30b 13×, of which
+  Ollama keeps part in system memory, footnote 3), and on nemotron-3-nano:4b
+  (1.3×) and gemma3:270m (1.2×): 10 of the 12 models both engines run.
+  Ollama is still faster on llama3.2:1b (2.0×) and qwen2.5:7b (1.5×). Part
+  of that is placement (below), and part is that a ~530-token prompt is a
+  512-token batch plus a 16–20-token one, which costs nearly as much as 128
+  tokens on vkllm.
+* llama3.2-vision:11b, which Ollama can't load, generates 33.4 tok/s on text,
+  since its 8 cross-attention layers cost nothing without an image; with an
+  image, about 26.6 tok/s.
+* The temperature-0 rows turn on vkllm's speculative decoding with Gemma 4's
+  draft model (Ollama loads the draft model too). On this prose prompt it
+  cost speed (26b 37.9 → 27.9 tok/s, 31b 8.3 → 6.4), unlike greedy code
+  ([details](docs/reference.md#speculative-decoding-with-gemma-4s-draft-model)).
+  The gap is wider than in the 2026-12-02 run (37.2 → 32.2 and 8.1 → 7.4)
+  because speculative decoding got slower between the 2026-12-02 and
+  2026-12-03 builds, not because of the prompt-speed change: gemma4:31b
+  writes identical text in every build, and on 2026-12-04 a build without the
+  change ran it at 5.7 tok/s, the same as with it.
+* Gemma 4 thinks by default in Ollama but not in vkllm, so the texts differ;
+  both still generate the same 256 tokens.
+* The engines also place models differently: for one-card models Ollama took
+  a GTX 1070 and vkllm the 1660 SUPER, which has faster memory.
+
+To separate the engine from the placement, llama3.2:1b and qwen2.5:7b also
+ran with both engines pinned to the same card, one of the GTX 1070s. For
+Ollama this was a second `ollama serve` on another port with
+`CUDA_VISIBLE_DEVICES=<the card's UUID>` and `OLLAMA_VULKAN=0` (2026-12-02);
+for vkllm, `--gpu` (2026-12-04, same tool and settings). The build before the
+prompt-speed change gave this table's previous vkllm numbers again (1391 and
+244 tok/s prompt), so the conditions match:
+
+| one GTX 1070 | Ollama pp | vkllm pp | Ollama tg | vkllm tg |
+|---|---|---|---|---|
+| llama3.2:1b | **3708** | 2361 | 80.2 | **120** |
+| qwen2.5:7b | **562** | 434 | 28.4 | **33.1** |
+
+On one card, vkllm's generation is 15–50% faster. Its prompt processing
+runs at 64–77% of llama.cpp's CUDA speed (37–43% before the smaller 8-bit
+tile), and short batches are the main gap left.
+
+To run it again (Ollama must be running; models that already have a result
+in `--out` are skipped):
+
+```bash
+python3 tools/bench_vs_ollama.py --vkllm target/release/vkllm --greedy gemma4:26b,gemma4:31b --out bench-out
+python3 tools/bench_vs_ollama.py --vkllm target/release/vkllm --out bench-out --engines vkllm --retry-failed   # after adding a model
+python3 tools/bench_vs_ollama.py --table bench-out/results.jsonl   # this table's main columns
+```
+
+### Test machine
+
+| part | |
+|---|---|
+| CPU | AMD Ryzen 7 1700 (8 cores, 16 threads) |
+| memory | 32 GB DDR4-2133 |
+| GPUs | three GeForce GTX 1070 (8 GB) and one GTX 1660 SUPER (6 GB), 30 GB of VRAM in all, each on a PCIe x1 link; default power limits |
+| OS | Windows 10, 64-bit |
+| driver | NVIDIA 581.80 (Vulkan 1.3) |
+
+## Memory safety and VRAM
+
+Every Vulkan object is owned by a Rust value whose `Drop` destroys it, and holds
+an `Arc` to its device, so nothing outlives its owner. Buffers are sub-allocated
+from a few large blocks that free themselves when their last buffer goes away.
+Blocks are at most 64 MiB: larger ones crashed NVIDIA cards on Windows when
+loading 20 GB models across several GPUs. `VKLLM_BLOCK_MB=<MiB>` sets another
+size (see [Allocation blocks](docs/reference.md#allocation-blocks)).
+Dropping a `Model` returns all of its VRAM; a test (`unloading_returns_all_vram`)
+checks this through `VK_EXT_memory_budget`. Allocations are checked against the
+heap budget before they are made, so a model that doesn't fit fails cleanly
+instead of exhausting system memory on integrated GPUs. The whole inference
+path runs clean under the Khronos validation layer.
+
+## Architecture
+
+```
+crates/
+  gguf/      GGUF reader: mmap, metadata, tensor table; CPU dequantization (reference)
+  gpu/       Vulkan via ash: instance & device discovery, memory blocks/buffers,
+             compute kernels, Recorder (auto barriers, cached descriptor sets,
+             timestamps, split submissions)
+  engine/    shaders/*.wgsl → SPIR-V (build.rs, one matmul kernel per format)
+             arch.rs      hyperparameters from GGUF
+             model.rs     loading, layer split across devices, forward pass
+             kernels.rs   pipelines + typed push constants, kernel selection
+             devices.rs   --gpu spec parsing
+             image/       FLUX.2 [klein], Z-Image: tensor files, Qwen3 text
+                          encoder, diffusion ops, VAE decoder, placement, PNG
+             repack.rs    GPU weight layouts
+             tokenizer.rs BPE / SentencePiece
+             sampler.rs   penalties, top-k/p, min-p, typical-p, temperature
+             chat.rs      Jinja chat templates (minijinja)
+             gotmpl.rs    Go text/template interpreter (Ollama's templates)
+             prompt.rs    prompt building: Ollama template > GGUF Jinja > ChatML
+             output.rs    <think> / tool-call / gpt-oss harmony / Gemma 4 output parsing
+             generate.rs  generation loop, stop strings, prompt-cache reuse
+             json.rs      JSON-constrained sampling
+             reference.rs CPU forward pass used by tests
+  registry/  Ollama registry client and model store
+  server/    HTTP/1.1 server, Ollama /api routes, OpenAI /v1 routes, model manager
+  cli/       the `vkllm` binary
+  ui/        the `vkllm-ui` desktop window (iced)
+docs/
+  reference.md       every flag, variable and mechanic
+tools/
+  truncate_gguf.py   cut a registry model down to a few layers for testing
+  bench_vs_ollama.py benchmark vkllm against Ollama through the same API requests
+  gen_mul_mat_q8.py  generate the 8-bit prompt matmul shaders (mul_mat_q8, mul_mat_id_q8)
+release-tools/       dependency license check and the license list for releases (cargo-deny, cargo-about)
+THIRD_PARTY_NOTICES.md  credits for code, test data and fonts from other projects
+```
+
+A forward pass for `n` tokens on one device: copy the embeddings in, then per
+layer: RMS norm → Q/K/V matmuls (+bias) → [q/k norms] → RoPE → [value norm] →
+write K/V to the f16 cache (one fused kernel) → attention (flash prefill for
+prompts, flash decode for single tokens, else scores → causal softmax →
+weighted values) → output matmul accumulated into the residual (Gemma: normed,
+then added) → RMS norm → gate/up matmuls → SwiGLU/GELU → down matmul
+accumulated into the residual (Gemma: normed, then added, then the layer's
+output scale). The last device adds the final norm and the vocabulary
+projection for the last token and copies the logits to host memory for sampling.
+
+## Testing
+
+```bash
+cargo test --release --workspace            # everything below
+VKLLM_TEST_DEVICE=1 cargo test --release -p engine --test kernels   # on another device
+```
+
+* `engine/tests/kernels.rs`: every matmul format (both kernels, with bias and
+  accumulation), RMS norm, RoPE, SwiGLU and attention (prompt and
+  single-token, with windows, sinks and splits) and the 8-bit products,
+  dense and per expert (`VKLLM_INT8=1` to run them on GPUs that only emulate
+  the dot product), against CPU math;
+* `engine/tests/image_kernels.rs`: the diffusion kernels (attention with
+  causal/padding masks and 128- or 512-wide heads, adaLN, gated residuals,
+  table RoPE, SwiGLU, GroupNorm, convolutions with fused upsampling) against
+  CPU math;
+* `engine/tests/image_model.rs` (with `x/flux2-klein:4b` and/or
+  `x/z-image-turbo` downloaded): the tokenizer.json against the GGUF Qwen
+  vocabulary, and MLX 4-bit → Q4_1 and 8-bit → Q8_A conversion against MLX's
+  own dequantization;
+* `engine/tests/model.rs`: GPU logits vs. the CPU reference forward pass for
+  each downloaded model, batched vs. token-by-token runs, and VRAM release;
+* `engine/tests/tokenizer.rs`: round trips and known token ids, and Gemma 4
+  and Gemma 3 against llama.cpp's Gemma 4 test vectors
+  (`VKLLM_TEST_GEMMA4=<any gemma4 GGUF>`, `VKLLM_TEST_GEMMA3=<any gemma3 GGUF>`);
+* `engine/tests/templates.rs`: renders real Ollama templates
+  (`VKLLM_TEMPLATE_DIR=<dir with *.template files>`) and compares Ollama's and
+  the GGUF's templates for downloaded models;
+* `engine/tests/moe.rs`: GPU vs. CPU reference on GGUFs listed in
+  `VKLLM_TEST_MODELS`. Models too big for the test machine can be cut down to a
+  couple of layers and a smaller vocabulary straight from the registry, without
+  downloading the rest:
+
+  ```bash
+  python3 tools/truncate_gguf.py gpt-oss:20b /tmp/tiny-gpt-oss.gguf --layers 2 --vocab 32000
+  VKLLM_TEST_MODELS=/tmp/tiny-gpt-oss.gguf cargo test --release -p engine --test moe -- --nocapture
+  ```
+
+  `--pick 4,5` keeps chosen layers instead of the first ones (renumbered, with
+  per-layer metadata arrays cut to match);
+* `engine/tests/gemma4.rs`: GPU vs. CPU reference on a Gemma 4 GGUF in
+  `VKLLM_TEST_GEMMA4` (one sliding-window and one global layer are enough),
+  batched, token by token and after a rewind, with the real window and with a
+  24-position one so the ring cache wraps:
+
+  ```bash
+  python3 tools/truncate_gguf.py gemma4:31b /tmp/tiny-gemma4.gguf --pick 4,5 --vocab 32000
+  VKLLM_TEST_GEMMA4=/tmp/tiny-gemma4.gguf cargo test --release -p engine --test gemma4 -- --nocapture
+  ```
+
+* `engine/tests/gemma3.rs`: the same for Gemma 3 (`VKLLM_TEST_GEMMA3`;
+  gemma3:270m's blob runs whole, and also checks that every sixth layer is
+  global and that the windowed layers' RoPE is unscaled);
+* `engine/tests/mllama.rs`: Llama 3.2 Vision on a GGUF in
+  `VKLLM_TEST_MLLAMA`: the image encoder against a CPU re-implementation of
+  transformers' (images of 1, 2 and 4 tiles), and the text model with an image
+  against the CPU reference, batched, token by token, with more tokens after
+  the image, with a second image and with none. A cut-down model with one
+  self-attention and one cross-attention layer, two local and one global
+  encoder layer keeps the whole vocabulary (the image token is its last row):
+
+  ```bash
+  python3 tools/truncate_gguf.py llama3.2-vision:11b /tmp/tiny-mllama.gguf --pick 37,38 --vocab 0 --vision 2,1
+  VKLLM_TEST_MLLAMA=/tmp/tiny-mllama.gguf cargo test --release -p engine --test mllama -- --nocapture
+  ```
+
+* `engine/tests/nemotron_h.rs`: GPU vs. CPU reference for Nemotron-H GGUFs in
+  `VKLLM_TEST_NEMOTRON` (a path list), in prompt batches of 16 (so the Mamba2
+  state carries over between batches), as one batch and token by token, and
+  checks that any rewind clears the cache:
+
+  ```bash
+  python3 tools/truncate_gguf.py nemotron-3-nano:4b /tmp/tiny-nemotron.gguf --pick 0,1,2,12 --vocab 32000
+  python3 tools/truncate_gguf.py nemotron-cascade-2:30b /tmp/tiny-nemotron-moe.gguf --pick 0,1,2,5 --vocab 32000
+  VKLLM_TEST_NEMOTRON=/tmp/tiny-nemotron.gguf:/tmp/tiny-nemotron-moe.gguf cargo test --release -p engine --test nemotron_h -- --nocapture
+  ```
+
+## Next steps
+
+* Run and tune on discrete AMD, NVIDIA and Intel GPUs, and on Windows (rows
+  per subgroup in the matrix-vector kernel, tile sizes, subgroup size control).
+* Faster prompt processing on one GPU: on a GTX 1070, vkllm's prompts run at
+  64–77% of llama.cpp's CUDA speed ([vkllm vs Ollama](#vkllm-vs-ollama)), and
+  batches of under 128 tokens (a short chat turn, or the last few tokens of a
+  prompt just over 512) cost nearly as much as 128: a narrower 8-bit tile for
+  them.
+* Cooperative-matrix (tensor core) matmul where `VK_KHR_cooperative_matrix` exists.
+* Overlap devices during prompt processing (pipeline the batch across GPUs) and
+  zero-copy hand-off via `VK_EXT_external_memory_host`.
+* Ring KV caches for gpt-oss's sliding-window layers too (only 128 positions
+  needed; Gemma 3 and 4 have them), with snapshots that can hold them.
+* Gemma 4: flash prefill for 512-wide heads, vision, E2B/E4B, and cheaper
+  verify batches for speculative decoding (it speeds up gemma4:31b's greedy
+  code by 26% but doesn't pay off at temperature 1 or on 26b yet). Also find
+  why gemma4:31b's temperature-0 generation slowed from 7.4 to 5.7 tok/s on
+  the four-GPU test machine between the 2026-12-02 and 2026-12-03 builds
+  (same text; not bisected yet).
+* More architectures (Gemma 2, Phi-3, Granite, Mistral Nemo, DeepSeek V2/V3),
+  IQ* formats, KV-cache quantization.
+* Nemotron-H: faster Q5_0 matrix-vector products (most of nemotron-3-nano's
+  weights), a chunked (SSD) scan for long prompts, and state checkpoints so a
+  chat turn needn't re-read the whole conversation.
+* JSON-schema-constrained output, parallel requests.
+* Vision: a faster image encoder (about 10 s per image on a GTX 1660 SUPER),
+  several images per conversation, and more vision models (Gemma 3 and 4,
+  LLaVA's separate projector files).
+* `vkllm run` talking to a running server instead of loading its own copy.
+
+## License
+
+Copyright (C) 2026 Pasquale Nicola Popolizio.
+
+vkllm is licensed under the [GNU Affero General Public License v3.0 or
+later](LICENSE) (`AGPL-3.0-or-later`). You may use, change and share it, also
+commercially. If you distribute a modified version, or let people use one over
+a network (for example as an API server), you must offer them its source code
+under the same license.
+
+Parts of vkllm come from or follow other projects (llama.cpp, Ollama, Hugging
+Face Transformers and Diffusers, Google's Gemma 4 chat template in the test
+data), and the desktop UI has two fonts built in.
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) credits them, with their
+licenses. Every Rust crate vkllm depends on is under an AGPL-compatible
+license: `cargo deny --config release-tools/deny.toml check licenses` checks
+it, and binary releases carry the crates' license texts in
+`THIRD-PARTY-LICENSES.md`, generated by cargo-about
+([release-tools/README.md](release-tools/README.md) has both commands).
+
+Users of a server can find its source: `GET /api/version` returns the license
+and the source URL (`source`), and the desktop UI's **Source code** button
+opens it. Both come from `repository` in the workspace `Cargo.toml`; if you
+run a modified vkllm for other people, point it at your modified source.
+
+Models are not part of vkllm: each model you pull keeps its own license, which
+`/api/show` returns.

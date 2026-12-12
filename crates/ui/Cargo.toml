@@ -1,0 +1,26 @@
+[package]
+name = "vkllm-ui"
+description = "Desktop UI for vkllm: pick devices and splits, manage models, run the server, chat."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "vkllm-ui"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+engine.workspace = true
+gguf.workspace = true
+registry.workspace = true
+serde_json.workspace = true
+ureq.workspace = true
+# CPU rendering (tiny-skia): the GPUs stay free for inference and no second
+# graphics API is pulled in.
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "x11", "wayland", "smol", "crisp", "image-without-codecs", "linux-theme-detection"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+# Native folder picker for the model folders (xdg-desktop-portal on Linux,
+# the system dialog on Windows).
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }

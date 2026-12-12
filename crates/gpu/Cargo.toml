@@ -1,0 +1,11 @@
+[package]
+name = "gpu"
+description = "Thin, leak-proof Vulkan compute layer on top of ash: device discovery, memory, kernels, command recording."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ash.workspace = true

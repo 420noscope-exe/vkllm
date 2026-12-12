@@ -1,0 +1,425 @@
+//! Turning chat messages / raw prompts into tokens.
+//!
+//! The prompt format follows Ollama: a model's Ollama template (Go
+//! `text/template`, from its template layer) wins; otherwise the Jinja chat
+//! template embedded in the GGUF; otherwise one of Ollama's built-in
+//! renderers for models that ship neither (gpt-oss's harmony format,
+//! Nemotron-H's `nemotron-3-nano`); otherwise ChatML. Go templates are
+//! executed the way Ollama's `template.Execute` does it (message collation,
+//! `.System`, classic per-turn rendering for templates without `.Messages`).
+
+use std::sync::Arc;
+
+use anyhow::{Result, bail};
+use serde_json::Value;
+
+use crate::chat::{ChatTemplate, Message};
+use crate::gotmpl::{GoTemplate, V};
+use crate::model::Model;
+
+mod nemotron;
+
+/// The `think` request setting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Think {
+    /// Thinking disabled.
+    Off,
+    /// Thinking enabled.
+    On,
+    /// "low" / "medium" / "high" (gpt-oss).
+    Level(String),
+}
+
+impl Think {
+    /// From Ollama's `think` field (bool or level string).
+    pub fn from_json(v: Option<&Value>) -> Option<Think> {
+        match v? {
+            Value::Bool(true) => Some(Think::On),
+            Value::Bool(false) => Some(Think::Off),
+            Value::String(s) if s == "true" => Some(Think::On),
+            Value::String(s) if s.is_empty() || s == "false" || s == "none" => Some(Think::Off),
+            Value::String(s) => Some(Think::Level(s.clone())),
+            _ => None,
+        }
+    }
+
+    /// Whether thinking is on (any level counts).
+    pub fn enabled(&self) -> bool {
+        *self != Think::Off
+    }
+}
+
+/// gpt-oss "harmony" prompt format, used when a gpt-oss model comes without a
+/// usable template of its own.
+const HARMONY: &str = r#"<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.
+Knowledge cutoff: 2024-06
+Current date: {{ currentDate }}
+
+Reasoning: {{ if and .IsThinkSet .Think (ne .ThinkLevel "") }}{{ .ThinkLevel }}{{ else }}medium{{ end }}
+
+# Valid channels: analysis, commentary, final. Channel must be included for every message.
+{{- if .Tools }}
+Calls to these tools must go to the commentary channel: 'functions'.
+{{- end }}<|end|>
+{{- if or .Tools .System }}<|start|>developer<|message|>
+{{- if .Tools }}# Tools
+
+## functions
+
+namespace functions {
+{{- range .Tools }}
+{{ if .Function.Description }}
+// {{ .Function.Description }}
+{{- end }}
+{{- if .Function.Parameters.Properties }}
+type {{ .Function.Name }} = (_: {
+{{- range $name, $prop := .Function.Parameters.Properties }}
+{{- if $prop.Description }}
+  // {{ $prop.Description }}
+{{- end }}
+  {{ $name }}: {{ $prop | toTypeScriptType }},
+{{- end }}
+}) => any;
+{{- else }}
+type {{ .Function.Name }} = () => any;
+{{- end }}
+{{- end }}
+
+} // namespace functions
+{{- end }}
+{{- if .System }}
+
+# Instructions
+
+{{ .System }}
+{{- end }}<|end|>
+{{- end }}
+{{- $lastUser := -1 }}
+{{- range $i, $m := .Messages }}{{ if eq $m.Role "user" }}{{ $lastUser = $i }}{{ end }}{{ end }}
+{{- range $i, $m := .Messages }}
+{{- if eq $m.Role "user" }}<|start|>user<|message|>{{ $m.Content }}<|end|>
+{{- else if eq $m.Role "assistant" }}
+{{- if and $m.Thinking (gt $i $lastUser) }}<|start|>assistant<|channel|>analysis<|message|>{{ $m.Thinking }}<|end|>{{ end }}
+{{- if $m.Content }}<|start|>assistant<|channel|>final<|message|>{{ $m.Content }}<|end|>{{ end }}
+{{- range $m.ToolCalls }}<|start|>assistant<|channel|>commentary to=functions.{{ .Function.Name }} <|constrain|>json<|message|>{{ .Function.Arguments }}<|call|>{{ end }}
+{{- else if eq $m.Role "tool" }}<|start|>functions.{{ $m.ToolName }} to=assistant<|message|>{{ $m.Content }}<|end|>
+{{- end }}
+{{- end }}<|start|>assistant"#;
+
+enum Format {
+    Go(GoTemplate),
+    Jinja(ChatTemplate),
+    /// Ollama's `nemotron-3-nano` renderer, ported (see [`nemotron`]).
+    Nemotron3Nano,
+}
+
+/// How a model's prompts are rendered: its Ollama Go template if it has one
+/// that parses (and is more than a bare `{{ .Prompt }}`), else the GGUF's
+/// Jinja template, else ChatML (gpt-oss without either gets a built-in
+/// harmony template, Nemotron-H Ollama's `nemotron-3-nano` renderer).
+pub struct PromptFormat {
+    format: Format,
+    /// The template source (for capability detection and `/api/show`).
+    pub source: String,
+}
+
+impl PromptFormat {
+    /// `go`: Ollama's template layer; `jinja`: the GGUF's chat template. A
+    /// bare `{{ .Prompt }}` Go template (models Ollama renders in code, such as
+    /// Gemma 4) gives way to the Jinja template when there is one.
+    pub fn new(go: Option<&str>, jinja: Option<&str>, bos: &str, eos: &str) -> Result<Self> {
+        let passthrough = |s: &str| s.trim() == "{{ .Prompt }}";
+        if let Some(src) = go.filter(|s| !s.trim().is_empty() && !(passthrough(s) && jinja.is_some())) {
+            match GoTemplate::parse(src) {
+                Ok(t) => return Ok(PromptFormat { format: Format::Go(t), source: src.to_owned() }),
+                Err(e) => eprintln!("warning: can't use the model's Ollama template ({e:#}); falling back"),
+            }
+        }
+        let t = ChatTemplate::new(jinja, bos, eos)?;
+        Ok(PromptFormat { source: t.source.clone(), format: Format::Jinja(t) })
+    }
+
+    /// For a model: its Ollama template if given, else the GGUF's.
+    pub fn for_model(model: &Model, go: Option<&str>) -> Result<Self> {
+        if matches!(model.info.architecture.as_str(), "gpt-oss" | "gptoss") && model.info.chat_template.is_none() {
+            let usable = go.filter(|g| GoTemplate::parse(g).is_ok());
+            return Self::new(Some(usable.unwrap_or(HARMONY)), None, "", "");
+        }
+        let usable_go = go.is_some_and(|g| !g.trim().is_empty() && g.trim() != "{{ .Prompt }}" && GoTemplate::parse(g).is_ok());
+        if matches!(model.info.architecture.as_str(), "nemotron_h" | "nemotron_h_moe") && model.info.chat_template.is_none() && !usable_go {
+            return Ok(PromptFormat { format: Format::Nemotron3Nano, source: nemotron::SOURCE.to_owned() });
+        }
+        let tok = &model.tokenizer;
+        let text = |id: Option<u32>| id.map(|i| tok.token_text(i).to_owned()).unwrap_or_default();
+        Self::new(go, model.info.chat_template.as_deref(), &text(tok.bos), &text(tok.eos))
+    }
+
+    /// `ollama` (Go template), `jinja`, or `renderer` (built in).
+    pub fn kind(&self) -> &'static str {
+        match self.format {
+            Format::Go(_) => "ollama",
+            Format::Jinja(_) => "jinja",
+            Format::Nemotron3Nano => "renderer",
+        }
+    }
+
+    /// Capabilities a built-in renderer adds to what the template text shows
+    /// (Ollama takes them from the renderer and parser).
+    pub fn renderer_capabilities(&self) -> &'static [&'static str] {
+        match self.format {
+            Format::Nemotron3Nano => &["tools", "thinking"],
+            _ => &[],
+        }
+    }
+
+    /// Whether the template can place a suffix (fill-in-the-middle).
+    pub fn supports_suffix(&self) -> bool {
+        matches!(&self.format, Format::Go(_)) && self.source.contains(".Suffix")
+    }
+
+    /// Renders a conversation, ending where the assistant's reply starts.
+    pub fn chat(&self, messages: &[Message], tools: Option<&Value>, think: Option<&Think>) -> Result<String> {
+        match &self.format {
+            Format::Jinja(t) => t.render(messages, tools, true, think.map(Think::enabled)),
+            Format::Go(t) => go_execute(t, messages, tools, think),
+            Format::Nemotron3Nano => Ok(nemotron::render(messages, tools, think)),
+        }
+    }
+
+    /// `/api/generate`: a system prompt and one user prompt (and optional suffix).
+    pub fn generate(&self, system: &str, prompt: &str, suffix: &str, think: Option<&Think>) -> Result<String> {
+        if !suffix.is_empty() {
+            let Format::Go(t) = &self.format else { bail!("template does not support insert") };
+            if !self.supports_suffix() {
+                bail!("template does not support insert");
+            }
+            let data = values(&[], None, think, &[("Prompt", prompt), ("Suffix", suffix), ("Response", "")], "");
+            return t.execute(&data);
+        }
+        let mut msgs = Vec::new();
+        if !system.is_empty() {
+            msgs.push(Message::new("system", system));
+        }
+        msgs.push(Message::new("user", prompt));
+        self.chat(&msgs, None, think)
+    }
+}
+
+fn s(v: &str) -> V {
+    V::str(v)
+}
+
+fn tool_call_v(c: &crate::chat::ToolCall) -> V {
+    let f = V::Struct(Arc::new(vec![
+        ("Name", "name", s(&c.function.name)),
+        ("Arguments", "arguments", V::from_json(&c.function.arguments)),
+    ]));
+    V::Struct(Arc::new(vec![("Function", "function", f)]))
+}
+
+fn message_v(m: &Message) -> V {
+    V::Struct(Arc::new(vec![
+        ("Role", "role", s(&m.role)),
+        ("Content", "content", s(&m.content)),
+        ("Thinking", "thinking", s(m.thinking.as_deref().unwrap_or(""))),
+        ("Images", "images", V::List(Arc::new(m.images.iter().map(|i| s(i)).collect()))),
+        ("ToolCalls", "tool_calls", V::List(Arc::new(m.tool_calls.iter().map(tool_call_v).collect()))),
+        ("ToolName", "tool_name", s(m.tool_name.as_deref().unwrap_or(""))),
+    ]))
+}
+
+fn property_v(p: &Value) -> V {
+    let get = |k: &str| p.get(k).map(V::from_json).unwrap_or(V::Nil);
+    let any_of = match p.get("anyOf") {
+        Some(Value::Array(a)) => V::List(Arc::new(a.iter().map(property_v).collect())),
+        _ => V::Nil,
+    };
+    V::Struct(Arc::new(vec![
+        ("AnyOf", "anyOf", any_of),
+        ("Type", "type", get("type")),
+        ("Items", "items", get("items")),
+        ("Description", "description", get("description")),
+        ("Enum", "enum", get("enum")),
+    ]))
+}
+
+/// Ollama's api.Tool, from the request's JSON.
+fn tool_v(t: &Value) -> V {
+    let f = t.get("function").unwrap_or(&Value::Null);
+    let params = f.get("parameters").unwrap_or(&Value::Null);
+    let props = match params.get("properties") {
+        Some(Value::Object(o)) => V::Map(Arc::new(o.iter().map(|(k, v)| (k.clone(), property_v(v))).collect())),
+        _ => V::Nil,
+    };
+    let get = |v: &Value, k: &str| v.get(k).map(V::from_json).unwrap_or(V::Nil);
+    let parameters = V::Struct(Arc::new(vec![
+        ("Type", "type", get(params, "type")),
+        ("Defs", "$defs", get(params, "$defs")),
+        ("Items", "items", get(params, "items")),
+        ("Required", "required", get(params, "required")),
+        ("Properties", "properties", props),
+    ]));
+    let function = V::Struct(Arc::new(vec![
+        ("Name", "name", get(f, "name")),
+        ("Description", "description", get(f, "description")),
+        ("Parameters", "parameters", parameters),
+    ]));
+    V::Struct(Arc::new(vec![("Type", "type", get(t, "type")), ("Function", "function", function)]))
+}
+
+/// The value map Ollama passes to templates.
+fn values(messages: &[Message], tools: Option<&Value>, think: Option<&Think>, extra: &[(&'static str, &str)], system: &str) -> V {
+    let tools = match tools {
+        Some(Value::Array(a)) if !a.is_empty() => V::List(Arc::new(a.iter().map(tool_v).collect())),
+        _ => V::Nil,
+    };
+    let mut fields: Vec<(&'static str, &'static str, V)> = vec![
+        ("System", "", s(system)),
+        ("Messages", "", V::List(Arc::new(messages.iter().map(message_v).collect()))),
+        ("Tools", "", tools),
+        ("Response", "", s("")),
+        ("Think", "", V::Bool(think.is_some_and(Think::enabled))),
+        ("ThinkLevel", "", s(match think {
+            Some(Think::Level(l)) => l,
+            _ => "",
+        })),
+        ("IsThinkSet", "", V::Bool(think.is_some())),
+    ];
+    for (k, v) in extra {
+        match fields.iter_mut().find(|f| f.0 == *k) {
+            Some(f) => f.2 = s(v),
+            None => fields.push((k, "", s(v))),
+        }
+    }
+    V::Struct(Arc::new(fields))
+}
+
+/// Ollama's `collate`: merges consecutive same-role messages and gathers the system prompt.
+fn collate(messages: &[Message]) -> (String, Vec<Message>) {
+    let system: Vec<&str> = messages.iter().filter(|m| m.role == "system").map(|m| m.content.as_str()).collect();
+    let mut out: Vec<Message> = Vec::new();
+    for m in messages {
+        match out.last_mut() {
+            Some(last) if last.role == m.role => {
+                last.content.push_str("\n\n");
+                last.content.push_str(&m.content);
+            }
+            _ => out.push(m.clone()),
+        }
+    }
+    (system.join("\n\n"), out)
+}
+
+fn go_execute(t: &GoTemplate, messages: &[Message], tools: Option<&Value>, think: Option<&Think>) -> Result<String> {
+    let (system, msgs) = collate(messages);
+    if t.uses_messages {
+        return t.execute(&values(&msgs, tools, think, &[], &system));
+    }
+    // Classic templates: one render per (system, prompt, response) turn; the
+    // last one stops where the response would go.
+    const MARK: &str = "\u{0}RESPONSE\u{0}";
+    let mut out = String::new();
+    let (mut sys, mut prompt, mut response) = (String::new(), String::new(), String::new());
+    let flush = |sys: &mut String, prompt: &mut String, response: &mut String, out: &mut String| -> Result<()> {
+        let v = values(&[], tools, think, &[("Prompt", prompt), ("Response", response)], sys);
+        out.push_str(&t.execute(&v)?);
+        // Ollama appends {{ .Response }} to templates that mention neither it nor .Messages.
+        if !t.uses_response {
+            out.push_str(response);
+        }
+        sys.clear();
+        prompt.clear();
+        response.clear();
+        Ok(())
+    };
+    for m in &msgs {
+        match m.role.as_str() {
+            "system" => {
+                if !prompt.is_empty() || !response.is_empty() {
+                    flush(&mut sys, &mut prompt, &mut response, &mut out)?;
+                }
+                sys = m.content.clone();
+            }
+            "user" => {
+                if !response.is_empty() {
+                    flush(&mut sys, &mut prompt, &mut response, &mut out)?;
+                }
+                prompt = m.content.clone();
+            }
+            "assistant" => response = m.content.clone(),
+            _ => {}
+        }
+    }
+    let v = values(&[], tools, think, &[("Prompt", &prompt), ("Response", MARK)], &sys);
+    let mut last = t.execute(&v)?;
+    if let Some(cut) = last.find(MARK) {
+        last.truncate(cut);
+    }
+    out.push_str(&last);
+    Ok(out)
+}
+
+/// Tokenizes an already-templated prompt, adding BOS if the model wants it
+/// and the template didn't include it.
+pub fn encode(model: &Model, text: &str) -> Vec<u32> {
+    let tok = &model.tokenizer;
+    let mut ids = tok.encode(text, false, true);
+    if tok.add_bos
+        && let Some(b) = tok.bos
+        && ids.first() != Some(&b)
+    {
+        ids.insert(0, b);
+    }
+    ids
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classic_template_turns() {
+        let f = PromptFormat::new(Some("{{ .System }}\nUSER: {{ .Prompt }}\nASSISTANT:{{ .Response }}</s>"), None, "", "").unwrap();
+        let msgs = vec![Message::new("system", "Be nice."), Message::new("user", "Hi"), Message::new("assistant", "Hello!"), Message::new("user", "Bye")];
+        assert_eq!(f.chat(&msgs, None, None).unwrap(), "Be nice.\nUSER: Hi\nASSISTANT:Hello!</s>\nUSER: Bye\nASSISTANT:");
+    }
+
+    #[test]
+    fn builtin_harmony() {
+        let f = PromptFormat::new(Some(HARMONY), None, "", "").unwrap();
+        let tools = serde_json::json!([{"type": "function", "function": {"name": "get_weather", "description": "Weather",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string", "description": "City"}}}}}]);
+        let mut a = Message::new("assistant", "");
+        a.tool_calls.push(crate::chat::ToolCall { function: crate::chat::ToolCallFunction { name: "get_weather".into(), arguments: serde_json::json!({"city": "Oslo"}) } });
+        let mut t = Message::new("tool", "{\"t\":3}");
+        t.tool_name = Some("get_weather".into());
+        let out = f.chat(&[Message::new("system", "Be brief."), Message::new("user", "Weather?"), a, t], Some(&tools), Some(&Think::Level("high".into()))).unwrap();
+        assert!(out.contains("Reasoning: high"));
+        assert!(out.contains("type get_weather = (_: {\n  // City\n  city: string,\n}) => any;"), "{out}");
+        assert!(out.contains("# Instructions\n\nBe brief.<|end|><|start|>user<|message|>Weather?<|end|>"));
+        assert!(out.contains("<|channel|>commentary to=functions.get_weather <|constrain|>json<|message|>{\"city\":\"Oslo\"}<|call|>"));
+        assert!(out.ends_with("<|start|>functions.get_weather to=assistant<|message|>{\"t\":3}<|end|><|start|>assistant"));
+    }
+
+    #[test]
+    fn template_without_response_keeps_history() {
+        // llava's Ollama template.
+        let f = PromptFormat::new(Some("{{ .System }}\nUSER: {{ .Prompt }}\nASSSISTANT:"), None, "", "").unwrap();
+        let msgs = vec![Message::new("user", "Hi"), Message::new("assistant", "Hello!"), Message::new("user", "Bye")];
+        assert_eq!(f.chat(&msgs, None, None).unwrap(), "\nUSER: Hi\nASSSISTANT:Hello!\nUSER: Bye\nASSSISTANT:");
+    }
+
+    #[test]
+    fn messages_template_with_tools() {
+        let src = "{{- if .Tools }}T:{{ range .Tools }}{{ .Function }}{{ end }};{{ end }}{{- range $i, $_ := .Messages }}{{ .Role }}={{ .Content }}{{ range .ToolCalls }}[{{ .Function.Name }} {{ .Function.Arguments }}]{{ end }};{{ end }}";
+        let f = PromptFormat::new(Some(src), None, "", "").unwrap();
+        let tools = serde_json::json!([{"type": "function", "function": {"name": "w", "description": "d", "parameters": {"type": "object", "required": ["c"], "properties": {"c": {"type": "string"}}}}}]);
+        let mut call = Message::new("assistant", "");
+        call.tool_calls.push(crate::chat::ToolCall { function: crate::chat::ToolCallFunction { name: "w".into(), arguments: serde_json::json!({"c": "Paris"}) } });
+        let out = f.chat(&[Message::new("user", "hi"), Message::new("user", "there"), call], Some(&tools), None).unwrap();
+        assert_eq!(
+            out,
+            "T:{\"name\":\"w\",\"description\":\"d\",\"parameters\":{\"type\":\"object\",\"required\":[\"c\"],\"properties\":{\"c\":{\"type\":\"string\"}}}};user=hi\n\nthere;assistant=[w {\"c\":\"Paris\"}];"
+        );
+    }
+}

@@ -272,7 +272,15 @@ Ollama's `nemotron-3-nano` and `nemotron-3.5-nano` renderers; Nemotron 3.5's
 multi-token prediction head can draft tokens for speculative decoding
 (opt-in with `VKLLM_DRAFT`); see the
 [reference](docs/reference.md#nemotron-h-mamba2-hybrid) and
-[multi-token prediction](docs/reference.md#multi-token-prediction-nemotron-35)), **mllama** (Llama
+[multi-token prediction](docs/reference.md#multi-token-prediction-nemotron-35)), **qwen4exp**
+(Qwen 4, e.g. qwen4:35b-a3b: four hyper-connection residual streams, Gated
+DeltaNet linear-attention layers with a fixed-size recurrent state, gated
+attention every fourth layer with QSA block selection past 2048 tokens,
+256 SwiGLU experts plus a shared expert, and an Engram n-gram table read
+from the memory-mapped file on the host; text only, the multi-token
+prediction block is not loaded; thinking with reasoning effort and
+Qwen3-Coder-style XML tool calls through a port of Ollama's `qwen4`
+renderer; see the [reference](docs/reference.md#qwen-4-hyper-connections-gated-deltanet-qsa-engram)), **mllama** (Llama
 3.2 Vision 11B: Llama 3.1's text layers with gated cross-attention layers
 reading an image encoder's states; the 32+8-layer encoder with Meta's tiling
 of up to four 560-pixel tiles runs on the GPU; see the
@@ -691,6 +699,33 @@ VKLLM_TEST_DEVICE=1 cargo test --release -p engine --test kernels   # on another
   ```bash
   python3 tools/truncate_gguf.py nemotron-3.5-lightning /tmp/tiny-lightning.gguf --pick 0,1,2,5,52 --vocab 32000
   VKLLM_TEST_NEMOTRON_MTP=/tmp/tiny-lightning.gguf cargo test --release -p engine --test nemotron_mtp -- --nocapture
+  ```
+
+* `engine/tests/qwen4_kernels.rs`: Qwen 4's own kernels (hyper-connection
+  mixing, the Gated DeltaNet preparation, recurrence and gated norm, the
+  Engram gate and convolution, QSA's key pooling, scores, block selection
+  and mask) against CPU math on random data, including state carried over
+  from one call to the next (`VKLLM_TEST_DEVICE=<index>` picks the GPU);
+* `engine/tests/qwen4.rs`: Qwen 4 on the real GGUF in `VKLLM_TEST_QWEN4`
+  (the CPU reference doesn't cover it), once with the 8-bit prompt matmuls
+  and once with the float ones. With the float ones, the same tokens in
+  one batch, in batches of 16 and with the last 8 one at a time must give
+  the same logits (the recurrent states and the Engram history carry
+  across batches) and a rewind must clear the cache. With
+  `VKLLM_TEST_QWEN4_REF`, both runs must match llama.cpp's logits for the
+  same token ids and its greedy continuation, also for a prompt past 2048
+  tokens where QSA keeps only each query's 512 best blocks. The logit
+  tolerance is loose (a fifth of the range, a twenty-fifth on average):
+  this model amplifies rounding, and vkllm's 8-bit and float runs differ
+  from each other about as much as from llama.cpp, while all pick the same
+  tokens. The reference folder comes from a llama.cpp build that knows
+  `qwen4exp` (any small program that evaluates `ids.txt`, writes the last
+  row of `llama_get_logits` as f32 to `logits.bin` and greedy-decodes a
+  few tokens into `greedy.txt`):
+
+  ```bash
+  VKLLM_TEST_QWEN4=/path/to/qwen4.gguf VKLLM_TEST_QWEN4_REF=/path/to/ref VKLLM_TEST_DEVICES=1,2 \
+      cargo test --release -p engine --test qwen4 -- --nocapture
   ```
 
 ## Next steps

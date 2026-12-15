@@ -37,12 +37,20 @@ pub enum Arch {
     /// cross-attention layers between its blocks that attend to the image
     /// encoder's output (see `vision.rs`).
     Mllama,
+    /// Qwen 4 (`qwen4exp`, e.g. Qwen4-35B-A3B): hyper-connections (several
+    /// residual streams mixed before and after every sub-block, see
+    /// [`Qwen4Shape`]), Gated DeltaNet linear attention in three layers of
+    /// four and gated full attention with QSA block-sparse selection in the
+    /// fourth, a mixture of experts with a gated shared expert in every
+    /// layer, and an n-gram hash embedding table (Engram) read on the host
+    /// (see `model/qwen4.rs`).
+    Qwen4,
 }
 
 impl Arch {
     /// The family for a GGUF architecture name (`llama`, `mistral`, `qwen2`,
     /// `qwen3`, `qwen3moe`, `gpt-oss`, `gptoss`, `gemma3`, `gemma4`,
-    /// `nemotron_h`, `nemotron_h_moe`, `mllama`), or `None` if unsupported.
+    /// `nemotron_h`, `nemotron_h_moe`, `mllama`, `qwen4exp`), or `None` if unsupported.
     pub fn from_name(name: &str) -> Option<Self> {
         Some(match name {
             "llama" | "mistral" => Arch::Llama,
@@ -54,6 +62,7 @@ impl Arch {
             "gemma4" => Arch::Gemma4,
             "nemotron_h" | "nemotron_h_moe" => Arch::NemotronH,
             "mllama" => Arch::Mllama,
+            "qwen4exp" => Arch::Qwen4,
             _ => return None,
         })
     }
@@ -103,6 +112,9 @@ pub enum LayerKind {
     /// no RoPE), then a gated feed-forward network. Tokens before the image
     /// (and every token when there is no image) pass through unchanged.
     CrossAttention,
+    /// Qwen 4: Gated DeltaNet linear attention (no KV cache: a fixed-size
+    /// state per value head), then the feed-forward network.
+    DeltaNet,
 }
 
 /// Mamba2 shapes (GGUF `ssm.*`).
@@ -144,6 +156,252 @@ impl Ssm {
     /// Floats of recurrent state per layer: `d_state` per inner dimension.
     pub fn ssm_state_len(&self) -> usize {
         self.d_inner * self.d_state
+    }
+}
+
+/// Qwen 4's Gated DeltaNet shapes (GGUF `ssm.*`, as llama.cpp reads them
+/// for `qwen4exp`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeltaNet {
+    /// Width of the causal convolution over q, k and v (`ssm.conv_kernel`).
+    pub d_conv: usize,
+    /// Query/key heads (`ssm.group_count`).
+    pub n_k_head: usize,
+    /// Value heads, each with its own state, decay and update rate
+    /// (`ssm.time_step_rank`); a multiple of `n_k_head`. Value head `h`
+    /// reads query/key head `h % n_k_head` (the converter tiles them so).
+    pub n_v_head: usize,
+    /// Width of every query, key and value head (`ssm.state_size`).
+    pub head_dim: usize,
+}
+
+impl DeltaNet {
+    /// Query (or key) channels: `n_k_head * head_dim`.
+    pub fn key_dim(&self) -> usize {
+        self.n_k_head * self.head_dim
+    }
+
+    /// Value channels: `n_v_head * head_dim`.
+    pub fn value_dim(&self) -> usize {
+        self.n_v_head * self.head_dim
+    }
+
+    /// Channels through the convolution: q, k and v.
+    pub fn conv_channels(&self) -> usize {
+        2 * self.key_dim() + self.value_dim()
+    }
+
+    /// Floats of convolution state: the last `d_conv - 1` inputs per channel.
+    pub fn conv_state_len(&self) -> usize {
+        (self.d_conv - 1) * self.conv_channels()
+    }
+
+    /// Floats of recurrent state: a `head_dim` × `head_dim` matrix per value head.
+    pub fn state_len(&self) -> usize {
+        self.n_v_head * self.head_dim * self.head_dim
+    }
+}
+
+/// Qwen 4's QSA indexer (`attention.indexer.*`): each full-attention layer
+/// scores blocks of `block` consecutive positions by one pooled key and
+/// attends to the `top_k / block` best blocks plus the query's own
+/// incomplete block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Indexer {
+    /// Indexer query heads (`attention.indexer.head_count`).
+    pub n_head: usize,
+    /// Width of each indexer head (`attention.indexer.key_length`).
+    pub head_dim: usize,
+    /// Positions attended to besides the tail (`attention.indexer.top_k`).
+    pub top_k: usize,
+    /// Positions per block (`attention.compress_ratios`, the same for every
+    /// layer that has one).
+    pub block: usize,
+}
+
+impl Indexer {
+    /// Blocks each query may pick.
+    pub fn top_blocks(&self) -> usize {
+        self.top_k / self.block
+    }
+
+    /// Whether every query at a position below `end` sees all of its
+    /// complete blocks, so that QSA equals dense causal attention.
+    pub fn dense_below(&self, end: usize) -> bool {
+        end / self.block <= self.top_blocks()
+    }
+}
+
+/// Qwen 4's Engram n-gram hash embedding (`ple.*`): for every token, each of
+/// `(ngram - 1) * heads_per_ngram` heads hashes the token with its
+/// predecessors (2-grams up to `ngram`-grams) into a row of the
+/// `per_layer_token_embd` table; the rows, concatenated, are mixed into the
+/// residual streams of layer `layer` through a key/value gate and a causal
+/// convolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ple {
+    /// The layer that reads the table (`ple.layers`; only one is supported).
+    pub layer: usize,
+    /// Longest n-gram hashed (`ple.ngram_size`); also the convolution's dilation.
+    pub ngram: usize,
+    /// Heads per n-gram length (`ple.heads_per_ngram`).
+    pub heads_per_ngram: usize,
+    /// Taps of the causal convolution (`ple.conv_kernel`).
+    pub conv_kernel: usize,
+    /// The token that cuts an n-gram (`ple.eos_token_id`): it and everything
+    /// before it read as this token.
+    pub eos: u64,
+    /// Width of one table row (`embedding_length_per_layer_input`).
+    pub head_dim: usize,
+    /// Per n-gram position multipliers of the hash (`ple.layer_multipliers`).
+    pub multipliers: Vec<u64>,
+    /// First row of each head's range (`ple.head_offsets`).
+    pub offsets: Vec<u64>,
+    /// Rows of each head's range (`ple.head_vocab_sizes`).
+    pub vocab_sizes: Vec<u64>,
+}
+
+impl Ple {
+    /// Hash heads (table rows read per token).
+    pub fn n_heads(&self) -> usize {
+        (self.ngram - 1) * self.heads_per_ngram
+    }
+
+    /// Width of the concatenated rows of one token.
+    pub fn width(&self) -> usize {
+        self.n_heads() * self.head_dim
+    }
+
+    /// Positions of convolution history: `(conv_kernel - 1) * ngram`.
+    pub fn conv_history(&self) -> usize {
+        (self.conv_kernel - 1) * self.ngram
+    }
+
+    /// The table rows of the token at `ctx[0]` with its predecessors
+    /// `ctx[1..]` (nearest first, `None` where there is none), as llama.cpp's
+    /// `qwen4exp` input does it: a missing predecessor or an EOS among them
+    /// reads as EOS from there on back (the token's own EOS cuts nothing);
+    /// n-gram `n` hashes `XOR_j ctx[j] * multipliers[j]` over its `n`
+    /// tokens (wrapping u64), and head `g` of it takes row
+    /// `hash % vocab_sizes[h] + offsets[h]`, `h = (n - 2) * heads_per_ngram + g`.
+    pub fn rows(&self, token: u32, prev: impl Fn(usize) -> Option<u32>, out: &mut Vec<u64>) {
+        let mut ctx = vec![token as u64; self.ngram];
+        let mut cut = false;
+        for (s, c) in ctx.iter_mut().enumerate().skip(1) {
+            let t = if cut { None } else { prev(s) };
+            cut = cut || t.is_none_or(|t| t as u64 == self.eos);
+            *c = if cut { self.eos } else { t.unwrap() as u64 };
+        }
+        for n in 2..=self.ngram {
+            let mut mixed = ctx[0].wrapping_mul(self.multipliers[0]);
+            for j in 1..n {
+                mixed ^= ctx[j].wrapping_mul(self.multipliers[j]);
+            }
+            let base = (n - 2) * self.heads_per_ngram;
+            for g in 0..self.heads_per_ngram {
+                let h = base + g;
+                out.push(mixed % self.vocab_sizes[h] + self.offsets[h]);
+            }
+        }
+    }
+}
+
+/// Qwen 4's extra shapes (see [`Arch::Qwen4`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Qwen4Shape {
+    /// Residual streams (`hyper_connection.count`): the hidden state of a
+    /// token is `hc` rows of `n_embd`.
+    pub hc: usize,
+    /// Width of the low-rank gate of each stream mixer (`hyper_connection.low_rank`).
+    pub hc_rank: usize,
+    /// Linear-attention shapes.
+    pub delta: DeltaNet,
+    /// The QSA indexer of the full-attention layers (`None`: dense attention).
+    pub indexer: Option<Indexer>,
+    /// The Engram table, if the model has one.
+    pub ple: Option<Ple>,
+}
+
+impl Qwen4Shape {
+    /// Reads the `{arch}.hyper_connection.*`, `ssm.*`, `attention.indexer.*`,
+    /// `attention.compress_ratios` and `ple.*` keys (as llama.cpp's
+    /// `qwen4exp` loader does), for a trunk of `n_layer` layers.
+    fn from_gguf(f: &GgufFile, arch: &str, n_layer: usize) -> Result<Self> {
+        let key = |k: &str| format!("{arch}.{k}");
+        let req = |k: &str| f.get_u64(&key(k)).map(|v| v as usize).with_context(|| format!("missing {}", key(k)));
+        let ints = |k: &str| f.get_array(&key(k)).and_then(|a| a.as_i64_vec());
+        let hc = req("hyper_connection.count")?;
+        let hc_rank = req("hyper_connection.low_rank")?;
+        ensure!(hc > 1 && hc_rank > 0, "bad hyper-connection shape ({hc} streams, rank {hc_rank})");
+        let delta = DeltaNet {
+            d_conv: req("ssm.conv_kernel")?,
+            n_k_head: req("ssm.group_count")?,
+            n_v_head: req("ssm.time_step_rank")?,
+            head_dim: req("ssm.state_size")?,
+        };
+        ensure!(
+            delta.d_conv >= 2 && delta.n_k_head > 0 && delta.head_dim > 0 && delta.n_v_head % delta.n_k_head == 0,
+            "unsupported linear attention shape {delta:?}"
+        );
+        if let Some(inner) = f.get_u64(&key("ssm.inner_size")) {
+            ensure!(inner as usize == delta.value_dim(), "{} ({inner}) is not the value width {}", key("ssm.inner_size"), delta.value_dim());
+        }
+        // One block size for every QSA layer; 0 marks a layer without one.
+        let ratios: Vec<usize> = match ints("attention.compress_ratios") {
+            Some(v) => v.iter().map(|&r| r.max(0) as usize).collect(),
+            None => f.get_u64(&key("attention.compress_ratios")).map(|r| vec![r as usize; n_layer]).unwrap_or_default(),
+        };
+        let mut block = 0;
+        for &r in ratios.iter().take(n_layer).filter(|&&r| r > 0) {
+            ensure!(block == 0 || block == r, "QSA layers with different block sizes ({block} and {r}) are not supported");
+            block = r;
+        }
+        let indexer = match (f.get_u64(&key("attention.indexer.head_count")), block) {
+            (Some(n_head), b) if b > 0 => {
+                let ix = Indexer {
+                    n_head: n_head as usize,
+                    head_dim: req("attention.indexer.key_length")?,
+                    top_k: req("attention.indexer.top_k")?,
+                    block: b,
+                };
+                ensure!(ix.n_head > 0 && ix.block > 1 && ix.top_k % ix.block == 0 && ix.top_k > 0, "unsupported QSA indexer {ix:?}");
+                Some(ix)
+            }
+            _ => None,
+        };
+        let ple = match ints("ple.layers") {
+            Some(layers) if !layers.is_empty() => {
+                ensure!(layers.len() == 1, "{} lists {} layers; only one is supported", key("ple.layers"), layers.len());
+                let layer = layers[0] as usize;
+                ensure!(layer < n_layer, "Engram layer {layer} is out of range");
+                let u64s = |k: &str| ints(k).map(|v| v.into_iter().map(|x| x as u64).collect::<Vec<u64>>()).with_context(|| format!("missing {}", key(k)));
+                let p = Ple {
+                    layer,
+                    ngram: req("ple.ngram_size")?,
+                    heads_per_ngram: req("ple.heads_per_ngram")?,
+                    conv_kernel: req("ple.conv_kernel")?,
+                    eos: f.get_u64(&key("ple.eos_token_id")).with_context(|| format!("missing {}", key("ple.eos_token_id")))?,
+                    head_dim: req("embedding_length_per_layer_input")?,
+                    multipliers: u64s("ple.layer_multipliers")?,
+                    offsets: u64s("ple.head_offsets")?,
+                    vocab_sizes: u64s("ple.head_vocab_sizes")?,
+                };
+                ensure!((2..=8).contains(&p.ngram) && p.heads_per_ngram > 0 && p.conv_kernel > 0 && p.head_dim > 0, "unsupported Engram shape");
+                ensure!(p.multipliers.len() >= p.ngram, "{} has too few entries", key("ple.layer_multipliers"));
+                ensure!(
+                    p.offsets.len() >= p.n_heads() && p.vocab_sizes.len() >= p.n_heads() && p.vocab_sizes[..p.n_heads()].iter().all(|&v| v > 0),
+                    "bad Engram head ranges"
+                );
+                Some(p)
+            }
+            _ => None,
+        };
+        Ok(Qwen4Shape { hc, hc_rank, delta, indexer, ple })
+    }
+
+    /// The table rows the Engram layer reads, `max(offset + vocab size)`.
+    pub fn ple_rows(&self) -> u64 {
+        self.ple.as_ref().map_or(0, |p| (0..p.n_heads()).map(|h| p.offsets[h] + p.vocab_sizes[h]).max().unwrap_or(0))
     }
 }
 
@@ -273,6 +531,8 @@ pub struct HParams {
     /// LayerNorm epsilon (`attention.layer_norm_epsilon`): the Nemotron-H
     /// multi-token prediction head ends in a mean-centred LayerNorm.
     pub norm_eps: f32,
+    /// Qwen 4's hyper-connections, linear attention, QSA and Engram shapes.
+    pub qwen4: Option<Qwen4Shape>,
 }
 
 impl HParams {
@@ -281,7 +541,7 @@ impl HParams {
     pub fn from_gguf(f: &GgufFile) -> Result<Self> {
         let arch_name = f.architecture().context("GGUF has no general.architecture")?.to_owned();
         let Some(arch) = Arch::from_name(&arch_name) else {
-            bail!("architecture {arch_name:?} is not supported yet (supported: llama, mistral, qwen2, qwen3, qwen3moe, gpt-oss, gemma3, gemma4, nemotron_h, nemotron_h_moe, mllama)");
+            bail!("architecture {arch_name:?} is not supported yet (supported: llama, mistral, qwen2, qwen3, qwen3moe, gpt-oss, gemma3, gemma4, nemotron_h, nemotron_h_moe, mllama, qwen4exp)");
         };
         let key = |k: &str| format!("{arch_name}.{k}");
         let req = |k: &str| f.get_u64(&key(k)).map(|v| v as usize).with_context(|| format!("missing {}", key(k)));
@@ -289,12 +549,13 @@ impl HParams {
         let n_head = req("attention.head_count")?;
         // Nemotron-H: no KV heads marks a block without attention.
         let hybrid = arch == Arch::NemotronH;
+        let qwen4 = arch == Arch::Qwen4;
         // `block_count` includes the multi-token prediction blocks that
-        // Nemotron 3.5 Lightning appends after its trunk (as llama.cpp does);
-        // the per-layer arrays below cover them too.
+        // Nemotron 3.5 Lightning and Qwen 4 append after their trunk (as
+        // llama.cpp does); the per-layer arrays below cover them too.
         let n_layer_all = req("block_count")?;
-        let n_nextn = if hybrid { f.get_u64(&key("nextn_predict_layers")).unwrap_or(0) as usize } else { 0 };
-        ensure!(n_nextn <= 1, "Nemotron-H with {n_nextn} multi-token prediction blocks is not supported yet (only 1)");
+        let n_nextn = if hybrid || qwen4 { f.get_u64(&key("nextn_predict_layers")).unwrap_or(0) as usize } else { 0 };
+        ensure!(n_nextn <= 1, "{arch_name} with {n_nextn} multi-token prediction blocks is not supported yet (only 1)");
         ensure!(n_nextn < n_layer_all, "bad {}", key("nextn_predict_layers"));
         let n_layer = n_layer_all - n_nextn;
         // A single value, or (Gemma 4, Nemotron-H) one per layer.
@@ -315,6 +576,8 @@ impl HParams {
                 ensure!(v.len() == n_layer_all && v.iter().all(|&n| n >= 0), "bad per-layer {}", key("feed_forward_length"));
                 v.into_iter().map(|n| n as usize).collect()
             }
+            // Qwen 4 has no dense layers, and may not say how wide they would be.
+            None if qwen4 => vec![f.get_u64(&key("feed_forward_length")).or_else(|| f.get_u64(&key("expert_feed_forward_length"))).unwrap_or(0) as usize; n_layer_all],
             None => vec![req("feed_forward_length")?; n_layer_all],
         };
         ff_lens.truncate(n_layer);
@@ -329,9 +592,27 @@ impl HParams {
         } else {
             Vec::new()
         };
+        // Qwen 4: linear attention except in every `full_attention_interval`-th
+        // layer, unless `attention.recurrent_layers` lists them (as llama.cpp reads it).
+        let recurrent: Vec<bool> = if qwen4 {
+            match f.get_array(&key("attention.recurrent_layers")).and_then(|a| a.as_i64_vec()) {
+                Some(v) => {
+                    ensure!(v.len() >= n_layer, "bad {}", key("attention.recurrent_layers"));
+                    v.iter().take(n_layer).map(|&r| r != 0).collect()
+                }
+                None => {
+                    let every = f.get_u64(&key("full_attention_interval")).unwrap_or(4) as usize;
+                    ensure!(every > 0, "bad {}", key("full_attention_interval"));
+                    (0..n_layer).map(|l| (l + 1) % every != 0).collect()
+                }
+            }
+        } else {
+            Vec::new()
+        };
         let kinds: Vec<LayerKind> = (0..n_layer)
             .map(|l| match (hybrid, kv_heads[l] > 0, ff_lens[l] > 0) {
                 _ if cross.contains(&l) => LayerKind::CrossAttention,
+                _ if qwen4 && recurrent[l] => LayerKind::DeltaNet,
                 (false, _, _) => LayerKind::Transformer,
                 (true, true, _) => LayerKind::Attention,
                 (true, false, true) => LayerKind::Ffn,
@@ -477,9 +758,11 @@ impl HParams {
             n_rot: layers.iter().map(|a| a.n_rot).max().unwrap_or(n_rot),
             rope_base,
             rope_freq_scale,
+            // Qwen 4's interleaved M-RoPE is plain NeoX RoPE for text, whose
+            // position is the same in every section.
             rope_mode: match arch {
                 Arch::Llama | Arch::Mllama => 0,
-                Arch::Qwen2 | Arch::Qwen3 | Arch::Qwen3Moe | Arch::GptOss | Arch::Gemma3 | Arch::Gemma4 | Arch::NemotronH => 1,
+                Arch::Qwen2 | Arch::Qwen3 | Arch::Qwen3Moe | Arch::GptOss | Arch::Gemma3 | Arch::Gemma4 | Arch::NemotronH | Arch::Qwen4 => 1,
             },
             rope_scaling,
             rms_eps: f.get_f32(&key("attention.layer_norm_rms_epsilon")).unwrap_or(1e-5),
@@ -492,6 +775,8 @@ impl HParams {
                     norm: f.get_bool(&key("expert_weights_norm")).unwrap_or(false),
                     scale: f.get_f32(&key("expert_weights_scale")).filter(|&s| s > 0.0).unwrap_or(1.0),
                 },
+                // Qwen 4 always renormalises (llama.cpp passes norm_w = true).
+                Arch::Qwen4 => Gating::SoftmaxTopK { norm: true },
                 _ => Gating::SoftmaxTopK { norm: f.get_bool(&key("expert_weights_norm")).unwrap_or(matches!(arch, Arch::Qwen3Moe | Arch::Gemma4)) },
             },
             activation: match arch {
@@ -517,11 +802,12 @@ impl HParams {
             logit_softcap: if gemma { f.get_f32(&key("final_logit_softcapping")).unwrap_or(0.0).max(0.0) } else { 0.0 },
             kinds,
             ssm,
-            n_ff_shexp: if hybrid { f.get_u64(&key("expert_shared_feed_forward_length")).unwrap_or(0) as usize } else { 0 },
+            n_ff_shexp: if hybrid || qwen4 { f.get_u64(&key("expert_shared_feed_forward_length")).unwrap_or(0) as usize } else { 0 },
             n_cross_ctx,
             n_nextn,
             nextn_head_kv,
             norm_eps: f.get_f32(&key("attention.layer_norm_epsilon")).unwrap_or(1e-5),
+            qwen4: if qwen4 { Some(Qwen4Shape::from_gguf(f, &arch_name, n_layer)?) } else { None },
             arch_name: arch_name.clone(),
         };
         if hp.n_expert > 0 {
@@ -636,10 +922,17 @@ impl HParams {
         self.kinds[l] == LayerKind::CrossAttention
     }
 
-    /// Whether the model keeps a recurrent state (Mamba2 blocks), which can
-    /// only move forward: such caches can't be rewound or saved aside.
+    /// Whether the model keeps a recurrent state (Mamba2 blocks, Qwen 4's
+    /// linear attention and Engram convolution), which can only move
+    /// forward: such caches can't be rewound or saved aside.
     pub fn is_recurrent(&self) -> bool {
-        self.ssm.is_some()
+        self.ssm.is_some() || self.qwen4.is_some()
+    }
+
+    /// Floats of hidden state per token between layers (and between
+    /// devices): `n_embd`, or Qwen 4's `hc` streams of it.
+    pub fn n_resid(&self) -> usize {
+        self.n_embd * self.qwen4.as_ref().map_or(1, |q| q.hc)
     }
 
     /// Query heads per KV head (the GQA group size) of layer `l`.

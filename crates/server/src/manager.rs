@@ -97,12 +97,12 @@ pub struct Manager {
 
 /// What a model can do, from its templates and vocabulary (Ollama's
 /// `capabilities`), plus what its Ollama output parser handles (`parser`:
-/// `nemotron-3-nano` and `nemotron-3.5-nano` read reasoning and tool calls).
+/// `nemotron-3-nano`, `nemotron-3.5-nano` and `qwen4` read reasoning and tool calls).
 pub fn capabilities(jinja: Option<&str>, go: Option<&str>, tok: Option<&engine::tokenizer::Tokenizer>, parser: Option<&str>) -> Vec<&'static str> {
     // Like Ollama: the template in use decides (Ollama's, else the GGUF's).
     let t = go.filter(|g| !g.trim().is_empty()).or(jinja).unwrap_or("");
     let mut caps = vec!["completion"];
-    let parsed = matches!(parser, Some("nemotron-3-nano" | "nemotron-3.5-nano"));
+    let parsed = matches!(parser, Some("nemotron-3-nano" | "nemotron-3.5-nano" | "qwen4"));
     if t.contains("tools") || t.contains(".Tools") || parsed {
         caps.push("tools");
     }

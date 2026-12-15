@@ -209,6 +209,65 @@ push_struct!(
     /// (cross-attention to image tokens).
     FlashPrefillParams { n_tok: u32, n_head: u32, n_kv: u32, pos0: u32, ctx: u32, window: u32, has_sink: u32, scale: f32, ring: u32, kv_len: u32 });
 
+push_struct!(
+    /// `swiglu` on fused gate/up rows (Qwen 4's `ffn_gate_up_exps`):
+    /// `OUT[t][out_off + j] = silu(IN[t][in_off + j]) * IN[t][in_off + half + j]`.
+    SplitGluParams { n_tok: u32, half: u32, in_stride: u32, in_off: u32, out_stride: u32, out_off: u32 });
+push_struct!(
+    /// `hc_norm`: `rows` rows of `n` floats from float offset `x_off`, each
+    /// RMS-normed and multiplied by weight row `row % period`.
+    HcNormParams { n: u32, rows: u32, x_off: u32, period: u32, eps: f32 });
+push_struct!(
+    /// `hc_split`: `LO[t][i] = silu(D[t * d_stride + i] * inv)` for `i < lr`.
+    HcSplitParams { n_tok: u32, lr: u32, d_stride: u32, inv: f32 });
+push_struct!(
+    /// `hc_pre`: `Y[t][c] = inv * Σ_s XN[t][s][c] · sigmoid(G[t][s][c])` over `hc` streams of `n`.
+    HcPreParams { n_tok: u32, n: u32, hc: u32, inv: f32 });
+push_struct!(
+    /// `hc_post`: adds a sub-block output (plus, with `has_shared`, a
+    /// sigmoid-gated shared expert output) to each of `hc` streams of `n`,
+    /// weighted by `2 · sigmoid(D[t * d_stride + d_off + s] · inv)`.
+    HcPostParams { n_tok: u32, n: u32, hc: u32, d_stride: u32, d_off: u32, inv: f32, has_shared: u32 });
+push_struct!(
+    /// `attn_gate`: mode 0 copies the queries out of per-head [query | gate]
+    /// rows; mode 1 multiplies the attention output by the gate's sigmoid.
+    AttnGateParams { n_tok: u32, n_head: u32, hd: u32, mode: u32 });
+push_struct!(
+    /// `gdn_prep`: L2 norms of `n_k` query and key heads of `hd` in rows of
+    /// `x_stride`, and beta / decay of `n_v` heads.
+    GdnPrepParams { n_tok: u32, n_k: u32, hd: u32, x_stride: u32, n_v: u32, eps: f32 });
+push_struct!(
+    /// `gdn_scan`: the Gated DeltaNet recurrence of `n_v` value heads (query
+    /// and key head `h % n_k`) of `hd`, output scaled by `scale`.
+    GdnScanParams { n_tok: u32, n_v: u32, n_k: u32, hd: u32, x_stride: u32, scale: f32 });
+push_struct!(
+    /// `gdn_norm`: RMS norm per head of `hd` times weight, gated by
+    /// `sigmoid(Z[t * z_stride + z_off + ..])`.
+    GdnNormParams { n_tok: u32, n_head: u32, hd: u32, z_stride: u32, z_off: u32, eps: f32 });
+push_struct!(
+    /// `ple_gate`: Qwen 4's Engram gate over `hc` streams of `n`.
+    PleGateParams { n_tok: u32, n: u32, hc: u32, eps: f32 });
+push_struct!(
+    /// `ple_conv`: depthwise causal convolution of `k_len` taps dilated by
+    /// `dil` over `ch` channels, added to the residual with the gated values.
+    PleConvParams { n_tok: u32, ch: u32, k_len: u32, dil: u32 });
+push_struct!(
+    /// `qsa_pool`: mode 0 pools, norms and rotates the keys of blocks
+    /// `b0 + workgroup` (`block` positions of `dim`, rotary size `n_rot`);
+    /// mode 1 keeps this call's last raw keys for the next calls.
+    QsaPoolParams { b0: u32, n_tok: u32, pos0: u32, dim: u32, n_rot: u32, block: u32, eps: f32, mode: u32 });
+push_struct!(
+    /// `qsa_score`: indexer scores of `n_tok` tokens at `pos0..` over
+    /// `n_blocks` block keys (`n_head` heads of `dim`), scaled by `scale`.
+    QsaScoreParams { n_tok: u32, pos0: u32, n_head: u32, dim: u32, n_blocks: u32, block: u32, scale: f32 });
+push_struct!(
+    /// `qsa_select`: each token's score threshold for its `top` best blocks.
+    QsaSelectParams { n_tok: u32, pos0: u32, n_blocks: u32, block: u32, top: u32 });
+push_struct!(
+    /// `qsa_mask`: drops the positions of unpicked blocks from the attention
+    /// scores of `n_tok` tokens at `pos0..` (`n_head` heads, `kv_len` positions).
+    QsaMaskParams { n_tok: u32, n_head: u32, pos0: u32, kv_len: u32, n_blocks: u32, block: u32 });
+
 /// Output tile of mul_mat (BM x BN in the shader).
 pub const GEMM_ROWS: u32 = 128;
 /// Output tile of mul_mat along tokens (BN in the shader).
@@ -381,6 +440,65 @@ fn spirv_words(name: &str) -> Result<Vec<u32>> {
 pub(crate) fn make(dev: &Device, name: &str, bindings: &[Access], push: usize) -> Result<Kernel> {
     let words = spirv_words(name)?;
     dev.create_kernel(&KernelDesc { name, spirv: &words, bindings, push_constant_bytes: push as u32 })
+}
+
+/// The kernels only Qwen 4 (`qwen4exp`) uses, built when one of its shards
+/// loads (see `model/qwen4.rs` and the shaders of the same names).
+pub struct Qwen4Kernels {
+    /// Per-stream RMS norm of the hyper-connection streams ([`HcNormParams`]).
+    pub hc_norm: Kernel,
+    /// The mixer's low-rank SiLU input ([`HcSplitParams`]).
+    pub hc_split: Kernel,
+    /// The mixer's gated mean over the streams ([`HcPreParams`]).
+    pub hc_pre: Kernel,
+    /// Adds a sub-block's output to every stream ([`HcPostParams`]).
+    pub hc_post: Kernel,
+    /// Gated attention's query split and output gate ([`AttnGateParams`]).
+    pub attn_gate: Kernel,
+    /// Gated DeltaNet q/k L2 norms, beta and decay ([`GdnPrepParams`]).
+    pub gdn_prep: Kernel,
+    /// The Gated DeltaNet recurrence ([`GdnScanParams`]).
+    pub gdn_scan: Kernel,
+    /// Gated DeltaNet's per-head norm and `sigmoid(z)` gate ([`GdnNormParams`]).
+    pub gdn_norm: Kernel,
+    /// The Engram gate per stream ([`PleGateParams`]).
+    pub ple_gate: Kernel,
+    /// The Engram convolution, added to the streams ([`PleConvParams`]).
+    pub ple_conv: Kernel,
+    /// QSA's pooled block keys ([`QsaPoolParams`]).
+    pub qsa_pool: Kernel,
+    /// QSA's indexer scores per block ([`QsaScoreParams`]).
+    pub qsa_score: Kernel,
+    /// QSA's per-query score threshold ([`QsaSelectParams`]).
+    pub qsa_select: Kernel,
+    /// QSA's mask of unpicked blocks ([`QsaMaskParams`]).
+    pub qsa_mask: Kernel,
+    /// SwiGLU on fused gate/up expert rows ([`SplitGluParams`]).
+    pub swiglu: Kernel,
+}
+
+impl Qwen4Kernels {
+    /// Builds the pipelines on `dev`.
+    pub fn new(dev: &Device) -> Result<Self> {
+        use Access::*;
+        Ok(Qwen4Kernels {
+            hc_norm: make(dev, "hc_norm", &[Read, Read, Write], size_of::<HcNormParams>())?,
+            hc_split: make(dev, "hc_split", &[Read, Write], size_of::<HcSplitParams>())?,
+            hc_pre: make(dev, "hc_pre", &[Read, Read, Write], size_of::<HcPreParams>())?,
+            hc_post: make(dev, "hc_post", &[ReadWrite, Read, Read, Read, Read], size_of::<HcPostParams>())?,
+            attn_gate: make(dev, "attn_gate", &[ReadWrite, Read], size_of::<AttnGateParams>())?,
+            gdn_prep: make(dev, "gdn_prep", &[ReadWrite, ReadWrite, Read, Read], size_of::<GdnPrepParams>())?,
+            gdn_scan: make(dev, "gdn_scan", &[Read, Read, ReadWrite, Write], size_of::<GdnScanParams>())?,
+            gdn_norm: make(dev, "gdn_norm", &[ReadWrite, Read, Read], size_of::<GdnNormParams>())?,
+            ple_gate: make(dev, "ple_gate", &[Read, Read, Read, Read, Read, Write], size_of::<PleGateParams>())?,
+            ple_conv: make(dev, "ple_conv", &[Read, Read, ReadWrite, Read, ReadWrite], size_of::<PleConvParams>())?,
+            qsa_pool: make(dev, "qsa_pool", &[Read, ReadWrite, Read, Read, ReadWrite], size_of::<QsaPoolParams>())?,
+            qsa_score: make(dev, "qsa_score", &[Read, Read, Write], size_of::<QsaScoreParams>())?,
+            qsa_select: make(dev, "qsa_select", &[Read, Write], size_of::<QsaSelectParams>())?,
+            qsa_mask: make(dev, "qsa_mask", &[ReadWrite, Read, Read], size_of::<QsaMaskParams>())?,
+            swiglu: make(dev, "swiglu", &[Read, Write], size_of::<SplitGluParams>())?,
+        })
+    }
 }
 
 /// Splits a 1-D dispatch of `groups` workgroups over x and y to stay within limits.

@@ -257,7 +257,7 @@ pub(super) fn build(
                 down: need(tensors, &w("ffn_down.weight"))?,
                 down_b: take(tensors, &w("ffn_down.bias")),
             }),
-            LayerKind::Transformer | LayerKind::CrossAttention => bail!("layer {l}: not a Nemotron-H block"),
+            LayerKind::Transformer | LayerKind::CrossAttention | LayerKind::DeltaNet => bail!("layer {l}: not a Nemotron-H block"),
         };
         ensure!(norm.ty == GgmlType::F32, "layer {l}: norm weights must be F32");
         match &mixer {

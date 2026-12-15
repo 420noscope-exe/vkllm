@@ -26,6 +26,7 @@ mod cross;
 mod draft;
 mod hybrid;
 mod mtp;
+mod qwen4;
 pub use draft::{MAX_DRAFT, draft_reserve};
 pub use mtp::{MTP_MAX_DRAFT, nextn_from_env};
 
@@ -267,6 +268,8 @@ struct Shard {
     layers: Vec<Layer>,
     /// Nemotron-H's blocks (then `layers` is empty).
     hybrid: Vec<hybrid::Block>,
+    /// Qwen 4's layers, final mixer and kernels (then `layers` is empty).
+    qwen4: Option<qwen4::Qwen4>,
     output_norm: Option<Tensor>,
     output: Option<Tensor>,
     act: Act,
@@ -712,15 +715,23 @@ impl Model {
         if let Some(s) = &hp.ssm {
             hybrid::check_shape(s)?;
         }
+        if hp.qwen4.is_some() {
+            qwen4::check_shape(&hp)?;
+        }
         let layer_weights: Vec<u64> = (0..hp.n_layer).map(|l| bytes_of(&layer_names(l))).collect::<Result<_>>()?;
         // Nemotron 3.5's multi-token prediction head (on the last device),
         // and the Mamba2 state snapshots it needs.
-        let nextn = hp.n_nextn > 0 && opts.nextn;
+        // (Qwen 4's head is not supported yet: it is left on disk.)
+        let nextn = hp.n_nextn > 0 && opts.nextn && hp.arch == Arch::NemotronH;
         let snaps = if nextn { MTP_MAX_DRAFT } else { 0 };
         let nextn_weights = if nextn { bytes_of(&mtp::tensor_names(&gguf, hp.n_layer))? } else { 0 };
         // The last device's fixed share: output weights, plus room kept
         // for a draft model, plus Llama 3.2 Vision's image encoder.
-        let output_weights = bytes_of(&[output_name.to_owned(), "output_norm.weight".to_owned()])?
+        let head_names: Vec<String> = match hp.arch {
+            Arch::Qwen4 => qwen4::head_tensor_names().iter().map(|n| n.to_string()).collect(),
+            _ => vec!["output_norm.weight".to_owned()],
+        };
+        let output_weights = bytes_of(&[&[output_name.to_owned()], &head_names[..]].concat())?
             + opts.reserve_last
             + nextn_weights
             + crate::vision::gpu_bytes(&gguf)?;
@@ -735,7 +746,8 @@ impl Model {
                 }
                 LayerKind::Mamba => hp.ssm.as_ref().map_or(0, |s| hybrid::state_bytes(s, snaps)),
                 LayerKind::Ffn => 0,
-            };
+                LayerKind::DeltaNet => 0,
+            } + qwen4::state_bytes(&hp, l, n_ctx);
             Budget {
                 layer_weights: layer_weights.clone(),
                 layer_cache: (0..hp.n_layer).map(kv_layer).collect(),
@@ -859,9 +871,10 @@ impl Model {
             None
         };
 
-        // Upload is done; let the OS drop page-cache copies of GPU-only tensors.
+        // Upload is done; let the OS drop page-cache copies of GPU-only
+        // tensors (not of the tables read on the host).
         for t in &gguf.tensors {
-            if t.name != embd.name {
+            if t.name != embd.name && !t.name.starts_with("per_layer_token_embd.") {
                 gguf.release_pages(t);
             }
         }
@@ -916,7 +929,9 @@ impl Model {
         let per_tok = hp.n_embd * 2 + hp.n_head * hp.head_dim * 2 + hp.n_head_kv * hp.head_dim * 2 + hp.n_ff.max(hp.n_ff_shexp) * 2 + max_k.div_ceil(3) + experts + ssm;
         let f = 4u64;
         let scores = SCORES_BUDGET.min((hp.n_head * n_batch * n_ctx) as u64 * f).max((hp.n_head * hp.n_cross_ctx) as u64 * f);
-        (per_tok * n_batch) as u64 * f + scores + (hp.n_vocab as u64 * f) * 2
+        // Qwen 4: the residual streams are `hc` rows wide (x, the hand-offs).
+        let resid = ((hp.n_resid() - hp.n_embd) * 3 * n_batch) as u64 * f;
+        (per_tok * n_batch) as u64 * f + scores + (hp.n_vocab as u64 * f) * 2 + resid + qwen4::scratch_bytes(hp, n_ctx, n_batch)
     }
 
     /// Splits layers over devices: by `split` if given, else by free memory.
@@ -1344,22 +1359,25 @@ impl Model {
         if self.shards.len() < 2 || chunk == 0 || n_tokens <= chunk { 0 } else { chunk }
     }
 
-    /// Embedding lookup on the host, straight into device 0's input buffer.
+    /// Embedding lookup on the host, straight into device 0's input buffer
+    /// (Qwen 4: one copy per residual stream).
     fn fill_input(&mut self, tokens: &[u32]) -> Result<()> {
         let e = self.hp.n_embd;
+        let r = self.hp.n_resid();
         let data = self.gguf.tensor_data(&self.embd);
         let rb = self.embd.row_bytes() as usize;
         let input = self.shards[0].io_in.mapped_mut().context("input buffer is not mapped")?;
         for (t, &tok) in tokens.iter().enumerate() {
             let row = &data[tok as usize * rb..(tok as usize + 1) * rb];
             gguf::dequant::dequantize(self.embd.ty, row, &mut self.embd_row)?;
-            let dst = &mut input[t * e * 4..(t + 1) * e * 4];
             let sc = self.hp.embd_scale;
-            for (d, v) in dst.chunks_exact_mut(4).zip(&self.embd_row) {
-                d.copy_from_slice(&(v * sc).to_le_bytes());
+            for dst in input[t * r * 4..(t + 1) * r * 4].chunks_exact_mut(e * 4) {
+                for (d, v) in dst.chunks_exact_mut(4).zip(&self.embd_row) {
+                    d.copy_from_slice(&(v * sc).to_le_bytes());
+                }
             }
         }
-        self.shards[0].io_in.flush(0, (tokens.len() * e * 4) as u64)
+        self.shards[0].io_in.flush(0, (tokens.len() * r * 4) as u64)
     }
 
     /// Runs a prompt as micro-batches of `micro` tokens pipelined across the
@@ -1368,7 +1386,7 @@ impl Model {
     /// top-k candidates of the last token. Devices keep their order per
     /// micro-batch, so every KV cache is written in position order.
     fn forward_pipelined(&mut self, tokens: &[u32], micro: usize, top: TopReq) -> Result<()> {
-        let e = self.hp.n_embd;
+        let e = self.hp.n_resid();
         let n_shards = self.shards.len();
         let pos_start = self.cache.len();
         let chunks: Vec<&[u32]> = tokens.chunks(micro).collect();
@@ -1381,6 +1399,9 @@ impl Model {
                 }
                 if i + 1 == n_shards {
                     self.fill_nextn(chunks[j])?;
+                }
+                if self.shards[i].qwen4.as_ref().is_some_and(|q| q.ple_input().is_some()) {
+                    self.fill_ple(tokens, pos_start, j * micro, chunks[j].len())?;
                 }
                 let pos0 = pos_start + j * micro;
                 let last = i + 1 == n_shards;
@@ -1416,10 +1437,11 @@ impl Model {
     fn forward_mode(&mut self, tokens: &[u32], pos0: usize, hidden: bool, top: Option<TopReq>, snap: usize) -> Result<()> {
         self.fill_input(tokens)?;
         self.fill_nextn(tokens)?;
+        self.fill_ple(tokens, pos0, 0, tokens.len())?;
         // Only the batch just verified can have drafts rejected (`uncache`).
         self.verify_len = 0;
         let n = tokens.len();
-        let e = self.hp.n_embd;
+        let e = self.hp.n_resid();
         let n_shards = self.shards.len();
         // Profile single-token steps; a prompt batch starts a new response.
         // $VKLLM_PROFILE_PROMPT: profile prompt batches too (they otherwise reset it).
@@ -1579,6 +1601,10 @@ impl Shard {
         let mut plans: Vec<Planned> = Vec::new();
         for l in layers.clone() {
             for name in layer_names(l) {
+                // Qwen 4's Engram convolution is converted on the host (see qwen4::build).
+                if name.ends_with(".ple_conv1d.weight") {
+                    continue;
+                }
                 plans.push(plan_tensor(tensor_info(gguf, &name)?, limits)?);
             }
         }
@@ -1590,7 +1616,11 @@ impl Shard {
             }
         }
         if last {
-            plans.push(plan_tensor(tensor_info(gguf, "output_norm.weight")?, limits)?);
+            // Qwen 4's final stream mixer stands in for the output norm.
+            let head: &[&str] = if hp.arch == Arch::Qwen4 { &qwen4::head_tensor_names() } else { &["output_norm.weight"] };
+            for name in head {
+                plans.push(plan_tensor(tensor_info(gguf, name)?, limits)?);
+            }
             let mut out = plan_tensor(tensor_info(gguf, output_name)?, limits)?;
             out.name = "output.weight".into();
             plans.push(out);
@@ -1687,7 +1717,7 @@ impl Shard {
         } else {
             (Vec::new(), 0)
         };
-        for l in layers.clone().filter(|_| hp.arch != Arch::NemotronH) {
+        for l in layers.clone().filter(|_| !matches!(hp.arch, Arch::NemotronH | Arch::Qwen4)) {
             let w = |n: &str| format!("blk.{l}.{n}");
             if hp.is_cross(l) {
                 let layer = cross::build(gguf, hp, l, &mut tensors, rope, &mut caches)?;
@@ -1840,8 +1870,15 @@ impl Shard {
         let split_len = 256usize.max(n_ctx.div_ceil(64));
         let max_splits = n_ctx.div_ceil(split_len) as u64;
         let ml_off = (max_splits * qd * f).div_ceil(align) * align;
+        let (qwen4, qwen4_state) = if hp.arch == Arch::Qwen4 {
+            let (q, b) = qwen4::build(&dev, gguf, hp, layers.clone(), last, &mut tensors, &mut caches, rope, n_ctx, n_batch, q_chunk, opts.allow_host_memory)?;
+            (Some(q), b)
+        } else {
+            (None, 0)
+        };
+        let n_resid = hp.n_resid() as u64;
         let mut sizes = vec![
-            nb * hp.n_embd as u64 * f,                            // x
+            nb * n_resid * f,                                     // x (Qwen 4: hc streams)
             nb * hp.n_embd as u64 * f,                            // cur
             nb * qd * f,                                          // q
             nb * kd * f,                                          // k
@@ -1854,8 +1891,8 @@ impl Shard {
         ];
         let pairs = nb * hp.n_expert_used as u64;
         if hp.n_expert > 0 {
-            // Gemma 4's fused gate/up rows produce both halves into `up`.
-            let up_rows = if gemma4_moe { 2 } else { 1 };
+            // Gemma 4's (and Qwen 4's, if merged) fused gate/up rows produce both halves into `up`.
+            let up_rows = if gemma4_moe || hp.arch == Arch::Qwen4 { 2 } else { 1 };
             sizes.extend([
                 nb * hp.n_expert as u64 * f,          // router logits
                 pairs * 4,                            // expert ids
@@ -1876,13 +1913,15 @@ impl Shard {
             let exp_k = hp.n_expert_used * hp.n_ff_exp;
             // The multi-token prediction head's input rows are 2·n_embd wide.
             let nextn_k = if nextn { 2 * hp.n_embd } else { 0 };
-            let max_k = hp.n_embd.max(hp.n_head * hp.head_dim).max(hp.n_ff).max(hp.n_ff_shexp).max(ssm_k).max(exp_k).max(nextn_k) as u64;
+            // Qwen 4: the stream mixers read all hc streams; the linear-attention output is value_dim wide.
+            let q4_k = hp.qwen4.as_ref().map_or(0, |q| hp.n_resid().max(q.delta.value_dim()));
+            let max_k = hp.n_embd.max(hp.n_head * hp.head_dim).max(hp.n_ff).max(hp.n_ff_shexp).max(ssm_k).max(exp_k).max(nextn_k).max(q4_k) as u64;
             sizes.extend([nb * max_k, nb * max_k / 32 * 8]);
         }
         if let Some(s) = &hp.ssm {
             sizes.extend(hybrid::SsmAct::sizes(s, n_batch));
         }
-        let scratch_bytes: u64 = sizes.iter().sum();
+        let scratch_bytes: u64 = sizes.iter().sum::<u64>() + qwen4::scratch_bytes(hp, n_ctx, n_batch);
         let mut host_scratch = false;
         let mut scratch = match dev.create_buffers(&sizes, MemoryKind::Device) {
             Ok(b) => b,
@@ -1917,8 +1956,8 @@ impl Shard {
             ssm: hp.ssm.map(|_| hybrid::SsmAct::new(&mut next)),
         };
 
-        let io_in = dev.create_buffer(nb * hp.n_embd as u64 * f, MemoryKind::Host)?;
-        let out_len = if last { hp.n_vocab as u64 } else { nb * hp.n_embd as u64 };
+        let io_in = dev.create_buffer(nb * n_resid * f, MemoryKind::Host)?;
+        let out_len = if last { hp.n_vocab as u64 } else { nb * n_resid };
         let io_out = dev.create_buffer(out_len * f, MemoryKind::Readback)?;
         let dummy = dev.create_buffer(16, MemoryKind::Device)?;
         let hidden_out = if last { Some(dev.create_buffer(nb * hp.n_embd as u64 * f, MemoryKind::Readback)?) } else { None };
@@ -1951,6 +1990,7 @@ impl Shard {
             rec,
             layers: layer_list,
             hybrid,
+            qwen4,
             output_norm,
             output,
             act,
@@ -1969,7 +2009,7 @@ impl Shard {
                 layers,
                 output: last,
                 weight_bytes,
-                cache_bytes: kv_sizes.iter().sum::<u64>() + state_bytes,
+                cache_bytes: kv_sizes.iter().sum::<u64>() + state_bytes + qwen4_state,
                 scratch_bytes,
                 weights_in_host_memory: host_weights,
                 cache_in_host_memory: host_cache,
@@ -2062,6 +2102,29 @@ impl Shard {
         bias: Option<&Tensor>,
         accumulate: bool,
     ) -> Result<()> {
+        Self::matmul_at(rec, kernels, dummy, q8, sg, w, x, y, n, y_stride, 0, bias, accumulate)
+    }
+
+    /// [`Shard::matmul`] into the columns from `y_col` on of each output row
+    /// (`y_stride` floats): Qwen 4 lays two projections of one input side by
+    /// side, as its merged tensors would.
+    #[allow(clippy::too_many_arguments)]
+    fn matmul_at(
+        rec: &mut Recorder,
+        kernels: &Kernels,
+        dummy: &Buffer,
+        q8: Option<&(Buffer, Buffer)>,
+        sg: u32,
+        w: &Tensor,
+        x: &Buffer,
+        y: &Buffer,
+        n: usize,
+        y_stride: usize,
+        y_col: usize,
+        bias: Option<&Tensor>,
+        accumulate: bool,
+    ) -> Result<()> {
+        let y_col = y_col as u32;
         let flags = if bias.is_some() { MAT_BIAS } else { 0 } | if accumulate { MAT_ACCUMULATE } else { 0 };
         let b = bias.map_or(dummy.whole(), |b| b.whole());
         // Prompts: 8-bit products where the format has them.
@@ -2070,7 +2133,7 @@ impl Shard {
             let (xq, xs) = (xq.slice(0, nk), xs.slice(0, nk / 32 * 8));
             kernels.quantize_q8(rec, x.slice(0, nk * f), xq, xs, n as u32, w.k)?;
             for c in &w.chunks {
-                let p = MatParams { m: c.rows, k: w.k, n: n as u32, d_off: c.d_off, y_off: c.row0, y_stride: y_stride as u32, flags, b_off: c.row0 };
+                let p = MatParams { m: c.rows, k: w.k, n: n as u32, d_off: c.d_off, y_off: y_col + c.row0, y_stride: y_stride as u32, flags, b_off: c.row0 };
                 kernels.matmul_q8(rec, kern, c.buf.whole(), p, xq, xs, y.whole(), b)?;
             }
             return Ok(());
@@ -2081,7 +2144,7 @@ impl Shard {
                 k: w.k,
                 n: n as u32,
                 d_off: c.d_off,
-                y_off: c.row0,
+                y_off: y_col + c.row0,
                 y_stride: y_stride as u32,
                 flags,
                 b_off: c.row0,
@@ -2203,7 +2266,7 @@ impl Shard {
         let rope_mscale = self.rope_mscale;
         let (cross_from, cross_len) = (self.cross_from, self.cross_len);
         let Shard {
-            rec, layers, hybrid, output_norm, output, act, io_in, io_out, hidden_out, top: top_bufs, mtp, restore, dummy, rope_tables, kernels: k, ..
+            rec, layers, hybrid, qwen4, output_norm, output, act, io_in, io_out, hidden_out, top: top_bufs, mtp, restore, dummy, rope_tables, kernels: k, ..
         } = self;
         let q8 = act.q8.as_ref();
         let e = hp.n_embd;
@@ -2217,7 +2280,9 @@ impl Shard {
         if let Some(m) = mtp.as_mut() {
             m.record_seed(rec, e)?;
         }
-        rec.copy(io_in.slice(0, (n * e) as u64 * f), act.x.slice(0, (n * e) as u64 * f))?;
+        // The hidden state crossing devices (Qwen 4: all residual streams).
+        let r = hp.n_resid();
+        rec.copy(io_in.slice(0, (n * r) as u64 * f), act.x.slice(0, (n * r) as u64 * f))?;
         let _ = first;
 
         // Matmul FLOPs of one layer for this batch (active experts only), plus attention.
@@ -2243,6 +2308,10 @@ impl Shard {
         if !hybrid.is_empty() {
             let ctx = hybrid::Ctx { k, act, dummy, sg, q_chunk, split_len, ml_off, submit_flops };
             Self::record_hybrid(rec, &ctx, hp, hybrid, n, pos0, n_ctx, snap)?;
+        }
+        if let Some(q4) = qwen4.as_ref() {
+            let ctx = hybrid::Ctx { k, act, dummy, sg, q_chunk, split_len, ml_off, submit_flops };
+            Self::record_qwen4(rec, &ctx, hp, q4, rope_tables, n, pos0, n_ctx)?;
         }
 
         for (li, layer) in layers.iter().enumerate() {
@@ -2549,14 +2618,24 @@ impl Shard {
         if let Some(m) = mtp.as_ref() {
             Self::rms(rec, k, &act.x, 0, output_norm.as_ref().unwrap(), m.hidden_rows(), n, e, hp.rms_eps)?;
         }
+        // Qwen 4's final mixer writes the normed rows to act.cur itself.
+        let head = |rec: &mut Recorder, act: &Act, row0: usize, rows: usize| -> Result<()> {
+            match (qwen4.as_ref(), output_norm.as_ref()) {
+                (Some(q4), _) => {
+                    let ctx = hybrid::Ctx { k, act, dummy, sg, q_chunk, split_len, ml_off, submit_flops };
+                    Self::record_qwen4_head(rec, &ctx, hp, q4, row0, rows)
+                }
+                (None, Some(on)) => Self::rms(rec, k, &act.x, row0 * e, on, &act.cur, rows, e, hp.rms_eps),
+                (None, None) => bail!("this device has no output norm"),
+            }
+        };
         if last && hidden {
-            let on = output_norm.as_ref().unwrap();
-            Self::rms(rec, k, &act.x, 0, on, &act.cur, n, e, hp.rms_eps)?;
+            head(rec, act, 0, n)?;
             let out = hidden_out.as_ref().unwrap();
             rec.copy(act.cur.slice(0, (n * e) as u64 * f), out.slice(0, (n * e) as u64 * f))?;
         } else if last {
-            let (on, out, logits) = (output_norm.as_ref().unwrap(), output.as_ref().unwrap(), act.logits.as_ref().unwrap());
-            Self::rms(rec, k, &act.x, (n - 1) * e, on, &act.cur, 1, e, hp.rms_eps)?;
+            let (out, logits) = (output.as_ref().unwrap(), act.logits.as_ref().unwrap());
+            head(rec, act, n - 1, 1)?;
             Self::matmul(rec, k, dummy, q8, sg, out, &act.cur, logits, 1, hp.n_vocab, None, false)?;
             if hp.logit_softcap > 0.0 {
                 let sp = ScaleParams { n: hp.n_vocab as u32, s: 1.0, cap: hp.logit_softcap };
@@ -2575,7 +2654,7 @@ impl Shard {
                 _ => rec.copy(logits.whole(), io_out.whole())?,
             }
         } else {
-            rec.copy(act.x.slice(0, (n * e) as u64 * f), io_out.slice(0, (n * e) as u64 * f))?;
+            rec.copy(act.x.slice(0, (n * r) as u64 * f), io_out.slice(0, (n * r) as u64 * f))?;
         }
         if let Some(m) = mtp.as_ref() {
             let ctx = hybrid::Ctx { k, act, dummy, sg, q_chunk, split_len, ml_off, submit_flops };

@@ -127,6 +127,9 @@ fn bytes_to_unicode() -> [char; 256] {
 // Pre-tokenizer patterns (from llama.cpp's llama-vocab.cpp).
 const RE_LLAMA3: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const RE_QWEN2: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+/// Qwen 3.5 and Qwen 4 (`qwen35`, `qwen4`): Qwen 2's, with combining marks
+/// kept with their letters (llama.cpp's LLAMA_VOCAB_PRE_TYPE_QWEN35).
+const RE_QWEN35: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const RE_GPT2: &str = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+";
 const RE_DIGITS: &str = r"\p{N}";
 // Tekken (Mistral, Nemotron-H): letters may carry combining marks (\p{M}), as
@@ -136,7 +139,8 @@ const RE_GPT4O: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{L
 
 fn pre_patterns(pre: &str) -> Vec<&'static str> {
     match pre {
-        "qwen2" | "deepseek-r1-qwen" | "megrez" | "hunyuan" | "qwen35" => vec![RE_QWEN2],
+        "qwen2" | "deepseek-r1-qwen" | "megrez" | "hunyuan" => vec![RE_QWEN2],
+        "qwen35" | "qwen4" => vec![RE_QWEN35],
         "smollm" | "starcoder" | "refact" | "command-r" | "codeshell" | "exaone" | "minerva" => vec![RE_DIGITS, RE_GPT2],
         "gpt-2" | "gpt2" | "phi-2" | "olmo" | "jais" | "stablelm2" | "mpt" | "poro-chat" | "bloom" => vec![RE_GPT2],
         // llama.cpp treats "pixtral" as Tekken (Nemotron 3.5 Lightning's label).

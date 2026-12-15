@@ -28,7 +28,8 @@ const PLAIN: &[&str] = &[
     "moe_combine", "penalize", "topk", "flash_attn", "ln_mod", "gate_add", "rope_tab", "swiglu", "ew", "group_norm",
     "group_norm_apply", "conv2d", "softmax_rows", "flash_prefill", "qk_rope_store", "flash_decode",
     "flash_decode_merge", "quantize_q8", "glu_fused", "moe_wscale", "ssm_conv", "ssm_scan", "ssm_scan_r4", "ssm_norm", "moe_sort",
-    "moe_route_sigmoid", "nextn_concat", "layer_norm",
+    "moe_route_sigmoid", "nextn_concat", "layer_norm", "hc_norm", "hc_split", "hc_pre", "hc_post", "attn_gate", "gdn_prep",
+    "gdn_scan", "gdn_norm", "ple_gate", "ple_conv", "qsa_pool", "qsa_score", "qsa_select", "qsa_mask",
 ];
 
 /// Flags for `//!if <flag>` … `//!endif` blocks: a plain shader that has

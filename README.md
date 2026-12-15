@@ -240,7 +240,9 @@ Known gaps:
 * **`format` with a JSON schema** is constrained to valid JSON only; the schema
   itself is not yet enforced (`"json"` is exact).
 * `options` that only make sense for llama.cpp (`num_gpu`, `num_thread`,
-  `use_mmap`, …) are ignored; `num_ctx` and `num_batch` are honoured.
+  `use_mmap`, …) are ignored; `num_ctx`, `num_batch` and
+  `draft_num_predict` (tokens drafted per speculative-decoding round) are
+  honoured.
 * Embedding-specific architectures (BERT, nomic-bert) are not supported yet.
 
 ## Models and formats
@@ -261,13 +263,16 @@ the E2B/E4B per-layer embeddings and vision are not supported yet), **gemma3**
 global one, each kind with its own RoPE base, linear rope scaling on the
 global layers only, q/k norms, post-attention/FFN norms, GELU; see the
 [reference](docs/reference.md#gemma-3)), **nemotron_h** and
-**nemotron_h_moe** (NVIDIA Nemotron-H, e.g. nemotron-3-nano:4b and
-nemotron-cascade-2:30b: Mamba2 blocks with a fixed-size recurrent state,
-attention blocks without positional encoding and ReLU² FFN blocks, or 128
-ReLU² experts with sigmoid routing and a shared expert; thinking and
-Qwen3-Coder-style XML tool calls through a port of Ollama's
-`nemotron-3-nano` renderer; see the
-[reference](docs/reference.md#nemotron-h-mamba2-hybrid)), **mllama** (Llama
+**nemotron_h_moe** (NVIDIA Nemotron-H, e.g. nemotron-3-nano:4b,
+nemotron-cascade-2:30b and nemotron-3.5-lightning: Mamba2 blocks with a
+fixed-size recurrent state, attention blocks without positional encoding and
+ReLU² FFN blocks, or 128 ReLU² experts with sigmoid routing and a shared
+expert; thinking and Qwen3-Coder-style XML tool calls through ports of
+Ollama's `nemotron-3-nano` and `nemotron-3.5-nano` renderers; Nemotron 3.5's
+multi-token prediction head can draft tokens for speculative decoding
+(opt-in with `VKLLM_DRAFT`); see the
+[reference](docs/reference.md#nemotron-h-mamba2-hybrid) and
+[multi-token prediction](docs/reference.md#multi-token-prediction-nemotron-35)), **mllama** (Llama
 3.2 Vision 11B: Llama 3.1's text layers with gated cross-attention layers
 reading an image encoder's states; the 32+8-layer encoder with Meta's tiling
 of up to four 560-pixel tiles runs on the GPU; see the
@@ -672,6 +677,20 @@ VKLLM_TEST_DEVICE=1 cargo test --release -p engine --test kernels   # on another
   python3 tools/truncate_gguf.py nemotron-3-nano:4b /tmp/tiny-nemotron.gguf --pick 0,1,2,12 --vocab 32000
   python3 tools/truncate_gguf.py nemotron-cascade-2:30b /tmp/tiny-nemotron-moe.gguf --pick 0,1,2,5 --vocab 32000
   VKLLM_TEST_NEMOTRON=/tmp/tiny-nemotron.gguf:/tmp/tiny-nemotron-moe.gguf cargo test --release -p engine --test nemotron_h -- --nocapture
+  ```
+
+* `engine/tests/nemotron_mtp.rs`: Nemotron 3.5's multi-token prediction head
+  on GGUFs in `VKLLM_TEST_NEMOTRON_MTP` (a path list): the trunk's logits and
+  the head's drafts against the CPU reference (prompts in batches of 16 and
+  128), greedy output with and without drafting, and, with drafts taken from
+  the plain output with one wrong token at each place, that rejected drafts
+  roll the Mamba2 states and the head's cache back (on one device and split
+  over two). Keep the prediction block (the last one) when cutting the model
+  down:
+
+  ```bash
+  python3 tools/truncate_gguf.py nemotron-3.5-lightning /tmp/tiny-lightning.gguf --pick 0,1,2,5,52 --vocab 32000
+  VKLLM_TEST_NEMOTRON_MTP=/tmp/tiny-lightning.gguf cargo test --release -p engine --test nemotron_mtp -- --nocapture
   ```
 
 ## Next steps

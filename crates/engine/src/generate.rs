@@ -26,11 +26,14 @@ pub struct GenerateParams {
     /// Include control tokens' text in the output (for formats like harmony
     /// whose structure lives in special tokens).
     pub special: bool,
+    /// Tokens to draft per step for speculative decoding (Ollama's
+    /// `draft_num_predict`; 0: off). `None`: the default (see `draft_tokens`).
+    pub draft: Option<usize>,
 }
 
 impl Default for GenerateParams {
     fn default() -> Self {
-        GenerateParams { sampler: SamplerParams::default(), num_predict: None, stop: Vec::new(), num_keep: 4, json: false, special: false }
+        GenerateParams { sampler: SamplerParams::default(), num_predict: None, stop: Vec::new(), num_keep: 4, json: false, special: false, draft: None }
     }
 }
 
@@ -239,25 +242,27 @@ pub fn generate(model: &mut Model, prompt: &[u32], params: &GenerateParams, on_t
     Ok(Generation { reason, stats, context, text })
 }
 
-/// Tokens to draft per step with the model's draft model, or `None` for plain
-/// decoding: needs a draft model, no JSON output, and penalties that
-/// `Sampler::penalize_top` applies exactly (rows are verified without
-/// penalties, which are then applied on the host to `k` plus the penalty
-/// window's worth of candidates). `$VKLLM_DRAFT=<n>` sets the count (at most
-/// `MAX_DRAFT`; `0` turns drafting off). Unset, it drafts 3 only at
-/// temperature ≤ 0.5: on gemma4:31b that made greedy code 26% faster, while
-/// at temperature 1 too few drafts were accepted to pay for verifying them.
+/// Tokens to draft per step with the model's draft model or multi-token
+/// prediction head, or `None` for plain decoding: needs one of them, no JSON
+/// output, and penalties that `Sampler::penalize_top` applies exactly (rows
+/// are verified without penalties, which are then applied on the host to `k`
+/// plus the penalty window's worth of candidates). `$VKLLM_DRAFT=<n>` sets
+/// the count, else the `draft_num_predict` option (nemotron-3.5-lightning's
+/// params set 2); `0` turns drafting off; at most [`Model::max_draft`].
+/// Without either, it drafts 3 only at temperature ≤ 0.5: on gemma4:31b that
+/// made greedy code 26% faster, while at temperature 1 too few drafts were
+/// accepted to pay for verifying them.
 fn draft_tokens(model: &Model, params: &GenerateParams, sampler: &Sampler, k: usize) -> Option<usize> {
     let window = sampler.penalty_window()?;
     if !model.has_draft() || params.json || k.saturating_add(window) > crate::model::TOP_K_MAX {
         return None;
     }
-    let n = match std::env::var("VKLLM_DRAFT").ok().and_then(|v| v.parse::<usize>().ok()) {
-        Some(n) => n,
-        None if sampler.params.temperature <= 0.5 => 3,
-        None => 0,
+    let n = match (std::env::var("VKLLM_DRAFT").ok().and_then(|v| v.parse::<usize>().ok()), params.draft) {
+        (Some(n), _) | (None, Some(n)) => n,
+        _ if sampler.params.temperature <= 0.5 => 3,
+        _ => 0,
     };
-    let n = n.min(crate::model::MAX_DRAFT);
+    let n = n.min(model.max_draft());
     (n > 0).then_some(n)
 }
 
@@ -368,7 +373,7 @@ fn generate_spec(
         accepted += a;
         // Keep `next` and the accepted drafts in the cache; the row after
         // them seeds the next round.
-        model.uncache(nd - a);
+        model.uncache(nd - a)?;
         model.draft_seed(a)?;
         next = pick;
     };
@@ -485,6 +490,9 @@ pub fn apply_options(p: &mut GenerateParams, v: &serde_json::Value) {
     }
     if let Some(x) = u("num_keep") {
         p.num_keep = x.max(0) as usize;
+    }
+    if let Some(x) = u("draft_num_predict") {
+        p.draft = Some(x.max(0) as usize);
     }
     match o.get("stop") {
         Some(serde_json::Value::String(st)) => p.stop = vec![st.clone()],

@@ -162,7 +162,9 @@ pub fn load(
         local.as_ref().map(|l| l.draft_path(store)).transpose()?.flatten()
     };
     let reserve_last = engine::model::draft_reserve(draft.as_deref());
-    let opts = LoadOptions { devices, split, n_ctx: ctx, n_batch: batch, profile, reserve_last, ..Default::default() };
+    // Nemotron 3.5's multi-token prediction head: only when $VKLLM_DRAFT asks for drafts.
+    let nextn = engine::model::nextn_from_env();
+    let opts = LoadOptions { devices, split, n_ctx: ctx, n_batch: batch, profile, reserve_last, nextn, ..Default::default() };
     let t = std::time::Instant::now();
     let mut m = Model::load(&instance, &path, &opts)?;
     eprintln!("loaded {} in {:.1}s", model, t.elapsed().as_secs_f64());
@@ -245,8 +247,9 @@ pub fn cmd_run(store: &Store, a: RunArgs) -> Result<()> {
         params.num_predict = a.num_predict;
     }
     let go_template = local.as_ref().and_then(|l| l.template(store).ok().flatten());
-    let format = engine::prompt::PromptFormat::for_model(&model, go_template.as_deref())?;
-    let parser_name = local.as_ref().and_then(|l| l.config(store).parser);
+    let config = local.as_ref().map(|l| l.config(store)).unwrap_or_default();
+    let format = engine::prompt::PromptFormat::for_model(&model, go_template.as_deref(), config.renderer.as_deref())?;
+    let parser_name = config.parser;
     let output = engine::output::OutputFormat::for_model(&model.info.architecture, parser_name.as_deref());
     let special_format = output.needs_special();
     let thinking_model = ["<think>", "enable_thinking", ".Thinking", "reasoning_content"].iter().any(|k| format.source.contains(k));

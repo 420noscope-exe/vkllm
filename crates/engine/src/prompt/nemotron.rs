@@ -1,7 +1,7 @@
-//! Ollama's built-in `nemotron-3-nano` prompt renderer (Nemotron-H models
-//! such as nemotron-3-nano and nemotron-cascade-2 ship no template; Ollama
-//! renders them in code, `model/renderers/nemotron3nano.go`, MIT licence),
-//! ported for models without a template of their own.
+//! Ollama's built-in `nemotron-3-nano` and `nemotron-3.5-nano` prompt
+//! renderers (Nemotron-H models such as nemotron-3-nano, nemotron-cascade-2
+//! and nemotron-3.5-lightning; Ollama renders them in code,
+//! `model/renderers/nemotron3nano.go`, MIT licence), ported.
 //!
 //! ChatML turns with a system turn always first (holding the system prompt
 //! and the tool list); assistant turns carry `<think>…</think>` (emptied for
@@ -13,6 +13,14 @@
 //! `<|im_start|>assistant\n<think></think>` with it off (`think: false` or
 //! `/no_think`). Tool parameters are listed in key order (Ollama keeps the
 //! request's order).
+//!
+//! The `nemotron-3.5-nano` variant (`v35`, Nemotron 3.5 models, named by the
+//! model's config) differs in three ways: only the request's `think` setting
+//! switches thinking (`/think` and `/no_think` are ordinary text, and user
+//! and system messages are passed through untrimmed); `think: "medium"`
+//! appends `\n\n{reasoning effort: efficient}` to the last user message; and
+//! an assistant turn's reasoning is written `<think>\n{reasoning}</think>`
+//! with no newline before or after the closing tag.
 
 use serde_json::Value;
 
@@ -20,24 +28,34 @@ use super::Think;
 use crate::chat::Message;
 
 /// What `/api/show`-style consumers and capability checks see as this
-/// format's "template": a description that names its markers.
-pub(super) const SOURCE: &str = "Ollama renderer nemotron-3-nano (built in): \
-<|im_start|>system\\n{system}{tools}<|im_end|>\\n<|im_start|>{role}\\n{content}<|im_end|>\\n… \
-<|im_start|>assistant\\n<think>\\n";
+/// format's "template": a description that names its markers (`v35`: the
+/// `nemotron-3.5-nano` variant).
+pub(super) fn source(v35: bool) -> String {
+    format!(
+        "Ollama renderer {} (built in): \
+<|im_start|>system\\n{{system}}{{tools}}<|im_end|>\\n<|im_start|>{{role}}\\n{{content}}<|im_end|>\\n… \
+<|im_start|>assistant\\n<think>\\n",
+        if v35 { "nemotron-3.5-nano" } else { "nemotron-3-nano" }
+    )
+}
 
 /// Renders `messages` (and `tools`, an array of OpenAI-style function tools)
-/// up to where the assistant's reply starts.
-pub(super) fn render(messages: &[Message], tools: Option<&Value>, think: Option<&Think>) -> String {
+/// up to where the assistant's reply starts; `v35` selects the
+/// `nemotron-3.5-nano` variant (see the module docs).
+pub(super) fn render(messages: &[Message], tools: Option<&Value>, think: Option<&Think>, v35: bool) -> String {
     let mut thinking = think.is_none_or(Think::enabled);
-    // `/think` and `/no_think` in user or system messages switch it, the last one winning.
-    for m in messages.iter().filter(|m| m.role == "user" || m.role == "system") {
+    // `/think` and `/no_think` in user or system messages switch it, the last
+    // one winning (not in the 3.5 layout, where only the request decides).
+    for m in messages.iter().filter(|m| !v35 && (m.role == "user" || m.role == "system")) {
         if m.content.replace("</think>", "").contains("/think") {
             thinking = true;
         } else if m.content.contains("/no_think") {
             thinking = false;
         }
     }
+    let medium = v35 && matches!(think, Some(Think::Level(l)) if l == "medium");
     let (system, rest) = match messages.first() {
+        Some(m) if m.role == "system" && v35 => (m.content.clone(), &messages[1..]),
         Some(m) if m.role == "system" => (strip_think_toggles(&m.content), &messages[1..]),
         _ => (String::new(), messages),
     };
@@ -60,7 +78,7 @@ pub(super) fn render(messages: &[Message], tools: Option<&Value>, think: Option<
     for (i, m) in rest.iter().enumerate() {
         match m.role.as_str() {
             "assistant" => {
-                let content = assistant_content(m);
+                let content = assistant_content(m, v35);
                 // Reasoning of turns before the last user message is dropped.
                 let truncate = last_user.is_some_and(|u| i < u);
                 out.push_str("<|im_start|>assistant\n");
@@ -82,7 +100,14 @@ pub(super) fn render(messages: &[Message], tools: Option<&Value>, think: Option<
             }
             "user" | "system" => {
                 out.push_str(&format!("<|im_start|>{}\n", m.role));
-                out.push_str(strip_think_toggles(&m.content).trim());
+                if !v35 {
+                    out.push_str(strip_think_toggles(&m.content).trim());
+                } else {
+                    out.push_str(&m.content);
+                    if medium && m.role == "user" && Some(i) == last_user {
+                        out.push_str("\n\n{reasoning effort: efficient}");
+                    }
+                }
                 out.push_str("<|im_end|>\n");
             }
             "tool" => {
@@ -105,8 +130,9 @@ pub(super) fn render(messages: &[Message], tools: Option<&Value>, think: Option<
 }
 
 /// An assistant turn's text with its reasoning in `<think>` tags (empty tags without reasoning).
-fn assistant_content(m: &Message) -> String {
+fn assistant_content(m: &Message, v35: bool) -> String {
     match m.thinking.as_deref().filter(|t| !t.is_empty()) {
+        Some(t) if v35 => format!("<think>\n{t}</think>{}", m.content),
         Some(t) => format!("<think>\n{t}\n</think>\n{}", m.content),
         None if !m.content.contains("<think>") && !m.content.contains("</think>") => format!("<think></think>{}", m.content),
         None => m.content.clone(),
@@ -251,10 +277,10 @@ mod tests {
     #[test]
     fn plain_chat_and_thinking_switches() {
         let msgs = [Message::new("system", "Be brief."), Message::new("user", "Hi")];
-        assert_eq!(render(&msgs, None, None), "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n");
-        assert!(render(&msgs, None, Some(&Think::Off)).ends_with("<|im_start|>assistant\n<think></think>"));
+        assert_eq!(render(&msgs, None, None, false), "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n");
+        assert!(render(&msgs, None, Some(&Think::Off), false).ends_with("<|im_start|>assistant\n<think></think>"));
         let off = [Message::new("user", "Hi /no_think")];
-        assert_eq!(render(&off, None, None), "<|im_start|>system\n<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>");
+        assert_eq!(render(&off, None, None, false), "<|im_start|>system\n<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>");
     }
 
     #[test]
@@ -266,12 +292,36 @@ mod tests {
         let msgs = [Message::new("user", "Hi"), a1, Message::new("user", "Weather?"), call, Message::new("tool", "{\"t\":3}")];
         let tools = serde_json::json!([{"type": "function", "function": {"name": "weather", "description": "Forecast",
             "parameters": {"type": "object", "required": ["city"], "properties": {"city": {"type": "string", "description": "City"}}}}}]);
-        let out = render(&msgs, Some(&tools), None);
+        let out = render(&msgs, Some(&tools), None, false);
         // Earlier reasoning is dropped; the last call keeps its (empty) think block.
         assert!(out.contains("<|im_start|>assistant\n<think></think>\nHello!<|im_end|>\n"), "{out}");
         assert!(out.contains("<|im_start|>assistant\n<think></think>\n<tool_call>\n<function=weather>\n<parameter=city>\nOslo\n</parameter>\n<parameter=days>\n2\n</parameter>\n</function>\n</tool_call>\n<|im_end|>\n"), "{out}");
         assert!(out.contains("<|im_start|>user\n<tool_response>\n{\"t\":3}\n</tool_response>\n<|im_end|>\n"), "{out}");
         assert!(out.contains("<function>\n<name>weather</name>\n<description>Forecast</description>\n<parameters>\n<parameter>\n<name>city</name>\n<type>string</type>\n<description>City</description>\n</parameter>\n<required>[\"city\"]</required>\n</parameters>\n</function>"), "{out}");
         assert!(out.starts_with("<|im_start|>system\n# Tools\n\nYou have access to the following functions:"));
+    }
+
+    #[test]
+    fn nemotron_3_5_layout() {
+        // Only the request switches thinking; content is kept as written.
+        let msgs = [Message::new("system", " Be brief /no_think "), Message::new("user", " Hi /no_think ")];
+        assert_eq!(
+            render(&msgs, None, None, true),
+            "<|im_start|>system\n Be brief /no_think <|im_end|>\n<|im_start|>user\n Hi /no_think <|im_end|>\n<|im_start|>assistant\n<think>\n"
+        );
+        assert!(render(&msgs, None, Some(&Think::Off), true).ends_with("<|im_start|>assistant\n<think></think>"));
+        // "medium" asks for efficient reasoning in the last user turn only.
+        let mut a = Message::new("assistant", "Hello!");
+        a.thinking = Some("greet".into());
+        let msgs = [Message::new("user", "Hi"), a.clone(), Message::new("user", "Again")];
+        let out = render(&msgs, None, Some(&Think::Level("medium".into())), true);
+        assert_eq!(
+            out,
+            "<|im_start|>system\n<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>Hello!<|im_end|>\n\
+<|im_start|>user\nAgain\n\n{reasoning effort: efficient}<|im_end|>\n<|im_start|>assistant\n<think>\n"
+        );
+        // The reasoning of the turn after the last user message is kept, without newlines around </think>.
+        let msgs = [Message::new("user", "Hi"), a];
+        assert!(render(&msgs, None, None, true).contains("<|im_start|>assistant\n<think>\ngreet</think>Hello!<|im_end|>\n"));
     }
 }

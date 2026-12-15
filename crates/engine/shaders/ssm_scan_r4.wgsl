@@ -15,6 +15,9 @@ struct Params {
     c_off: u32,        // offset of C (group 0) in a row of XBC
     dt_stride: u32,    // floats per token in ZX (the in-projection row)
     dt_off: u32,       // offset of the time steps in a row of ZX
+//!if snap
+    snap: u32,         // tokens whose following state also goes to SNAP
+//!endif
 }
 var<immediate> P: Params;
 
@@ -25,6 +28,12 @@ var<immediate> P: Params;
 @group(0) @binding(4) var<storage, read> D: array<f32>;
 @group(0) @binding(5) var<storage, read_write> S: array<f32>;
 @group(0) @binding(6) var<storage, read_write> Y: array<f32>; // [n_tok][d_inner]
+//!if snap
+// The `_snap` variant (speculative decoding) also writes the state after each
+// of the first `snap` tokens, [snap][d_inner][d_state], so the state can be
+// stepped back to one of them.
+@group(0) @binding(7) var<storage, read_write> SNAP: array<f32>;
+//!endif
 
 // B or C values n = lane + j * sgs of a row starting at `o` (0 past d_state).
 fn load4(o: u32, lane: u32, sgs: u32) -> vec4<f32> {
@@ -49,6 +58,18 @@ fn load_state(r: u32, lane: u32, sgs: u32) -> vec4<f32> {
     return v;
 }
 
+//!if snap
+fn store_snap(t: u32, r: u32, lane: u32, sgs: u32, v: vec4<f32>) {
+    let base = (t * P.d_inner + r) * P.d_state;
+    for (var j = 0u; j < 4u; j++) {
+        let n = lane + j * sgs;
+        if (n < P.d_state) {
+            SNAP[base + n] = v[j];
+        }
+    }
+}
+
+//!endif
 fn store_state(r: u32, lane: u32, sgs: u32, v: vec4<f32>) {
     for (var j = 0u; j < 4u; j++) {
         let n = lane + j * sgs;
@@ -98,6 +119,14 @@ fn main(
             if (lane < 4u) {
                 Y[t * P.d_inner + r + lane] = y[lane] + dd * x[lane];
             }
+//!if snap
+            if (t < P.snap) {
+                store_snap(t, r, lane, sgs, s0);
+                store_snap(t, r + 1u, lane, sgs, s1);
+                store_snap(t, r + 2u, lane, sgs, s2);
+                store_snap(t, r + 3u, lane, sgs, s3);
+            }
+//!endif
         }
         store_state(r, lane, sgs, s0);
         store_state(r + 1u, lane, sgs, s1);

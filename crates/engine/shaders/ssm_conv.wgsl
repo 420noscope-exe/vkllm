@@ -5,6 +5,11 @@
 // where inputs before this call's first token come from the state S, oldest
 // first, and S ends holding this call's last d_conv - 1 inputs (or older ones
 // shifted along when fewer tokens came). One thread per channel walks the tokens.
+//!if snap
+// ssm_conv_snap (speculative decoding): the state after each of the first
+// `snap` tokens also goes to SNAP ([token][ch][d_conv - 1]), so the state can
+// be stepped back to any of them. Plain ssm_conv has none of this.
+//!endif
 struct Params {
     n_tok: u32,
     ch: u32,        // channels (d_inner + 2 * n_group * d_state)
@@ -12,6 +17,9 @@ struct Params {
     in_stride: u32, // floats per token in X (the whole in-projection row)
     in_off: u32,    // first channel's offset within a row of X
     has_bias: u32,
+//!if snap
+    snap: u32,      // tokens whose following state goes to SNAP
+//!endif
 }
 var<immediate> P: Params;
 
@@ -20,6 +28,9 @@ var<immediate> P: Params;
 @group(0) @binding(2) var<storage, read> BIAS: array<f32>;   // [ch]
 @group(0) @binding(3) var<storage, read_write> S: array<f32>; // [ch][d_conv - 1]
 @group(0) @binding(4) var<storage, read_write> Y: array<f32>; // [n_tok][ch]
+//!if snap
+@group(0) @binding(5) var<storage, read_write> SNAP: array<f32>; // [snap][ch][d_conv - 1]
+//!endif
 
 const MAXC: u32 = 8u;
 
@@ -53,6 +64,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
             win[k] = win[k + 1u];
         }
         win[hist - 1u] = xt;
+//!if snap
+        if (t < P.snap) {
+            for (var k = 0u; k < hist; k++) {
+                SNAP[(t * P.ch + c) * hist + k] = win[k];
+            }
+        }
+//!endif
     }
     for (var k = 0u; k < hist; k++) {
         S[c * hist + k] = win[k];

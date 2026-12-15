@@ -115,12 +115,16 @@ push_struct!(
     SigmoidRouteParams { n_tok: u32, n_expert: u32, k: u32, norm: u32, scale: f32 });
 push_struct!(
     /// `ssm_conv`: Mamba2's causal convolution of `ch` channels over `n_tok`
-    /// tokens, read at `in_off` within rows of `in_stride` floats.
-    SsmConvParams { n_tok: u32, ch: u32, d_conv: u32, in_stride: u32, in_off: u32, has_bias: u32 });
+    /// tokens, read at `in_off` within rows of `in_stride` floats. With
+    /// `ssm_conv_snap`, the states after the first `snap` tokens also go to a
+    /// snapshot buffer (the plain kernel ignores `snap`).
+    SsmConvParams { n_tok: u32, ch: u32, d_conv: u32, in_stride: u32, in_off: u32, has_bias: u32, snap: u32 });
 push_struct!(
     /// `ssm_scan`: Mamba2's selective scan. x, B and C sit in rows of
     /// `x_stride` floats (B at `b_off`, C at `c_off`); the time steps at
-    /// `dt_off` in rows of `dt_stride` (the in-projection output).
+    /// `dt_off` in rows of `dt_stride` (the in-projection output). With the
+    /// `_snap` kernels, the states after the first `snap` tokens also go to a
+    /// snapshot buffer (the plain kernels ignore `snap`).
     SsmScanParams {
         n_tok: u32,
         d_inner: u32,
@@ -132,7 +136,18 @@ push_struct!(
         c_off: u32,
         dt_stride: u32,
         dt_off: u32,
+        snap: u32,
     });
+push_struct!(
+    /// `nextn_concat`: rows of [rms(embedding) · enorm ; rms(hidden) · hnorm]
+    /// (`n` each) for Nemotron-H's multi-token prediction head. Embeddings
+    /// from row `e_off`; hidden states from row `h_off`, the first row's from
+    /// the carried-over state instead when `h_first` is 1.
+    NextnConcatParams { n: u32, rows: u32, e_off: u32, h_off: u32, h_first: u32, eps: f32 });
+push_struct!(
+    /// `layer_norm`: mean-centred norm times weight (no bias) over `rows` rows
+    /// of `n` from element `x_off`.
+    LayerNormParams { n: u32, rows: u32, x_off: u32, eps: f32 });
 push_struct!(
     /// `ssm_norm`: Mamba2's gate (silu of z, at the start of rows of
     /// `z_stride` floats) and RMS norm over groups of `group_len`.
@@ -300,13 +315,24 @@ pub struct Kernels {
     pub moe_route_sigmoid: Kernel,
     /// Mamba2's causal convolution (with bias and SiLU) and its state.
     pub ssm_conv: Kernel,
+    /// `ssm_conv` that also saves the state after each of the first tokens
+    /// (verification batches of speculative decoding).
+    pub ssm_conv_snap: Kernel,
     /// Mamba2's selective scan and its state.
     pub ssm_scan: Kernel,
+    /// `ssm_scan` that also saves state snapshots (see `ssm_conv_snap`).
+    pub ssm_scan_snap: Kernel,
     /// `ssm_scan` for four rows of a head per subgroup (head_dim a multiple
     /// of 4, d_state at most four times the subgroup size): faster on prompts.
     pub ssm_scan_r4: Kernel,
+    /// `ssm_scan_r4` that also saves state snapshots (see `ssm_conv_snap`).
+    pub ssm_scan_r4_snap: Kernel,
     /// Mamba2's gated, grouped RMS norm.
     pub ssm_norm: Kernel,
+    /// Input rows of Nemotron-H's multi-token prediction head.
+    pub nextn_concat: Kernel,
+    /// LayerNorm times weight (Nemotron-H's multi-token prediction head).
+    pub layer_norm: Kernel,
     /// RMS norm times weight.
     pub rms_norm: Kernel,
     /// Standalone RoPE (the forward pass uses `qk_rope_store`).
@@ -598,8 +624,13 @@ impl Kernels {
             moe_wscale: make(dev, "moe_wscale", &[ReadWrite, Read, Read], size_of::<AddParams>())?,
             moe_route_sigmoid: make(dev, "moe_route_sigmoid", &[Read, Read, Write, Write], size_of::<SigmoidRouteParams>())?,
             ssm_conv: make(dev, "ssm_conv", &[Read, Read, Read, ReadWrite, Write], size_of::<SsmConvParams>())?,
+            ssm_conv_snap: make(dev, "ssm_conv_snap", &[Read, Read, Read, ReadWrite, Write, Write], size_of::<SsmConvParams>())?,
             ssm_scan: make(dev, "ssm_scan", &[Read, Read, Read, Read, Read, ReadWrite, Write], size_of::<SsmScanParams>())?,
+            ssm_scan_snap: make(dev, "ssm_scan_snap", &[Read, Read, Read, Read, Read, ReadWrite, Write, Write], size_of::<SsmScanParams>())?,
             ssm_scan_r4: make(dev, "ssm_scan_r4", &[Read, Read, Read, Read, Read, ReadWrite, Write], size_of::<SsmScanParams>())?,
+            ssm_scan_r4_snap: make(dev, "ssm_scan_r4_snap", &[Read, Read, Read, Read, Read, ReadWrite, Write, Write], size_of::<SsmScanParams>())?,
+            nextn_concat: make(dev, "nextn_concat", &[Read, Read, Read, Read, Read, Write], size_of::<NextnConcatParams>())?,
+            layer_norm: make(dev, "layer_norm", &[Read, Read, Write], size_of::<LayerNormParams>())?,
             ssm_norm: make(dev, "ssm_norm", &[ReadWrite, Read, Read], size_of::<SsmNormParams>())?,
             rms_norm: make(dev, "rms_norm", &[Read, Read, Write], size_of::<RmsParams>())?,
             rope: make(dev, "rope", &[ReadWrite, Read], size_of::<RopeParams>())?,

@@ -22,6 +22,9 @@ struct Params {
     c_off: u32,        // offset of C (group 0) in a row of XBC
     dt_stride: u32,    // floats per token in ZX (the in-projection row)
     dt_off: u32,       // offset of the time steps in a row of ZX
+//!if snap
+    snap: u32,         // tokens whose following state also goes to SNAP
+//!endif
 }
 var<immediate> P: Params;
 
@@ -32,6 +35,12 @@ var<immediate> P: Params;
 @group(0) @binding(4) var<storage, read> D: array<f32>;
 @group(0) @binding(5) var<storage, read_write> S: array<f32>;
 @group(0) @binding(6) var<storage, read_write> Y: array<f32>; // [n_tok][d_inner]
+//!if snap
+// The `_snap` variant (speculative decoding) also writes the state after each
+// of the first `snap` tokens, [snap][d_inner][d_state], so the state can be
+// stepped back to one of them.
+@group(0) @binding(7) var<storage, read_write> SNAP: array<f32>;
+//!endif
 
 const PER: u32 = 16u;
 
@@ -84,6 +93,17 @@ fn main(
             if (lane == 0u) {
                 Y[t * P.d_inner + r] = y + dd * x;
             }
+//!if snap
+            if (t < P.snap) {
+                let sb = (t * P.d_inner + r) * n_s;
+                for (var j = 0u; j < PER; j++) {
+                    let n = j * sgs + lane;
+                    if (n < n_s) {
+                        SNAP[sb + n] = st[j];
+                    }
+                }
+            }
+//!endif
         }
         for (var j = 0u; j < PER; j++) {
             let n = j * sgs + lane;

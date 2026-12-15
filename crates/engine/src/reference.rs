@@ -638,19 +638,61 @@ pub fn vision_states(f: &GgufFile, img: &crate::vision::PreparedImage) -> Result
 /// `model/hybrid.rs`). Keys and values are rounded to f16 like the GPU cache;
 /// the Mamba2 state stays f32 as on the GPU.
 fn hybrid_last_logits(f: &GgufFile, hp: &HParams, tokens: &[u32]) -> Result<Vec<f32>> {
-    use crate::arch::{Gating, LayerKind};
     let r = Ref { f, hp };
-    let (e, n) = (hp.n_embd, tokens.len());
+    let h = hybrid_hidden(&r, tokens)?;
+    Ok(r.matmul(output_name(f), &[h[tokens.len() - 1].clone()])?.pop().unwrap())
+}
+
+fn output_name(f: &GgufFile) -> &'static str {
+    if f.tensor("output.weight").is_some() { "output.weight" } else { "token_embd.weight" }
+}
+
+fn embed_rows(r: &Ref, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
     let embd = r.t("token_embd.weight")?;
     let rb = embd.row_bytes() as usize;
-    let mut x: Vec<Vec<f32>> = tokens
+    tokens
         .iter()
         .map(|&t| {
-            let mut row = vec![0f32; e];
-            gguf::dequant::dequantize(embd.ty, &f.tensor_data(embd)[t as usize * rb..(t as usize + 1) * rb], &mut row).unwrap();
-            row
+            let mut row = vec![0f32; r.hp.n_embd];
+            gguf::dequant::dequantize(embd.ty, &r.f.tensor_data(embd)[t as usize * rb..(t as usize + 1) * rb], &mut row)?;
+            Ok(row)
         })
-        .collect();
+        .collect()
+}
+
+/// Nemotron-H's trunk over `tokens` from position 0: every row's final-normed hidden state.
+fn hybrid_hidden(r: &Ref, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
+    use crate::arch::LayerKind;
+    let hp = r.hp;
+    let mut x = embed_rows(r, tokens)?;
+    for l in 0..hp.n_layer {
+        let block = match hp.kinds[l] {
+            LayerKind::Mamba => Block::Mamba,
+            LayerKind::Attention => Block::Attention { n_kv: hp.attn(l).n_head_kv, hd: hp.attn(l).head_dim },
+            LayerKind::Ffn if r.f.tensor(&format!("blk.{l}.ffn_gate_inp.weight")).is_some() => Block::Moe,
+            LayerKind::Ffn => Block::Mlp,
+            LayerKind::Transformer | LayerKind::CrossAttention => anyhow::bail!("layer {l} is not a Nemotron-H block"),
+        };
+        hybrid_block(r, l, block, "attn_norm.weight", &mut x)?;
+    }
+    let on = r.vec("output_norm.weight")?;
+    Ok(x.iter().map(|row| r.rms(row, &on)).collect())
+}
+
+/// What a Nemotron-H block (or sub-block of the multi-token prediction head) computes.
+#[derive(Clone, Copy)]
+enum Block {
+    Mamba,
+    Attention { n_kv: usize, hd: usize },
+    Moe,
+    Mlp,
+}
+
+/// `x += mixer(rms(x) · norm)` for block `l` over all rows of `x` (from position 0).
+fn hybrid_block(r: &Ref, l: usize, block: Block, norm: &str, x: &mut [Vec<f32>]) -> Result<()> {
+    use crate::arch::Gating;
+    let (f, hp) = (r.f, r.hp);
+    let n = x.len();
     let silu = |v: f32| v / (1.0 + (-v).exp());
     let relu2 = |v: f32| v.max(0.0).powi(2);
     let add_rows = |x: &mut [Vec<f32>], o: &[Vec<f32>]| {
@@ -663,154 +705,185 @@ fn hybrid_last_logits(f: &GgufFile, hp: &HParams, tokens: &[u32]) -> Result<Vec<
             rows.iter_mut().for_each(|row| row.iter_mut().zip(b).for_each(|(a, c)| *a += c));
         }
     };
-    for l in 0..hp.n_layer {
-        let p = |s: &str| format!("blk.{l}.{s}");
-        let an = r.vec(&p("attn_norm.weight"))?;
-        let cur: Vec<Vec<f32>> = x.iter().map(|v| r.rms(v, &an)).collect();
-        match hp.kinds[l] {
-            LayerKind::Mamba => {
-                let s = hp.ssm.context("no ssm shapes")?;
-                let (d_inner, ns, g_n, hd) = (s.d_inner, s.d_state, s.n_group, s.head_dim());
-                let ch = s.conv_channels();
-                let zx = r.matmul(&p("ssm_in.weight"), &cur)?;
-                let w = r.vec(&p("ssm_conv1d.weight"))?;
-                let b = r.opt_vec(&p("ssm_conv1d.bias"))?;
-                // Causal depthwise convolution over x, B, C (zeros before the first token), bias, SiLU.
-                let xbc: Vec<Vec<f32>> = (0..n)
-                    .map(|t| {
-                        (0..ch)
-                            .map(|c| {
-                                let mut acc = b.as_ref().map_or(0.0, |b| b[c]);
-                                for k in 0..s.d_conv {
-                                    if let Some(src) = (t + k).checked_sub(s.d_conv - 1) {
-                                        acc += w[c * s.d_conv + k] * zx[src][d_inner + c];
-                                    }
+    let p = |s: &str| format!("blk.{l}.{s}");
+    let an = r.vec(&p(norm))?;
+    let cur: Vec<Vec<f32>> = x.iter().map(|v| r.rms(v, &an)).collect();
+    match block {
+        Block::Mamba => {
+            let s = hp.ssm.context("no ssm shapes")?;
+            let (d_inner, ns, g_n, hd) = (s.d_inner, s.d_state, s.n_group, s.head_dim());
+            let ch = s.conv_channels();
+            let zx = r.matmul(&p("ssm_in.weight"), &cur)?;
+            let w = r.vec(&p("ssm_conv1d.weight"))?;
+            let b = r.opt_vec(&p("ssm_conv1d.bias"))?;
+            // Causal depthwise convolution over x, B, C (zeros before the first token), bias, SiLU.
+            let xbc: Vec<Vec<f32>> = (0..n)
+                .map(|t| {
+                    (0..ch)
+                        .map(|c| {
+                            let mut acc = b.as_ref().map_or(0.0, |b| b[c]);
+                            for k in 0..s.d_conv {
+                                if let Some(src) = (t + k).checked_sub(s.d_conv - 1) {
+                                    acc += w[c * s.d_conv + k] * zx[src][d_inner + c];
                                 }
-                                silu(acc)
-                            })
-                            .collect()
-                    })
-                    .collect();
-                let (dt_b, a, d, nw) = (r.vec(&p("ssm_dt.bias"))?, r.vec(&p("ssm_a"))?, r.vec(&p("ssm_d"))?, r.vec(&p("ssm_norm.weight"))?);
-                let dt_off = 2 * d_inner + 2 * g_n * ns;
-                let mut state = vec![0f32; d_inner * ns];
-                let mut y = vec![vec![0f32; d_inner]; n];
-                for t in 0..n {
-                    for h in 0..s.n_head {
-                        let raw = zx[t][dt_off + h] + dt_b[h];
-                        let dt = if raw <= 20.0 { (1.0 + raw.exp()).ln() } else { raw };
-                        let da = (dt * a[h]).exp();
-                        let g = h / (s.n_head / g_n);
-                        let bb = &xbc[t][d_inner + g * ns..d_inner + (g + 1) * ns];
-                        let cc = &xbc[t][d_inner + g_n * ns + g * ns..d_inner + g_n * ns + (g + 1) * ns];
-                        for pp in 0..hd {
-                            let ri = h * hd + pp;
-                            let xv = xbc[t][ri];
-                            let st = &mut state[ri * ns..(ri + 1) * ns];
-                            let mut acc = 0f32;
-                            for k in 0..ns {
-                                st[k] = st[k] * da + bb[k] * xv * dt;
-                                acc += st[k] * cc[k];
                             }
-                            y[t][ri] = acc + d[h] * xv;
+                            silu(acc)
+                        })
+                        .collect()
+                })
+                .collect();
+            let (dt_b, a, d, nw) = (r.vec(&p("ssm_dt.bias"))?, r.vec(&p("ssm_a"))?, r.vec(&p("ssm_d"))?, r.vec(&p("ssm_norm.weight"))?);
+            let dt_off = 2 * d_inner + 2 * g_n * ns;
+            let mut state = vec![0f32; d_inner * ns];
+            let mut y = vec![vec![0f32; d_inner]; n];
+            for t in 0..n {
+                for h in 0..s.n_head {
+                    let raw = zx[t][dt_off + h] + dt_b[h];
+                    let dt = if raw <= 20.0 { (1.0 + raw.exp()).ln() } else { raw };
+                    let da = (dt * a[h]).exp();
+                    let g = h / (s.n_head / g_n);
+                    let bb = &xbc[t][d_inner + g * ns..d_inner + (g + 1) * ns];
+                    let cc = &xbc[t][d_inner + g_n * ns + g * ns..d_inner + g_n * ns + (g + 1) * ns];
+                    for pp in 0..hd {
+                        let ri = h * hd + pp;
+                        let xv = xbc[t][ri];
+                        let st = &mut state[ri * ns..(ri + 1) * ns];
+                        let mut acc = 0f32;
+                        for k in 0..ns {
+                            st[k] = st[k] * da + bb[k] * xv * dt;
+                            acc += st[k] * cc[k];
                         }
+                        y[t][ri] = acc + d[h] * xv;
                     }
                 }
-                // Gate with silu(z), RMS norm per group, weight.
-                let gl = d_inner / g_n;
-                for t in 0..n {
-                    for (i, v) in y[t].iter_mut().enumerate() {
-                        *v *= silu(zx[t][i]);
-                    }
-                    for g in 0..g_n {
-                        let normed = r.rms(&y[t][g * gl..(g + 1) * gl], &nw[g * gl..(g + 1) * gl]);
-                        y[t][g * gl..(g + 1) * gl].copy_from_slice(&normed);
-                    }
-                }
-                let o = r.matmul(&p("ssm_out.weight"), &y)?;
-                add_rows(&mut x, &o);
             }
-            LayerKind::Attention => {
-                let at = hp.attn(l);
-                let (hd, nkv, nh) = (at.head_dim, at.n_head_kv, hp.n_head);
-                let mut q = r.matmul(&p("attn_q.weight"), &cur)?;
-                let mut k = r.matmul(&p("attn_k.weight"), &cur)?;
-                let mut v = r.matmul(&p("attn_v.weight"), &cur)?;
-                add_bias(&mut q, &r.opt_vec(&p("attn_q.bias"))?);
-                add_bias(&mut k, &r.opt_vec(&p("attn_k.bias"))?);
-                add_bias(&mut v, &r.opt_vec(&p("attn_v.bias"))?);
-                let scale = hp.attn_scale.map_or(1.0 / (hd as f64).sqrt(), |s| s as f64);
-                let h16 = |v: f32| half::f16::from_f32(v).to_f32();
-                let mut att = vec![vec![0f32; nh * hd]; n];
-                for t in 0..n {
-                    for h in 0..nh {
-                        let kvh = h / (nh / nkv);
-                        let qv = &q[t][h * hd..(h + 1) * hd];
-                        let mut sc: Vec<f64> = (0..=t)
-                            .map(|j| qv.iter().zip(&k[j][kvh * hd..(kvh + 1) * hd]).map(|(a, b)| *a as f64 * h16(*b) as f64).sum::<f64>() * scale)
-                            .collect();
-                        let m = sc.iter().cloned().fold(f64::MIN, f64::max);
-                        let sum: f64 = sc.iter_mut().map(|v| { *v = (*v - m).exp(); *v }).sum();
-                        for dd in 0..hd {
-                            att[t][h * hd + dd] = (0..=t).map(|j| sc[j] / sum * h16(v[j][kvh * hd + dd]) as f64).sum::<f64>() as f32;
-                        }
-                    }
+            // Gate with silu(z), RMS norm per group, weight.
+            let gl = d_inner / g_n;
+            for t in 0..n {
+                for (i, v) in y[t].iter_mut().enumerate() {
+                    *v *= silu(zx[t][i]);
                 }
-                let mut o = r.matmul(&p("attn_output.weight"), &att)?;
-                add_bias(&mut o, &r.opt_vec(&p("attn_output.bias"))?);
-                add_rows(&mut x, &o);
+                for g in 0..g_n {
+                    let normed = r.rms(&y[t][g * gl..(g + 1) * gl], &nw[g * gl..(g + 1) * gl]);
+                    y[t][g * gl..(g + 1) * gl].copy_from_slice(&normed);
+                }
             }
-            LayerKind::Ffn if f.tensor(&p("ffn_gate_inp.weight")).is_some() => {
-                let Gating::Sigmoid { norm, scale } = hp.gating else { anyhow::bail!("Nemotron-H experts need sigmoid gating") };
-                let logits = r.matmul(&p("ffn_gate_inp.weight"), &cur)?;
-                let bias = match r.opt_vec(&p("exp_probs_b.bias"))? {
-                    Some(b) => b,
-                    None => r.vec(&p("exp_probs_b"))?,
-                };
-                let mut routed: Vec<Vec<(usize, f32)>> = vec![Vec::new(); hp.n_expert];
-                for t in 0..n {
-                    let probs: Vec<f32> = logits[t].iter().map(|&v| 1.0 / (1.0 + (-v).exp())).collect();
-                    let mut order: Vec<usize> = (0..hp.n_expert).collect();
-                    let sel = |i: usize| probs[i] + bias[i];
-                    order.sort_by(|&a, &b| sel(b).partial_cmp(&sel(a)).unwrap().then(a.cmp(&b)));
-                    let top = &order[..hp.n_expert_used];
-                    let sum: f32 = top.iter().map(|&i| probs[i]).sum();
-                    let f = if norm { scale / sum.max(6.103515625e-5) } else { scale };
-                    for &i in top {
-                        routed[i].push((t, probs[i] * f));
+            let o = r.matmul(&p("ssm_out.weight"), &y)?;
+            add_rows(x, &o);
+        }
+        Block::Attention { n_kv: nkv, hd } => {
+            let nh = hp.n_head;
+            let mut q = r.matmul(&p("attn_q.weight"), &cur)?;
+            let mut k = r.matmul(&p("attn_k.weight"), &cur)?;
+            let mut v = r.matmul(&p("attn_v.weight"), &cur)?;
+            add_bias(&mut q, &r.opt_vec(&p("attn_q.bias"))?);
+            add_bias(&mut k, &r.opt_vec(&p("attn_k.bias"))?);
+            add_bias(&mut v, &r.opt_vec(&p("attn_v.bias"))?);
+            let scale = hp.attn_scale.map_or(1.0 / (hd as f64).sqrt(), |s| s as f64);
+            let h16 = |v: f32| half::f16::from_f32(v).to_f32();
+            let mut att = vec![vec![0f32; nh * hd]; n];
+            for t in 0..n {
+                for h in 0..nh {
+                    let kvh = h / (nh / nkv);
+                    let qv = &q[t][h * hd..(h + 1) * hd];
+                    let mut sc: Vec<f64> = (0..=t)
+                        .map(|j| qv.iter().zip(&k[j][kvh * hd..(kvh + 1) * hd]).map(|(a, b)| *a as f64 * h16(*b) as f64).sum::<f64>() * scale)
+                        .collect();
+                    let m = sc.iter().cloned().fold(f64::MIN, f64::max);
+                    let sum: f64 = sc.iter_mut().map(|v| { *v = (*v - m).exp(); *v }).sum();
+                    for dd in 0..hd {
+                        att[t][h * hd + dd] = (0..=t).map(|j| sc[j] / sum * h16(v[j][kvh * hd + dd]) as f64).sum::<f64>() as f32;
                     }
                 }
-                let (ff, emb) = (hp.n_ff_exp, hp.n_embd);
-                for (ex, list) in routed.iter().enumerate() {
-                    if list.is_empty() {
-                        continue;
-                    }
-                    let xs: Vec<Vec<f32>> = list.iter().map(|&(t, _)| cur[t].clone()).collect();
-                    let u = r.matmul_rows(&p("ffn_up_exps.weight"), ex * ff, ff, &xs)?;
-                    let hs: Vec<Vec<f32>> = u.iter().map(|row| row.iter().map(|&v| relu2(v)).collect()).collect();
-                    let dn = r.matmul_rows(&p("ffn_down_exps.weight"), ex * emb, emb, &hs)?;
-                    for (j, &(t, we)) in list.iter().enumerate() {
-                        x[t].iter_mut().zip(&dn[j]).for_each(|(a, b)| *a += we * b);
-                    }
+            }
+            let mut o = r.matmul(&p("attn_output.weight"), &att)?;
+            add_bias(&mut o, &r.opt_vec(&p("attn_output.bias"))?);
+            add_rows(x, &o);
+        }
+        Block::Moe => {
+            let Gating::Sigmoid { norm, scale } = hp.gating else { anyhow::bail!("Nemotron-H experts need sigmoid gating") };
+            let logits = r.matmul(&p("ffn_gate_inp.weight"), &cur)?;
+            let bias = match r.opt_vec(&p("exp_probs_b.bias"))? {
+                Some(b) => b,
+                None => r.vec(&p("exp_probs_b"))?,
+            };
+            let mut routed: Vec<Vec<(usize, f32)>> = vec![Vec::new(); hp.n_expert];
+            for t in 0..n {
+                let probs: Vec<f32> = logits[t].iter().map(|&v| 1.0 / (1.0 + (-v).exp())).collect();
+                let mut order: Vec<usize> = (0..hp.n_expert).collect();
+                let sel = |i: usize| probs[i] + bias[i];
+                order.sort_by(|&a, &b| sel(b).partial_cmp(&sel(a)).unwrap().then(a.cmp(&b)));
+                let top = &order[..hp.n_expert_used];
+                let sum: f32 = top.iter().map(|&i| probs[i]).sum();
+                let f = if norm { scale / sum.max(6.103515625e-5) } else { scale };
+                for &i in top {
+                    routed[i].push((t, probs[i] * f));
                 }
-                let u = r.matmul(&p("ffn_up_shexp.weight"), &cur)?;
+            }
+            let (ff, emb) = (hp.n_ff_exp, hp.n_embd);
+            for (ex, list) in routed.iter().enumerate() {
+                if list.is_empty() {
+                    continue;
+                }
+                let xs: Vec<Vec<f32>> = list.iter().map(|&(t, _)| cur[t].clone()).collect();
+                let u = r.matmul_rows(&p("ffn_up_exps.weight"), ex * ff, ff, &xs)?;
                 let hs: Vec<Vec<f32>> = u.iter().map(|row| row.iter().map(|&v| relu2(v)).collect()).collect();
-                let o = r.matmul(&p("ffn_down_shexp.weight"), &hs)?;
-                add_rows(&mut x, &o);
+                let dn = r.matmul_rows(&p("ffn_down_exps.weight"), ex * emb, emb, &hs)?;
+                for (j, &(t, we)) in list.iter().enumerate() {
+                    x[t].iter_mut().zip(&dn[j]).for_each(|(a, b)| *a += we * b);
+                }
             }
-            LayerKind::Ffn => {
-                let mut u = r.matmul(&p("ffn_up.weight"), &cur)?;
-                add_bias(&mut u, &r.opt_vec(&p("ffn_up.bias"))?);
-                let hs: Vec<Vec<f32>> = u.iter().map(|row| row.iter().map(|&v| relu2(v)).collect()).collect();
-                let mut o = r.matmul(&p("ffn_down.weight"), &hs)?;
-                add_bias(&mut o, &r.opt_vec(&p("ffn_down.bias"))?);
-                add_rows(&mut x, &o);
-            }
-            LayerKind::Transformer | LayerKind::CrossAttention => anyhow::bail!("layer {l} is not a Nemotron-H block"),
+            let u = r.matmul(&p("ffn_up_shexp.weight"), &cur)?;
+            let hs: Vec<Vec<f32>> = u.iter().map(|row| row.iter().map(|&v| relu2(v)).collect()).collect();
+            let o = r.matmul(&p("ffn_down_shexp.weight"), &hs)?;
+            add_rows(x, &o);
+        }
+        Block::Mlp => {
+            let mut u = r.matmul(&p("ffn_up.weight"), &cur)?;
+            add_bias(&mut u, &r.opt_vec(&p("ffn_up.bias"))?);
+            let hs: Vec<Vec<f32>> = u.iter().map(|row| row.iter().map(|&v| relu2(v)).collect()).collect();
+            let mut o = r.matmul(&p("ffn_down.weight"), &hs)?;
+            add_bias(&mut o, &r.opt_vec(&p("ffn_down.bias"))?);
+            add_rows(x, &o);
         }
     }
-    let on = r.vec("output_norm.weight")?;
-    let last = r.rms(&x[n - 1], &on);
-    let out = if f.tensor("output.weight").is_some() { "output.weight" } else { "token_embd.weight" };
-    Ok(r.matmul(out, &[last])?.pop().unwrap())
+    let _ = f;
+    Ok(())
+}
+
+/// Nemotron-H's multi-token prediction head (see `model/mtp.rs`) on the
+/// CPU: runs `tokens` through the trunk, then the head over the pairs of
+/// each position's hidden state and the next token, plus the last state
+/// with `next`, and drafts `steps` tokens greedily (each further step pairs
+/// the head's own output state with its last draft). Returns the drafts and
+/// the first step's logits.
+pub fn nextn_drafts(f: &GgufFile, hp: &HParams, tokens: &[u32], next: u32, steps: usize) -> Result<(Vec<u32>, Vec<f32>)> {
+    anyhow::ensure!(hp.n_nextn == 1, "the model has no multi-token prediction head");
+    let r = Ref { f, hp };
+    let l = hp.n_layer;
+    let p = |s: &str| format!("blk.{l}.{s}");
+    let h = hybrid_hidden(&r, tokens)?;
+    let (enorm, hnorm, head_norm) = (r.vec(&p("nextn.enorm.weight"))?, r.vec(&p("nextn.hnorm.weight"))?, r.vec(&p("nextn.shared_head_norm.weight"))?);
+    // (hidden state, token) pairs: position p's state with token p + 1.
+    let mut pairs: Vec<(Vec<f32>, u32)> = (0..tokens.len() - 1).map(|i| (h[i].clone(), tokens[i + 1])).collect();
+    pairs.push((h[tokens.len() - 1].clone(), next));
+    let mut drafts = Vec::new();
+    let mut first = None;
+    for _ in 0..steps {
+        // The attention is causal, so rerunning every pair gives the same earlier rows.
+        let toks: Vec<u32> = pairs.iter().map(|p| p.1).collect();
+        let e = embed_rows(&r, &toks)?;
+        let cat: Vec<Vec<f32>> = pairs.iter().zip(&e).map(|((hh, _), ee)| [r.rms(ee, &enorm), r.rms(hh, &hnorm)].concat()).collect();
+        let mut x = r.matmul(&p("nextn.eh_proj.weight"), &cat)?;
+        hybrid_block(&r, l, Block::Attention { n_kv: hp.nextn_head_kv, hd: hp.head_dim }, "attn_norm.weight", &mut x)?;
+        hybrid_block(&r, l, Block::Moe, "post_attention_norm.weight", &mut x)?;
+        let last = x.last().unwrap();
+        let hn = layer_norm(last, hp.n_embd, &head_norm, &vec![0.0; hp.n_embd], hp.norm_eps);
+        let logits = r.matmul(output_name(f), std::slice::from_ref(&hn))?.pop().unwrap();
+        let tok = logits.iter().enumerate().fold((0, f32::MIN), |b, (i, &v)| if v > b.1 { (i, v) } else { b }).0 as u32;
+        first.get_or_insert(logits);
+        drafts.push(tok);
+        pairs.push((hn, tok));
+    }
+    Ok((drafts, first.unwrap_or_default()))
 }

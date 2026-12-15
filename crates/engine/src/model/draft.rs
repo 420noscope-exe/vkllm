@@ -113,9 +113,16 @@ fn load_tensors(dev: &Device, gguf: &GgufFile, names: &[String]) -> Result<Vec<(
 }
 
 impl Model {
-    /// Whether a draft model is loaded.
+    /// Whether a draft model (Gemma 4's) or a multi-token prediction head
+    /// (Nemotron 3.5's, see `mtp`) is loaded for speculative decoding.
     pub fn has_draft(&self) -> bool {
-        self.draft.is_some()
+        self.draft.is_some() || self.has_nextn()
+    }
+
+    /// Most tokens that can be drafted per step: [`MAX_DRAFT`], or
+    /// [`MTP_MAX_DRAFT`] with a multi-token prediction head.
+    pub fn max_draft(&self) -> usize {
+        if self.has_nextn() { MTP_MAX_DRAFT } else { MAX_DRAFT }
     }
 
     /// Loads a Gemma 4 draft model (`gemma4-assistant` GGUF) onto the last device.
@@ -274,8 +281,11 @@ impl Model {
         let n = tokens.len();
         ensure!(n <= MAX_DRAFT + 1 && n <= self.n_batch, "too many rows to verify ({n})");
         ensure!((1..=TOP_K_MAX).contains(&k), "top-k of {k} is out of range");
+        if self.has_nextn() {
+            return self.nextn_verify(tokens, k);
+        }
         let pos0 = self.cache.len();
-        self.forward_mode(tokens, pos0, true, None)?;
+        self.forward_mode(tokens, pos0, true, None, 0)?;
         self.cache.extend_from_slice(tokens);
         let n_vocab = self.hp.n_vocab;
         let softcap = self.hp.logit_softcap;
@@ -313,6 +323,9 @@ impl Model {
     /// Starts drafting from row `row` of the last `verify_rows` batch: its
     /// final-normed hidden state becomes the draft model's `h`.
     pub fn draft_seed(&mut self, row: usize) -> Result<()> {
+        if self.has_nextn() {
+            return self.nextn_seed(row);
+        }
         let e = self.hp.n_embd as u64 * 4;
         let d = self.draft.as_ref().context("no draft model")?;
         let sh = self.shards.last_mut().unwrap();
@@ -322,8 +335,12 @@ impl Model {
     }
 
     /// One draft step: the token after `tok`, given the current `h`, with
-    /// queries at position `pos`; leaves the draft's `h_next` as the next `h`.
+    /// queries at position `pos` (the cache length when the round started);
+    /// leaves the draft's `h_next` as the next `h`.
     pub fn draft_next(&mut self, tok: u32, pos: usize) -> Result<u32> {
+        if self.has_nextn() {
+            return self.nextn_next(tok, pos);
+        }
         let be = self.hp.n_embd;
         // Main model's embedding of `tok`, scaled as its input is.
         {
@@ -444,10 +461,25 @@ impl Model {
         Ok(pair[1])
     }
 
-    /// Drops the last `n` tokens of the cache (rejected drafts). Their cache
-    /// entries are simply overwritten later.
-    pub fn uncache(&mut self, n: usize) {
+    /// Drops the last `n` tokens of the cache (rejected drafts of the last
+    /// [`Model::verify_rows`] batch). Their cache entries are simply
+    /// overwritten later; Mamba2 states (with a multi-token prediction head)
+    /// go back to their snapshot after the last kept row, before the next batch.
+    pub fn uncache(&mut self, n: usize) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        if self.recurrent {
+            ensure!(self.has_nextn() && n < self.verify_len, "can't step back {n} tokens of a recurrent state");
+            let t = self.verify_len - 1 - n;
+            for sh in &mut self.shards {
+                sh.restore = Some(t);
+            }
+            self.verify_len -= n;
+            self.nextn_seed(t)?;
+        }
         let keep = self.cache.len().saturating_sub(n);
         self.cache.truncate(keep);
+        Ok(())
     }
 }

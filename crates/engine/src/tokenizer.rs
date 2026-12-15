@@ -129,7 +129,9 @@ const RE_LLAMA3: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[d
 const RE_QWEN2: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const RE_GPT2: &str = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+";
 const RE_DIGITS: &str = r"\p{N}";
-const RE_TEKKEN: &str = r"[^\r\n\p{L}\p{N}]?((?=[\p{L}])([^a-z]))*((?=[\p{L}])([^A-Z]))+|[^\r\n\p{L}\p{N}]?((?=[\p{L}])([^a-z]))+((?=[\p{L}])([^A-Z]))*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+// Tekken (Mistral, Nemotron-H): letters may carry combining marks (\p{M}), as
+// in its tokenizer.json and current llama.cpp.
+const RE_TEKKEN: &str = r"[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+|[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const RE_GPT4O: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 fn pre_patterns(pre: &str) -> Vec<&'static str> {
@@ -137,9 +139,10 @@ fn pre_patterns(pre: &str) -> Vec<&'static str> {
         "qwen2" | "deepseek-r1-qwen" | "megrez" | "hunyuan" | "qwen35" => vec![RE_QWEN2],
         "smollm" | "starcoder" | "refact" | "command-r" | "codeshell" | "exaone" | "minerva" => vec![RE_DIGITS, RE_GPT2],
         "gpt-2" | "gpt2" | "phi-2" | "olmo" | "jais" | "stablelm2" | "mpt" | "poro-chat" | "bloom" => vec![RE_GPT2],
-        "tekken" => vec![RE_TEKKEN],
+        // llama.cpp treats "pixtral" as Tekken (Nemotron 3.5 Lightning's label).
+        "tekken" | "pixtral" => vec![RE_TEKKEN],
         "gpt-4o" | "seed-coder" | "llama4" | "kimi-k2" => vec![RE_GPT4O],
-        // "llama-bpe", "llama3", "dbrx", "falcon3", "pixtral", "default", and anything unknown.
+        // "llama-bpe", "llama3", "dbrx", "falcon3", "default", and anything unknown.
         _ => vec![RE_LLAMA3],
     }
 }

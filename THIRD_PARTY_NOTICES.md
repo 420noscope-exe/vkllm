@@ -23,9 +23,9 @@ https://github.com/ggml-org/llama.cpp
 - Tokenizer test vectors `crates/engine/tests/data/gemma4-vocab.inp` and
   `gemma4-vocab.out` (from `models/ggml-vocab-gemma-4.gguf.inp` / `.out`).
 - Model graphs and kernels written following llama.cpp (Gemma 3 and 4, the
-  Gemma 4 multi-token-prediction draft model, Nemotron-H / Mamba2, MoE
-  routing, sampler order), the GGUF file format and the ggml quantization
-  block layouts.
+  Gemma 4 multi-token-prediction draft model, Nemotron-H / Mamba2 and
+  Nemotron 3.5's multi-token prediction head, MoE routing, sampler order),
+  the GGUF file format and the ggml quantization block layouts.
 
 ```
 MIT License
@@ -56,11 +56,16 @@ SOFTWARE.
 https://github.com/ollama/ollama
 
 - `crates/engine/src/prompt/nemotron.rs`: a port of Ollama's
-  `model/renderers/nemotron3nano.go`.
+  `model/renderers/nemotron3nano.go` (its `nemotron-3-nano` and
+  `nemotron-3.5-nano` variants).
+- Speculative decoding with Nemotron 3.5's multi-token prediction head
+  (`crates/engine/src/model/mtp.rs`) pairs hidden states and tokens the way
+  Ollama's runner does.
 - The gpt-oss "harmony" fallback template in `crates/engine/src/prompt.rs`.
 - Behaviour reproduced for compatibility: the Go `text/template` functions
   and data Ollama gives templates (`crates/engine/src/gotmpl.rs`), message
-  collation, the native `/api` routes and their streaming formats, the
+  collation, request options such as `draft_num_predict`, the native `/api`
+  routes and their streaming formats, the
   registry protocol and the on-disk model store layout.
 
 ```

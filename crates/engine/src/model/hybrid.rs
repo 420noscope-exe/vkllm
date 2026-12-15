@@ -18,7 +18,15 @@
 //!
 //! The Mamba2 state has a fixed size whatever the context, but it only moves
 //! forward: the model's cache can't be rewound (see `Model::truncate`), and
-//! a step at position 0 starts from a zeroed state.
+//! a step at position 0 starts from a zeroed state. For speculative decoding
+//! (Nemotron 3.5's multi-token prediction head, `model/mtp.rs`) each Mamba2
+//! block keeps a few snapshots: a verification batch also writes the states
+//! after each of its first tokens, and rejecting drafts copies the state
+//! after the last accepted token back ([`restore_states`]).
+//!
+//! The multi-token prediction block itself (`blk.{n_layer}`) is built here
+//! too ([`build_nextn`]): an attention sub-block and a mixture-of-experts
+//! sub-block, recorded like the trunk's blocks.
 
 use std::ops::Range;
 
@@ -57,6 +65,11 @@ pub(super) struct Mamba {
     conv_state: Buffer,
     /// The scan state, `[d_inner][d_state]` f32.
     ssm_state: Buffer,
+    /// Speculative decoding: the states after each of the first tokens of a
+    /// verification batch, `[snapshot][..]` like `conv_state` and
+    /// `ssm_state` (16-byte placeholders without snapshots).
+    snap_conv: Buffer,
+    snap_ssm: Buffer,
 }
 
 /// An attention mixer (no RoPE, no norms on q/k).
@@ -128,9 +141,9 @@ impl SsmAct {
     }
 }
 
-/// Bytes of recurrent state of one Mamba2 block.
-pub(super) fn state_bytes(s: &Ssm) -> u64 {
-    4 * (s.conv_state_len() + s.ssm_state_len()) as u64
+/// Bytes of recurrent state of one Mamba2 block, with `snaps` snapshots of it.
+pub(super) fn state_bytes(s: &Ssm, snaps: usize) -> u64 {
+    4 * (s.conv_state_len() + s.ssm_state_len()) as u64 * (1 + snaps as u64)
 }
 
 /// Checks that the kernels handle the model's Mamba2 shape.
@@ -154,7 +167,8 @@ fn rows(t: &Tensor) -> usize {
 }
 
 /// Builds the blocks `layers` from the uploaded `tensors` (taking what they
-/// use) and allocates the Mamba2 states. `caches` yields each layer's K and V
+/// use) and allocates the Mamba2 states, each with room for `snaps`
+/// snapshots (see the module docs). `caches` yields each layer's K and V
 /// cache buffers in order (placeholders for blocks without attention).
 /// Returns the blocks and the bytes of recurrent state.
 pub(super) fn build(
@@ -164,6 +178,7 @@ pub(super) fn build(
     tensors: &mut Vec<(String, Tensor)>,
     caches: &mut dyn Iterator<Item = Buffer>,
     allow_host_memory: bool,
+    snaps: usize,
 ) -> Result<(Vec<Block>, u64)> {
     let mut blocks = Vec::with_capacity(layers.len());
     let mut state_total = 0;
@@ -174,11 +189,14 @@ pub(super) fn build(
         let mixer = match hp.kinds[l] {
             LayerKind::Mamba => {
                 let s = hp.ssm.context("Mamba2 block without ssm shapes")?;
-                let sizes = [4 * s.conv_state_len() as u64, 4 * s.ssm_state_len() as u64];
+                let (conv, ssm) = (4 * s.conv_state_len() as u64, 4 * s.ssm_state_len() as u64);
+                let sizes = [conv, ssm, (conv * snaps as u64).max(16), (ssm * snaps as u64).max(16)];
                 let mut st = dev.create_buffers(&sizes, MemoryKind::Device).or_else(|e| {
                     if allow_host_memory { dev.create_buffers(&sizes, MemoryKind::Host) } else { Err(e) }
                 })?;
                 state_total += sizes.iter().sum::<u64>();
+                let snap_ssm = st.pop().unwrap();
+                let snap_conv = st.pop().unwrap();
                 let ssm_state = st.pop().unwrap();
                 let conv_state = st.pop().unwrap();
                 let m = Mamba {
@@ -192,6 +210,8 @@ pub(super) fn build(
                     out_proj: need(tensors, &w("ssm_out.weight"))?,
                     conv_state,
                     ssm_state,
+                    snap_conv,
+                    snap_ssm,
                 };
                 for t in [Some(&m.conv_w), m.conv_b.as_ref(), Some(&m.dt_bias), Some(&m.a), Some(&m.d), Some(&m.norm)].into_iter().flatten() {
                     ensure!(t.ty == GgmlType::F32, "layer {l}: Mamba2 convolution, time-step, A, D and norm tensors must be F32");
@@ -272,6 +292,79 @@ pub(super) fn build(
     Ok((blocks, state_total))
 }
 
+/// Records copying every Mamba2 block's snapshot `t` (the state after token
+/// `t` of the last verification batch) back into its state.
+pub(super) fn restore_states(rec: &mut Recorder, blocks: &[Block], t: usize) -> Result<()> {
+    for b in blocks {
+        if let Mixer::Mamba(m) = &b.mixer {
+            for (state, snaps) in [(&m.conv_state, &m.snap_conv), (&m.ssm_state, &m.snap_ssm)] {
+                let len = state.size();
+                ensure!(snaps.size() >= (t as u64 + 1) * len, "no Mamba2 state snapshot {t}");
+                rec.copy(snaps.slice(t as u64 * len, len), state.whole())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Builds the two sub-blocks of the multi-token prediction block `l`
+/// (`blk.{l}`, right after the trunk) from the uploaded `tensors`: attention
+/// (`attn_norm`, no positional encoding, its own cache `k_cache`/`v_cache`)
+/// and the mixture of experts (`post_attention_norm`), each recorded like a
+/// trunk block (`x += mixer(rms(x) · norm)`).
+pub(super) fn build_nextn(hp: &HParams, l: usize, tensors: &mut Vec<(String, Tensor)>, k_cache: Buffer, v_cache: Buffer) -> Result<[Block; 2]> {
+    let w = |n: &str| format!("blk.{l}.{n}");
+    let attn = LayerAttn { n_head_kv: hp.nextn_head_kv, head_dim: hp.head_dim, n_rot: 0, rope_base: hp.rope_base, rope_factors: false, rope_scaled: false, window: 0, v_from_k: false };
+    let attn = Block {
+        norm: need(tensors, &w("attn_norm.weight"))?,
+        mixer: Mixer::Attention(Attention {
+            wq: need(tensors, &w("attn_q.weight"))?,
+            wk: need(tensors, &w("attn_k.weight"))?,
+            wv: need(tensors, &w("attn_v.weight"))?,
+            wo: need(tensors, &w("attn_output.weight"))?,
+            bq: take(tensors, &w("attn_q.bias")),
+            bk: take(tensors, &w("attn_k.bias")),
+            bv: take(tensors, &w("attn_v.bias")),
+            bo: take(tensors, &w("attn_output.bias")),
+            attn,
+            k_cache,
+            v_cache,
+        }),
+    };
+    let moe = Moe {
+        router: need(tensors, &w("ffn_gate_inp.weight"))?,
+        sel_bias: match take(tensors, &w("exp_probs_b.bias")) {
+            Some(t) => t,
+            None => need(tensors, &w("exp_probs_b"))?,
+        },
+        up_exps: need(tensors, &w("ffn_up_exps.weight"))?,
+        down_exps: need(tensors, &w("ffn_down_exps.weight"))?,
+        up_shexp: need(tensors, &w("ffn_up_shexp.weight"))?,
+        down_shexp: need(tensors, &w("ffn_down_shexp.weight"))?,
+    };
+    ensure!(hp.n_expert > 0, "multi-token prediction block {l}: the model has no experts");
+    ensure!(moe.sel_bias.ty == GgmlType::F32, "multi-token prediction block {l}: exp_probs_b must be F32");
+    ensure!(
+        moe.up_exps.rows_per_expert as usize == hp.n_ff_exp && moe.down_exps.rows_per_expert as usize == hp.n_embd,
+        "multi-token prediction block {l}: expert shapes {}/{} differ from the model's {}/{}",
+        moe.up_exps.rows_per_expert,
+        moe.down_exps.rows_per_expert,
+        hp.n_ff_exp,
+        hp.n_embd
+    );
+    let moe = Block { norm: need(tensors, &w("post_attention_norm.weight"))?, mixer: Mixer::Moe(moe) };
+    for b in [&attn, &moe] {
+        ensure!(b.norm.ty == GgmlType::F32, "multi-token prediction block {l}: norm weights must be F32");
+    }
+    if let Mixer::Attention(a) = &attn.mixer {
+        for b in [&a.bq, &a.bk, &a.bv, &a.bo].into_iter().flatten() {
+            ensure!(b.ty == GgmlType::F32, "multi-token prediction block {l}: biases must be F32");
+        }
+        ensure!(rows(&a.wk) == hp.nextn_head_kv * hp.head_dim, "multi-token prediction block {l}: attn_k has {} rows", rows(&a.wk));
+    }
+    Ok([attn, moe])
+}
+
 fn take_exists(tensors: &[(String, Tensor)], name: &str) -> bool {
     tensors.iter().any(|(n, _)| n == name)
 }
@@ -304,8 +397,11 @@ pub(super) struct Ctx<'a> {
 impl Shard {
     /// Records `blocks` for `n` tokens at `pos0..` (input and output in
     /// `act.x`), splitting submissions every ~`submit_flops`. A step at
-    /// position 0 starts the Mamba2 states from zero.
-    pub(super) fn record_hybrid(rec: &mut Recorder, c: &Ctx, hp: &HParams, blocks: &[Block], n: usize, pos0: usize, n_ctx: usize) -> Result<()> {
+    /// position 0 starts the Mamba2 states from zero. The Mamba2 states
+    /// after each of the first `snap` tokens also go to the blocks'
+    /// snapshots (at most as many as [`build`] made room for).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_hybrid(rec: &mut Recorder, c: &Ctx, hp: &HParams, blocks: &[Block], n: usize, pos0: usize, n_ctx: usize, snap: usize) -> Result<()> {
         let (k, act, dummy, sg) = (c.k, c.act, c.dummy, c.sg);
         let q8 = act.q8.as_ref();
         let e = hp.n_embd;
@@ -330,6 +426,11 @@ impl Shard {
                         rec.fill(m.conv_state.whole(), 0)?;
                         rec.fill(m.ssm_state.whole(), 0)?;
                     }
+                    let snap = snap.min(n) as u32;
+                    ensure!(
+                        snap == 0 || m.snap_ssm.size() >= snap as u64 * m.ssm_state.size(),
+                        "no room for {snap} Mamba2 state snapshots"
+                    );
                     let d_in = s.d_in_proj();
                     Self::matmul(rec, k, dummy, q8, sg, &m.in_proj, &act.cur, &sa.zx, n, d_in, None, false)?;
                     let ch = s.conv_channels();
@@ -340,14 +441,18 @@ impl Shard {
                         in_stride: d_in as u32,
                         in_off: s.d_inner as u32,
                         has_bias: m.conv_b.is_some() as u32,
+                        snap,
                     };
                     let bias = m.conv_b.as_ref().map_or(dummy.whole(), |b| b.whole());
-                    rec.dispatch(
-                        &k.ssm_conv,
-                        &[sa.zx.whole(), m.conv_w.whole(), bias, m.conv_state.whole(), sa.xbc.whole()],
-                        cp.bytes(),
-                        groups_1d(ch as u64, 256),
-                    )?;
+                    // Only verification batches take the snapshot kernels;
+                    // everything else runs the plain ones.
+                    let conv_in = [sa.zx.whole(), m.conv_w.whole(), bias, m.conv_state.whole(), sa.xbc.whole()];
+                    if snap > 0 {
+                        let b = [conv_in[0], conv_in[1], conv_in[2], conv_in[3], conv_in[4], m.snap_conv.whole()];
+                        rec.dispatch(&k.ssm_conv_snap, &b, cp.bytes(), groups_1d(ch as u64, 256))?;
+                    } else {
+                        rec.dispatch(&k.ssm_conv, &conv_in, cp.bytes(), groups_1d(ch as u64, 256))?;
+                    }
                     let gs = s.n_group * s.d_state;
                     let sp = SsmScanParams {
                         n_tok: n as u32,
@@ -360,18 +465,22 @@ impl Shard {
                         c_off: (s.d_inner + gs) as u32,
                         dt_stride: d_in as u32,
                         dt_off: (2 * s.d_inner + 2 * gs) as u32,
+                        snap,
                     };
                     // One row (ssm_scan_r4: four rows of a head) per subgroup; the
                     // kernel strides over rows, so fewer workgroups than rows (or a
                     // different subgroup size) still cover them.
                     let r4 = s.head_dim() % 4 == 0 && s.d_state <= 4 * sg as usize;
                     let rows_per_wg = (SCAN_WG / sg.max(1) as usize).max(1) * if r4 { 4 } else { 1 };
-                    rec.dispatch(
-                        if r4 { &k.ssm_scan_r4 } else { &k.ssm_scan },
-                        &[sa.xbc.whole(), sa.zx.whole(), m.dt_bias.whole(), m.a.whole(), m.d.whole(), m.ssm_state.whole(), sa.y.whole()],
-                        sp.bytes(),
-                        [s.d_inner.div_ceil(rows_per_wg).min(65535) as u32, 1, 1],
-                    )?;
+                    let scan_in = [sa.xbc.whole(), sa.zx.whole(), m.dt_bias.whole(), m.a.whole(), m.d.whole(), m.ssm_state.whole(), sa.y.whole()];
+                    let groups = [s.d_inner.div_ceil(rows_per_wg).min(65535) as u32, 1, 1];
+                    if snap > 0 {
+                        let mut b = scan_in.to_vec();
+                        b.push(m.snap_ssm.whole());
+                        rec.dispatch(if r4 { &k.ssm_scan_r4_snap } else { &k.ssm_scan_snap }, &b, sp.bytes(), groups)?;
+                    } else {
+                        rec.dispatch(if r4 { &k.ssm_scan_r4 } else { &k.ssm_scan }, &scan_in, sp.bytes(), groups)?;
+                    }
                     let np = SsmNormParams {
                         d_inner: s.d_inner as u32,
                         group_len: (s.d_inner / s.n_group) as u32,

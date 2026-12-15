@@ -97,12 +97,12 @@ pub struct Manager {
 
 /// What a model can do, from its templates and vocabulary (Ollama's
 /// `capabilities`), plus what its Ollama output parser handles (`parser`:
-/// `nemotron-3-nano` reads reasoning and tool calls).
+/// `nemotron-3-nano` and `nemotron-3.5-nano` read reasoning and tool calls).
 pub fn capabilities(jinja: Option<&str>, go: Option<&str>, tok: Option<&engine::tokenizer::Tokenizer>, parser: Option<&str>) -> Vec<&'static str> {
     // Like Ollama: the template in use decides (Ollama's, else the GGUF's).
     let t = go.filter(|g| !g.trim().is_empty()).or(jinja).unwrap_or("");
     let mut caps = vec!["completion"];
-    let parsed = parser == Some("nemotron-3-nano");
+    let parsed = matches!(parser, Some("nemotron-3-nano" | "nemotron-3.5-nano"));
     if t.contains("tools") || t.contains(".Tools") || parsed {
         caps.push("tools");
     }
@@ -185,6 +185,8 @@ impl Manager {
             allow_host_memory: self.cfg.allow_host_memory,
             profile: false,
             reserve_last: engine::model::draft_reserve(draft.as_deref()),
+            // Nemotron 3.5's multi-token prediction head: only when $VKLLM_DRAFT asks for drafts.
+            nextn: engine::model::nextn_from_env(),
         };
         let mut model = Model::load(&self.instance, &path, &opts).map_err(|e| ApiError::internal(format!("loading {model}: {e:#}")))?;
         if let Some(dp) = &draft {
@@ -225,8 +227,9 @@ impl Manager {
     /// Wraps a loaded model with the templates and defaults of `local`.
     fn describe(&self, name: ModelName, local: LocalModel, model: Model) -> Result<Loaded, ApiError> {
         let go_template = local.template(&self.store)?;
-        let format = PromptFormat::for_model(&model, go_template.as_deref()).map_err(|e| ApiError::internal(format!("{e:#}")))?;
-        let parser = local.config(&self.store).parser;
+        let config = local.config(&self.store);
+        let format = PromptFormat::for_model(&model, go_template.as_deref(), config.renderer.as_deref()).map_err(|e| ApiError::internal(format!("{e:#}")))?;
+        let parser = config.parser;
         let output = engine::output::OutputFormat::for_model(&model.info.architecture, parser.as_deref());
         let mut defaults = GenerateParams::default();
         if let Some(p) = local.params(&self.store)? {

@@ -29,6 +29,7 @@ overview; this page is the complete list. Facts here are taken from the source
   * [Q4_K and Q6_K layouts](#q4_k-and-q6_k-layouts)
   * [Gemma 4 mixture of experts (26B-A4B)](#gemma-4-mixture-of-experts-26b-a4b)
   * [Speculative decoding with Gemma 4's draft model](#speculative-decoding-with-gemma-4s-draft-model)
+  * [Multi-token prediction (Nemotron 3.5)](#multi-token-prediction-nemotron-35)
   * [Sampling on the GPU](#sampling-on-the-gpu)
   * [Split submissions](#split-submissions)
 * [Image generation](#image-generation)
@@ -259,7 +260,7 @@ Performance switches (read when a model loads; they apply per device):
 | `VKLLM_GEMV_ROWS` | `1`, `2`, `4` | Fix the matrix-vector rows per subgroup for every format (skips tuning). Any other value fails the load. |
 | `VKLLM_SMALL_MATMUL` | integer | Largest batch that uses the 32-token-tile matmul (default 32; `0` turns it off). Also the cut-off below which the 8-bit path is not used. |
 | `VKLLM_PIPELINE_CHUNK` | integer | Micro-batch size for [pipelined prompts](#pipelined-prompts-across-devices) on 2+ devices (default 128, or 256 for mixture-of-experts models; capped at `--batch`; `0` turns pipelining off). Read once per process. |
-| `VKLLM_DRAFT` | integer | Gemma 4 [speculative decoding](#speculative-decoding-with-gemma-4s-draft-model): tokens drafted per round (at most 8). Unset: 3 at temperature ≤ 0.5, off above. `0` doesn't load the draft model. |
+| `VKLLM_DRAFT` | integer | [Speculative decoding](#speculative-decoding-with-gemma-4s-draft-model) with Gemma 4's draft model or Nemotron 3.5's [multi-token prediction head](#multi-token-prediction-nemotron-35): tokens drafted per round (at most 8 with a draft model, 4 with the head). Wins over the request's `draft_num_predict` option. Unset and without the option: 3 at temperature ≤ 0.5, off above. `0` doesn't load the draft model. The prediction head is only loaded when this is 1 or more. |
 
 Diagnostics:
 
@@ -269,7 +270,7 @@ Diagnostics:
 | `VKLLM_LOG_REQUESTS` | `serve`: print each request's method, path and first 4,000 characters of its body. |
 | `VKLLM_CPU_SAMPLING` | Any value but `0`: read back every logit and sample on the CPU (normally only the top-k candidates cross to the host). |
 | `VKLLM_PROFILE_SHAPES` | With `--profile`: name matrix products by `m×k×n` as well as kernel. |
-| `VKLLM_DRAFT_TIMING` | `run` with a draft model: print the time spent drafting and verifying. |
+| `VKLLM_DRAFT_TIMING` | `run` and `serve` with a draft model or prediction head: print the time spent drafting and verifying. |
 | `VKLLM_PROFILE_PROMPT` | With `--profile`: also count prompt batches, which `--profile` otherwise skips. The "per generated token" averages then cover every batch (plain path only, not pipelined prompts). |
 | `VKLLM_IMAGE_SYNC` | Image models: wait for each piece of GPU work, print per-stage submissions, total and slowest time, and name the stage that fails. Slower. |
 | `VKLLM_VERBOSE` | Print total load time (LLM and image models); for Z-Image also the placement and each device's weights in VRAM and host memory. |
@@ -292,6 +293,7 @@ Build, UI and tests:
 | `VKLLM_TEST_GEMMA3=<file.gguf>` | `gemma3` and `tokenizer` tests: a (truncated) Gemma 3 GGUF (gemma3:270m's blob works whole) to check against the CPU reference, and its vocabulary against llama.cpp's Gemma 4 tokenizer vectors. |
 | `VKLLM_TEST_MLLAMA=<file.gguf>` | `mllama` test: a (cut-down) Llama 3.2 Vision GGUF whose image encoder and text model (with an image) are checked against the CPU reference. |
 | `VKLLM_TEST_NEMOTRON=a.gguf:b.gguf` | `nemotron_h` test: (truncated) Nemotron-H GGUFs, a path list, to check against the CPU reference. |
+| `VKLLM_TEST_NEMOTRON_MTP=a.gguf:b.gguf` | `nemotron_mtp` test: (truncated) Nemotron-H GGUFs with a multi-token prediction block (nemotron-3.5-lightning), a path list: the head's drafts against the CPU reference, and speculative against plain greedy output, also after rejected drafts and split over two devices. |
 | `VKLLM_TEST_WINDOW=<n>` | Loading: overrides the sliding-window size of every windowed layer (tests use it to make Gemma 3's and 4's ring caches wrap on short inputs; it changes the model's output, so not for real use). |
 | `VKLLM_GPTOSS_OLD`, `VKLLM_GPTOSS_NEW` | `gptoss_compat` test: the two gpt-oss conversions to compare. |
 | `VKLLM_TEMPLATE_DIR=<dir>` | `templates` test: directory of Ollama `*.template` files. |
@@ -441,7 +443,10 @@ Per device, in allocation order:
   (d_inner + 2 × n_group × d_state)` convolution inputs plus `d_inner ×
   d_state` scan values: 4.3 MB per block for nemotron-3-nano:4b, whatever
   the context), and its FFN blocks have neither; see
-  [recurrent state](#recurrent-state-nemotron-h). Falls back to system memory
+  [recurrent state](#recurrent-state-nemotron-h). With a
+  [multi-token prediction head](#multi-token-prediction-nemotron-35) loaded,
+  each Mamba2 block also keeps 4 snapshots of that state, and the head has a
+  KV cache of its own. Falls back to system memory
   like the weights, with a warning (much slower, more so as the context
   fills; the [automatic context](#context-length-truncation-and-context-shift)
   avoids it).
@@ -454,7 +459,9 @@ Per device, in allocation order:
   an int8 copy of the widest input (for MoE models at least `expert_used_count ×
   expert_feed_forward_length`, the experts' down input) plus its scales. Nemotron-H adds Mamba2
   scratch: the in-projection (z, x, B, C and time steps), the convolution
-  output and the scan output per token. `--batch` and `--ctx` are
+  output and the scan output per token; a multi-token prediction head adds
+  `n_batch` rows of hidden states, embeddings and its concatenated input, and
+  logits for 5 rows. `--batch` and `--ctx` are
   the levers: scratch grows with `n_batch`, the KV cache with `n_ctx`.
 * **Host side**: input/output hand-off buffers, top-k selection buffers and
   penalty lists on the last device, and the rope frequency table.
@@ -572,7 +579,11 @@ length, but it only moves forward:
   the same prompt again, which needs its last token re-run, or a context
   shift) recomputes from position 0 (`Model::truncate` returns 0). Chat turns
   usually diverge where the template drops the earlier turn's reasoning, so
-  each turn re-reads the conversation, as with llama.cpp;
+  each turn re-reads the conversation, as with llama.cpp. The one exception
+  is speculative decoding with a
+  [multi-token prediction head](#multi-token-prediction-nemotron-35): its
+  verification batches save the state after each row, so rejected drafts
+  can be taken back (`Model::uncache`);
 * snapshots (below) are off;
 * a forward pass at position 0 starts from a zeroed state, so clearing the
   cache needs no other reset.
@@ -761,7 +772,7 @@ llama.cpp's `gemma3.cpp`:
 ### Nemotron-H (Mamba2 hybrid)
 
 Architectures `nemotron_h` (nemotron-3-nano:4b) and `nemotron_h_moe`
-(nemotron-cascade-2:30b), as in llama.cpp's `nemotron-h.cpp` and
+(nemotron-cascade-2:30b, nemotron-3.5-lightning), as in llama.cpp's `nemotron-h.cpp` and
 `mamba-base.cpp` (`engine/src/model/hybrid.rs`). Every block is
 `x += mixer(rms_norm(x) · attn_norm)` with exactly one mixer, told apart by
 the per-layer metadata: no KV heads and no FFN width is a Mamba2 block, KV
@@ -790,11 +801,17 @@ heads is attention, an FFN width is an FFN.
   divides their unbiased weights by their sum (`expert_weights_norm`) and
   multiplies by `expert_weights_scale` (2.5 for nemotron-cascade-2). Each
   expert is an ungated ReLU² MLP; a shared ReLU² expert is added. Grouped
-  routing (`expert_group_count` > 1), latent MoE projections (Nemotron 3
-  Super) and the multi-token-prediction head are refused at load.
-* The tokenizer is Mistral's Tekken vocabulary: the files say pre-tokenizer
-  `default`, but the model's tokenizer.json splits with the `tekken` rule, so
-  vkllm uses that for these architectures.
+  routing (`expert_group_count` > 1) and latent MoE projections (Nemotron 3
+  Super) are refused at load.
+* A multi-token prediction block after the trunk (`nextn_predict_layers`,
+  nemotron-3.5-lightning) drafts tokens for speculative decoding; see
+  [multi-token prediction](#multi-token-prediction-nemotron-35).
+* The tokenizer is Mistral's Tekken vocabulary: the Nemotron 3 files say
+  pre-tokenizer `default`, but the model's tokenizer.json splits with the
+  `tekken` rule, so vkllm uses that for these architectures; Nemotron 3.5's
+  files say `pixtral`, which llama.cpp also maps to `tekken`. Letters in the
+  rule's lookaheads include combining marks (`[\p{L}\p{M}]`), as in
+  llama.cpp.
 * The files carry no chat template and Ollama renders the prompt in code
   (renderer and parser `nemotron-3-nano`). vkllm ports the renderer
   (`engine/src/prompt/nemotron.rs`): ChatML turns, a system turn first with
@@ -807,7 +824,18 @@ heads is attention, an FFN width is an FFN.
   (`<tool_call><function=NAME><parameter=ARG>…`), turned into JSON arguments
   (a value that parses as a JSON number, boolean, object or array becomes
   one, anything else stays a string). The server reports the `tools` and
-  `thinking` capabilities for the `nemotron-3-nano` parser.
+  `thinking` capabilities for the `nemotron-3-nano` and `nemotron-3.5-nano`
+  parsers.
+* Nemotron 3.5 models (nemotron-3.5-lightning) embed a Jinja chat template
+  and their Ollama template is a bare `{{ .Prompt }}`, but their Ollama
+  config names the renderer `nemotron-3.5-nano`, which then wins over the
+  Jinja template, as in Ollama (a config's `nemotron-3-nano` does the same;
+  a usable Go template still comes first). The 3.5 renderer differs in three
+  ways: only the request's `think` switches thinking (`/think` and
+  `/no_think` are ordinary text, and system and user messages are kept
+  as written, untrimmed); `think: "medium"` appends `\n\n{reasoning effort:
+  efficient}` to the last user message; and an earlier assistant turn's
+  reasoning is written `<think>\n{reasoning}</think>{content}`.
 * See [recurrent state](#recurrent-state-nemotron-h) for what the Mamba2
   state means for prompt caching.
 
@@ -959,6 +987,85 @@ doesn't pay at temperature 0 either: in the
 against 38.3 without them, and 7.4 against 8.1 on gemma4:31b. Each draft step
 costs about 3.4 ms. `run -v` prints the acceptance rate, and
 `VKLLM_DRAFT_TIMING=1` prints the time spent drafting and verifying.
+
+### Multi-token prediction (Nemotron 3.5)
+
+nemotron-3.5-lightning is nemotron-cascade-2's layout (`nemotron_h_moe`, 52
+blocks) plus one multi-token prediction ("NextN") block stored after them:
+`block_count` is 53, `nextn_predict_layers` 1, and the per-layer arrays
+cover the extra block (2 KV heads, an expert width). vkllm loads it onto the
+last device, beside the output matrix, and drafts tokens with it for
+speculative decoding (code in `engine/src/model/mtp.rs`, after llama.cpp's
+`nemotron-h-moe.cpp` `graph_mtp` and Ollama's runner):
+
+* From the trunk's final-normed hidden state `h` at position p and the
+  embedding of the token at p + 1, the head predicts the token at p + 2:
+  `x = eh_proj · [rms(embedding) · enorm ; rms(h) · hnorm]`, an attention
+  block without positional encoding and with its own KV cache, a
+  mixture-of-experts block like the trunk's (sigmoid routing, shared
+  expert), then `h' = layer_norm(x) · shared_head_norm` (mean-centred, no
+  bias, epsilon `attention.layer_norm_epsilon`) and the trunk's output
+  matrix.
+* Its KV cache holds one entry per pair, slot p for (hidden state of
+  position p, token at p + 1), as in training; the first token has none.
+  Every batch the trunk runs (prompt, single token, verification) also runs
+  the head over the batch's new pairs, without the output matrix, so the
+  cache keeps up; the last row's hidden state waits for the next token.
+* A round drafts n tokens: the first from that waiting hidden state and the
+  token just sampled, each further one from the head's own `h'` and its
+  previous draft. The trunk verifies the token and its drafts in one batch,
+  exactly as with Gemma 4's draft model (the sampling distribution is
+  unchanged and greedy output is identical).
+* The Mamba2 states only move forward, so a verification batch also saves
+  each Mamba2 block's convolution window and scan state after every row but
+  the last: it runs `ssm_conv_snap`, `ssm_scan_snap` or `ssm_scan_r4_snap`,
+  variants compiled from the same shaders with their `//!if snap` blocks
+  (every other batch runs the plain kernels, which have no snapshot code).
+  Rejected drafts are taken back by restoring the state after the last
+  accepted row at the start of the next batch; the head's pairs past that
+  row are overwritten. That caps a round at 4 drafts (`MTP_MAX_DRAFT`, the
+  snapshots each Mamba2 block keeps).
+* **Opt-in**: `run` and `serve` load the head only when `VKLLM_DRAFT` is 1
+  or more (`LoadOptions::nextn`, from `nextn_from_env`); otherwise the model
+  runs like nemotron-cascade-2 and the head's weights (about 1.1 GB), KV
+  cache, scratch and state snapshots aren't allocated. With the head
+  loaded, `VKLLM_DRAFT` sets the drafts per round (it wins over the
+  request's `draft_num_predict` option, which nemotron-3.5-lightning's Ollama
+  parameters set to 2, so Ollama drafts 2 at every temperature). Drafting
+  is off for JSON output and for penalties that can raise a logit, as with
+  Gemma 4.
+* Memory on the last device: the head's weights count with the output
+  weights when layers are placed; its KV cache is `2 × 2 × n_ctx × 128 × 2`
+  bytes (1 KiB per position); each Mamba2 block keeps 4 snapshots of its
+  state.
+* Heads with their own embedding (`nextn.embed_tokens`) or output matrix
+  (`nextn.shared_head_head`), and more than one prediction block, are
+  refused at load.
+
+Why it's opt-in: measured on two Tesla P40s (layers split 27/25 with the
+head, 26/26 without), 256 tokens, code prompt at temperature 0 and prose
+at temperature 1 (top_p 0.95); the mean of 2 or 3 runs where repeated
+(runs differ by up to 0.7 tok/s):
+
+| `VKLLM_DRAFT` | code, temp 0 | acceptance | prose, temp 1 | acceptance |
+|---|---|---|---|---|
+| unset or 0 (no head) | 47.7 tok/s | | 47.4 tok/s | |
+| 1 | 49.1 | 88% | 43.7 | 69% |
+| 2 | 48.6 | 77% | 45.3 | 66% |
+| 3 | 48.6 | 72% | 40.8 | 55% |
+| 4 | 46.0 | 64% | 35.0 | 43% |
+
+A draft step costs about 2.9 ms (mostly the 131072-row output matrix), but
+the verification batch is what eats the gain: one token takes about 21 ms,
+2 rows 35 ms, 3 rows 46 ms, 4 rows 56 ms and 5 rows 67 ms, because every
+row routes to 6 of 128 experts of its own and each (row, expert) pair reads
+that expert's weights again. Computing the rows that picked the same expert
+together, so the expert is read once, didn't help: the rows of a
+verification batch rarely share an expert, and the extra bookkeeping made
+speculative decoding on gemma4:26b about 6% slower. With the head loaded,
+`bench` (which never drafts) gave pp2000 830 instead of 907 tok/s and
+tg128 45.9 instead of 47.7: the head's catch-up runs one more attention
+and expert block over every token.
 
 ### Sampling on the GPU
 

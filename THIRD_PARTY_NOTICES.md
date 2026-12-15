@@ -24,8 +24,11 @@ https://github.com/ggml-org/llama.cpp
   `gemma4-vocab.out` (from `models/ggml-vocab-gemma-4.gguf.inp` / `.out`).
 - Model graphs and kernels written following llama.cpp (Gemma 3 and 4, the
   Gemma 4 multi-token-prediction draft model, Nemotron-H / Mamba2 and
-  Nemotron 3.5's multi-token prediction head, MoE routing, sampler order),
-  the GGUF file format and the ggml quantization block layouts.
+  Nemotron 3.5's multi-token prediction head, Qwen 4's `qwen4exp` graph in
+  `crates/engine/src/model/qwen4.rs` and its kernels: hyper-connections,
+  Gated DeltaNet, QSA block selection and the Engram n-gram hash, MoE
+  routing, sampler order), the GGUF file format and the ggml quantization
+  block layouts.
 
 ```
 MIT License
@@ -58,6 +61,8 @@ https://github.com/ollama/ollama
 - `crates/engine/src/prompt/nemotron.rs`: a port of Ollama's
   `model/renderers/nemotron3nano.go` (its `nemotron-3-nano` and
   `nemotron-3.5-nano` variants).
+- `crates/engine/src/prompt/qwen4.rs`: a port of Ollama's
+  `model/renderers/qwen4.go` (the `qwen4` renderer).
 - Speculative decoding with Nemotron 3.5's multi-token prediction head
   (`crates/engine/src/model/mtp.rs`) pairs hidden states and tokens the way
   Ollama's runner does.
@@ -101,6 +106,8 @@ https://github.com/huggingface/transformers, Copyright 2018- The Hugging Face te
   `crates/engine/src/reference.rs`, written in Rust from
   `MllamaImageProcessor`, `MllamaVisionModel` and `multi_modal_projector`.
 - Chat template rendering settings in `crates/engine/src/chat.rs`.
+- Qwen 4 (`crates/engine/src/model/qwen4.rs` and its kernels): the forward
+  pass was checked against Transformers' `qwen4_exp` modelling code.
 
 No Transformers source file is included; the credit covers the Rust
 re-implementation. License text: see "Apache License 2.0" below.

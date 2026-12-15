@@ -17,7 +17,7 @@ overview; this page is the complete list. Facts here are taken from the source
     * [Finding a load crash](#finding-a-load-crash)
 * [Context length, truncation and context shift](#context-length-truncation-and-context-shift)
 * [Ring KV caches (Gemma 3 and 4)](#ring-kv-caches-gemma-3-and-4)
-* [Recurrent state (Nemotron-H)](#recurrent-state-nemotron-h)
+* [Recurrent state (Nemotron-H, Qwen 4)](#recurrent-state-nemotron-h-qwen-4)
 * [KV-cache prefix reuse and snapshots](#kv-cache-prefix-reuse-and-snapshots)
 * [Kernel selection](#kernel-selection)
   * [Matrix-vector kernels and rows per subgroup](#matrix-vector-kernels-and-rows-per-subgroup)
@@ -25,6 +25,7 @@ overview; this page is the complete list. Facts here are taken from the source
   * [Attention: flash prefill and flash decode](#attention-flash-prefill-and-flash-decode)
   * [Gemma 3](#gemma-3)
   * [Nemotron-H (Mamba2 hybrid)](#nemotron-h-mamba2-hybrid)
+  * [Qwen 4 (hyper-connections, Gated DeltaNet, QSA, Engram)](#qwen-4-hyper-connections-gated-deltanet-qsa-engram)
   * [Llama 3.2 Vision](#llama-32-vision)
   * [Q4_K and Q6_K layouts](#q4_k-and-q6_k-layouts)
   * [Gemma 4 mixture of experts (26B-A4B)](#gemma-4-mixture-of-experts-26b-a4b)
@@ -284,7 +285,7 @@ Build, UI and tests:
 | `VKLLM_UI_SCREENSHOTS=<dir>` | `vkllm-ui` screenshot mode: visit every tab, save screenshots to `<dir>`, exit. |
 | `VKLLM_UI_START` | In screenshot mode: start the server on the Server tab and wait for it. |
 | `VKLLM_UI_PROMPT`, `VKLLM_UI_MODEL` | In screenshot mode: send this prompt (to this model) on the Chat tab and wait for the reply. |
-| `VKLLM_TEST_DEVICE=<index>` | Kernel, image-kernel and bandwidth tests: run on this device. |
+| `VKLLM_TEST_DEVICE=<index>` | Kernel, image-kernel, Qwen 4 kernel (`qwen4_kernels`) and bandwidth tests: run on this device. |
 | `VKLLM_VALIDATION` | Kernel tests: enable the validation layer. |
 | `VKLLM_Q8_SHAPE=ty,m,k,n` | `matmul_q8_formats` test: one shape only (e.g. `q4_k,2048,1024,64`). |
 | `VKLLM_TEST_MODELS=a.gguf,b.gguf` | `moe` test: GGUFs to check against the CPU reference. |
@@ -294,6 +295,9 @@ Build, UI and tests:
 | `VKLLM_TEST_MLLAMA=<file.gguf>` | `mllama` test: a (cut-down) Llama 3.2 Vision GGUF whose image encoder and text model (with an image) are checked against the CPU reference. |
 | `VKLLM_TEST_NEMOTRON=a.gguf:b.gguf` | `nemotron_h` test: (truncated) Nemotron-H GGUFs, a path list, to check against the CPU reference. |
 | `VKLLM_TEST_NEMOTRON_MTP=a.gguf:b.gguf` | `nemotron_mtp` test: (truncated) Nemotron-H GGUFs with a multi-token prediction block (nemotron-3.5-lightning), a path list: the head's drafts against the CPU reference, and speculative against plain greedy output, also after rejected drafts and split over two devices. |
+| `VKLLM_TEST_QWEN4=<file.gguf>` | `qwen4` test: a Qwen 4 (`qwen4exp`) GGUF, whole (the test runs the real model), loaded twice: with the 8-bit prompt matmuls and with the float ones (the test sets `VKLLM_INT8` itself). With the float ones one batch, batches of 16 and single tokens must agree; with `VKLLM_TEST_QWEN4_REF` both must match llama.cpp. |
+| `VKLLM_TEST_QWEN4_REF=<dir>` | `qwen4` test: a folder with `ids.txt` (comma-separated token ids) and `logits.bin` (llama.cpp's f32 logits after them), optionally `ids_long.txt` / `logits_long.bin` for a prompt past 2048 tokens (QSA's block selection), `prompt.txt` / `prompt_long.txt`, the text behind the ids, to check the tokenizer too, and `greedy.txt` / `greedy_long.txt`, llama.cpp's greedy continuation (comma-separated ids), which vkllm's must equal. Logits must have the same best token, every one within a fifth of the logit range and the mean difference within a twenty-fifth: this model amplifies rounding, and vkllm's own 8-bit and float runs differ by about as much. |
+| `VKLLM_TEST_DEVICES=<i,j>` | `qwen4` test: the devices to load on (default: every usable one). |
 | `VKLLM_TEST_WINDOW=<n>` | Loading: overrides the sliding-window size of every windowed layer (tests use it to make Gemma 3's and 4's ring caches wrap on short inputs; it changes the model's output, so not for real use). |
 | `VKLLM_GPTOSS_OLD`, `VKLLM_GPTOSS_NEW` | `gptoss_compat` test: the two gpt-oss conversions to compare. |
 | `VKLLM_TEMPLATE_DIR=<dir>` | `templates` test: directory of Ollama `*.template` files. |
@@ -442,8 +446,14 @@ Per device, in allocation order:
   have no KV cache but a fixed-size f32 state instead (`(d_conv − 1) ×
   (d_inner + 2 × n_group × d_state)` convolution inputs plus `d_inner ×
   d_state` scan values: 4.3 MB per block for nemotron-3-nano:4b, whatever
-  the context), and its FFN blocks have neither; see
-  [recurrent state](#recurrent-state-nemotron-h). With a
+  the context), and its FFN blocks have neither. Qwen 4's Gated DeltaNet
+  layers likewise keep a fixed f32 state (`(d_conv − 1) × (2 × key_dim +
+  value_dim)` convolution inputs plus `n_v_head × head_dim²`: 2.2 MB per
+  layer for qwen4:35b-a3b), its full-attention layers add the pooled QSA
+  keys (`(n_ctx / 4 + 1) × 128` f32, 0.5 KB per 4 positions) to their KV
+  cache, and its Engram layer keeps 9 positions of convolution history
+  (0.3 MB); see
+  [recurrent state](#recurrent-state-nemotron-h-qwen-4). With a
   [multi-token prediction head](#multi-token-prediction-nemotron-35) loaded,
   each Mamba2 block also keeps 4 snapshots of that state, and the head has a
   KV cache of its own. Falls back to system memory
@@ -461,10 +471,19 @@ Per device, in allocation order:
   scratch: the in-projection (z, x, B, C and time steps), the convolution
   output and the scan output per token; a multi-token prediction head adds
   `n_batch` rows of hidden states, embeddings and its concatenated input, and
-  logits for 5 rows. `--batch` and `--ctx` are
+  logits for 5 rows. Qwen 4's hidden state is 4 streams wide, so its `x`
+  and hand-off buffers are 4× the usual size, and it adds per token the
+  stream mixers' normed streams and gates, the linear attention's
+  projections, convolution output and recurrence output, the query/gate
+  projection, the indexer's queries and keys, the Engram rows and gated
+  values, plus block scores for one query chunk. `--batch` and `--ctx` are
   the levers: scratch grows with `n_batch`, the KV cache with `n_ctx`.
 * **Host side**: input/output hand-off buffers, top-k selection buffers and
-  penalty lists on the last device, and the rope frequency table.
+  penalty lists on the last device, and the rope frequency table. Qwen 4's
+  Engram table (`per_layer_token_embd`, 14.1 GB in qwen4:35b-a3b) stays in
+  the memory-mapped file: each token reads 16 rows of 88 bytes from it,
+  and those pages are not dropped after loading, so the OS keeps the rows a
+  conversation touches cached.
 
 Dropping a model frees all of it; allocations are checked against the heap
 budget (`VK_EXT_memory_budget`) first, so an oversized model fails cleanly.
@@ -567,12 +586,16 @@ The ring has two consequences:
   and generation, including the context shift, starts again from there);
 * snapshots (below) are off for these models.
 
-## Recurrent state (Nemotron-H)
+## Recurrent state (Nemotron-H, Qwen 4)
 
 Nemotron-H's Mamba2 blocks carry a state from token to token instead of a KV
 cache: the last `d_conv − 1` inputs of the causal convolution and the scan's
-`d_state` values per inner dimension. It has the same size at any context
-length, but it only moves forward:
+`d_state` values per inner dimension. Qwen 4's Gated DeltaNet layers do the
+same (the convolution's last inputs and a `head_dim × head_dim` matrix per
+value head), and so do its Engram convolution history and the pooled QSA
+block keys (see [Qwen 4](#qwen-4-hyper-connections-gated-deltanet-qsa-engram)).
+It has the same size at any context
+length (the pooled keys excepted), but it only moves forward:
 
 * the cache can't be rewound at all. A prompt that shares a prefix with the
   cache and continues it reuses the cache; anything else (a diverging prompt,
@@ -606,7 +629,7 @@ tag and follow-up requests):
   used goes; each lives in VRAM, else system memory, else isn't kept;
 * models with [ring caches](#ring-kv-caches-gemma-3-and-4) (Gemma 3 and 4)
   keep no snapshots and reuse a prefix only within the ring's reach; models
-  with a [recurrent state](#recurrent-state-nemotron-h) (Nemotron-H) keep no
+  with a [recurrent state](#recurrent-state-nemotron-h-qwen-4) (Nemotron-H, Qwen 4) keep no
   snapshots and reuse a prefix only when the prompt continues the whole cache;
 * with [Llama 3.2 Vision](#llama-32-vision), a prefix counts past the image
   token only if it was computed with the request's image (or, for a request
@@ -836,8 +859,106 @@ heads is attention, an FFN width is an FFN.
   as written, untrimmed); `think: "medium"` appends `\n\n{reasoning effort:
   efficient}` to the last user message; and an earlier assistant turn's
   reasoning is written `<think>\n{reasoning}</think>{content}`.
-* See [recurrent state](#recurrent-state-nemotron-h) for what the Mamba2
+* See [recurrent state](#recurrent-state-nemotron-h-qwen-4) for what the Mamba2
   state means for prompt caching.
+
+### Qwen 4 (hyper-connections, Gated DeltaNet, QSA, Engram)
+
+Architecture `qwen4exp` (Ollama's `qwen4`, e.g. qwen4:35b-a3b), written
+following llama.cpp's `src/models/qwen4exp.cpp` and checked against
+Transformers' `qwen4_exp` modelling code (`engine/src/model/qwen4.rs`).
+Text only: the image encoder and the multi-token prediction block
+(`blk.{n_layer}`) are left on disk.
+
+* **Hyper-connections**: a token's hidden state is `hyper_connection.count`
+  (4) residual streams of `n_embd`, which start as copies of the embedding
+  and are what crosses devices. Each layer's two sub-blocks sit between a
+  mixer and a combine. The mixer (`hc_norm`, `hc_split`, `hc_pre`) RMS-norms
+  every stream with its own weight row, projects all streams down to
+  `hyper_connection.low_rank` (256, scaled by 1/4, SiLU) and back up to one
+  gate per stream and channel, and feeds the sub-block the mean over the
+  streams of the normed stream times the sigmoid of its gate. The same down
+  projection (`hc_*_down_inject`, or a separate `hc_*_inject`) gives each
+  stream an injection logit, and the combine (`hc_post`) adds the sub-block
+  output to every stream weighted by `2 · sigmoid(logit / 4)`. The final
+  mixer (`output_hc_*`, no injection) is the output norm.
+* **Gated DeltaNet** (3 layers of 4, `attention.recurrent_layers`): one
+  projection gives q, k, v and the gate z (`attn_qkv_gate`, or `attn_qkv`
+  and `attn_gate`), another beta and alpha per value head
+  (`ssm_beta_alpha`). `ssm_conv` runs the causal convolution over q, k and
+  v (no bias, SiLU); `gdn_prep` L2-normalises the q and k heads and turns
+  beta into `sigmoid(beta)` and alpha into the decay `softplus(alpha +
+  dt_bias) · A`; `gdn_scan` runs the delta rule per value head (`S ·=
+  exp(decay)`, `S += k ⊗ (v − S·k) · beta`, `y = S·q / √head_dim`), one
+  subgroup per state row holding its 128 values in registers, value head h
+  reading query/key head `h mod n_k`; `gdn_norm` RMS-norms each head and
+  gates it with `sigmoid(z)` (Qwen 3.5 uses SiLU there); then `ssm_out`.
+* **Gated attention** (every 4th layer): `attn_q` gives each head its query
+  and an output gate (`attn_gate` mode 0 takes the queries apart), q and k
+  get per-head RMS norms and rotary embedding on their first 64 of 256
+  values (the file's IMRoPE sections reduce to NeoX pairs for text), and
+  the output is multiplied by the gate's sigmoid before `attn_output`.
+* **QSA** (`attention.indexer.*`, `attention.compress_ratios`): a query
+  attends to the `top_k / 4` (512) best blocks of 4 positions plus its own
+  incomplete block. Each layer keeps one pooled key per complete block
+  (`qsa_pool`: the mean of the block's raw indexer keys, RMS-normed and
+  rotated to the block's first position) and the raw keys of the last 4
+  positions. While a query sees at most 512 complete blocks (positions
+  below 2048), that is exactly causal attention, and the flash kernels run.
+  Past it, the scores path runs instead, with `qsa_score` (`Σ_heads
+  relu(q_h · K_block) / √128` over the 4 indexer heads), `qsa_select` (a
+  radix select of each query's 512th-best score) and `qsa_mask` (dropping
+  the other blocks' positions) between the scores and the softmax.
+* **Mixture of experts**: softmax routing over 256 experts, the best 8
+  renormalised, SwiGLU experts (`ffn_gate_exps` and `ffn_up_exps`, or a
+  fused `ffn_gate_up_exps`), plus a shared SwiGLU expert gated per token by
+  `sigmoid(ffn_gate_inp_shexp · x)`.
+* **Engram** (`ple.*`, layer 1): before the layer's mixers, every token's
+  2- and 3-grams of token ids (`ple.ngram_size` 3, 8 heads per length) are
+  hashed on the host into rows of `per_layer_token_embd` (a missing
+  predecessor or an end-of-sequence token cuts the n-gram as llama.cpp
+  does), read from the memory-mapped table and dequantised; the rows go
+  through a key projection (4 streams) and a value projection, each
+  stream's gate is `sigmoid(sign(s) · √|s|)` of its normed key · normed
+  stream / √n_embd (`ple_gate`), and the gated values plus a SiLU dilated
+  causal convolution over them (`ple_conv`, 4 taps 3 positions apart) are
+  added to the streams.
+* The tokenizer is Qwen's 248K vocabulary with the `qwen4` pre-tokenizer,
+  which llama.cpp splits like `qwen35` (letters with their combining
+  marks).
+* Ollama renders the prompt in code (renderer and parser `qwen4`; the
+  GGUF's Jinja template is "for compatibility only"). vkllm ports the
+  renderer (`engine/src/prompt/qwen4.rs`) and uses it for `qwen4exp`
+  models without a usable Go template: a first system turn `Reasoning
+  effort is set to {effort}.` with the tool list, where `think` sets the
+  effort (`high` by default; `false` gives `off`; `low`, `high`, `xhigh`
+  and `off` as strings), then one ChatML turn per message, assistant turns
+  as `<think>{reasoning}</think>{content}` plus Qwen3-Coder XML tool
+  calls, tool results as `tool` turns; the prompt ends
+  `<|im_start|>assistant\n<think>` (`<think></think>` at effort `off`).
+  Tool results keep their order (vkllm's messages carry no call ids) and
+  tool schemas list their properties in key order. Output is split at
+  `</think>` and tool calls are parsed as for Nemotron-H; the server
+  reports `tools` and `thinking` for the `qwen4` parser. `<think>`,
+  `</think>`, `<tool_call>` and `</tool_call>` are control tokens in this
+  vocabulary, so the output format for the `qwen4` parser (or a
+  `qwen4exp` file without one), `OutputFormat::Qwen4`, keeps control
+  tokens' text in the generated text, as harmony and Gemma 4 do, and is
+  otherwise parsed like plain text.
+* **Accuracy**: every Qwen 4 kernel matches CPU math on random data
+  (`engine/tests/qwen4_kernels.rs`), and on two prompts (451 and 3356
+  tokens) the greedy continuation equals llama.cpp's CPU run. The logits
+  differ from llama.cpp's by up to about a seventh of their range (a fiftieth
+  on average), because this model amplifies rounding through its layers:
+  vkllm's own 8-bit and float prompt matmuls (`VKLLM_INT8=1` / `0`) differ
+  from each other by about as much, and against an exact (f64)
+  computation of layer 0, vkllm's 8-bit run is closer than llama.cpp's.
+  Batch sizes agree within 0.0007 on the float path.
+* **Speed** (2× Tesla P40, `vkllm bench qwen4:35b-a3b --gpu 1,2`, layers
+  0..20 and 20..40): 565 tokens/s prompt processing (pp512) and 32.8
+  tokens/s generation (tg128); loading takes about 45 s.
+* See [recurrent state](#recurrent-state-nemotron-h-qwen-4) for what the
+  recurrent layers mean for prompt caching.
 
 ### Llama 3.2 Vision
 

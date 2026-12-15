@@ -671,7 +671,7 @@ fn hybrid_hidden(r: &Ref, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
             LayerKind::Attention => Block::Attention { n_kv: hp.attn(l).n_head_kv, hd: hp.attn(l).head_dim },
             LayerKind::Ffn if r.f.tensor(&format!("blk.{l}.ffn_gate_inp.weight")).is_some() => Block::Moe,
             LayerKind::Ffn => Block::Mlp,
-            LayerKind::Transformer | LayerKind::CrossAttention => anyhow::bail!("layer {l} is not a Nemotron-H block"),
+            LayerKind::Transformer | LayerKind::CrossAttention | LayerKind::DeltaNet => anyhow::bail!("layer {l} is not a Nemotron-H block"),
         };
         hybrid_block(r, l, block, "attn_norm.weight", &mut x)?;
     }

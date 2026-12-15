@@ -5,7 +5,7 @@
 //! template embedded in the GGUF; otherwise one of Ollama's built-in
 //! renderers for models that ship neither or name one in their config
 //! (gpt-oss's harmony format, Nemotron-H's `nemotron-3-nano` and
-//! `nemotron-3.5-nano`); otherwise ChatML. Go templates are
+//! `nemotron-3.5-nano`, Qwen 4's `qwen4`); otherwise ChatML. Go templates are
 //! executed the way Ollama's `template.Execute` does it (message collation,
 //! `.System`, classic per-turn rendering for templates without `.Messages`).
 
@@ -19,6 +19,7 @@ use crate::gotmpl::{GoTemplate, V};
 use crate::model::Model;
 
 mod nemotron;
+mod qwen4;
 
 /// The `think` request setting.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +114,8 @@ enum Format {
     /// Ollama's `nemotron-3-nano` renderer, or with `v35` its
     /// `nemotron-3.5-nano` variant, ported (see [`nemotron`]).
     Nemotron3Nano { v35: bool },
+    /// Ollama's `qwen4` renderer, ported (see [`qwen4`]).
+    Qwen4,
 }
 
 /// How a model's prompts are rendered: its Ollama Go template if it has one
@@ -153,8 +156,12 @@ impl PromptFormat {
         }
         let usable_go = go.is_some_and(|g| !g.trim().is_empty() && g.trim() != "{{ .Prompt }}" && GoTemplate::parse(g).is_ok());
         let nemotron = |v35: bool| Ok(PromptFormat { format: Format::Nemotron3Nano { v35 }, source: nemotron::source(v35) });
+        let qwen4 = || Ok(PromptFormat { format: Format::Qwen4, source: qwen4::source() });
         match renderer {
             _ if usable_go => {}
+            // Qwen 4's GGUF template is "for compatibility only"; Ollama renders it in code.
+            Some("qwen4") => return qwen4(),
+            _ if model.info.architecture == "qwen4exp" => return qwen4(),
             Some("nemotron-3-nano") => return nemotron(false),
             Some("nemotron-3.5-nano") => return nemotron(true),
             _ if matches!(model.info.architecture.as_str(), "nemotron_h" | "nemotron_h_moe") && model.info.chat_template.is_none() => {
@@ -172,7 +179,7 @@ impl PromptFormat {
         match self.format {
             Format::Go(_) => "ollama",
             Format::Jinja(_) => "jinja",
-            Format::Nemotron3Nano { .. } => "renderer",
+            Format::Nemotron3Nano { .. } | Format::Qwen4 => "renderer",
         }
     }
 
@@ -180,7 +187,7 @@ impl PromptFormat {
     /// (Ollama takes them from the renderer and parser).
     pub fn renderer_capabilities(&self) -> &'static [&'static str] {
         match self.format {
-            Format::Nemotron3Nano { .. } => &["tools", "thinking"],
+            Format::Nemotron3Nano { .. } | Format::Qwen4 => &["tools", "thinking"],
             _ => &[],
         }
     }
@@ -196,6 +203,7 @@ impl PromptFormat {
             Format::Jinja(t) => t.render(messages, tools, true, think.map(Think::enabled)),
             Format::Go(t) => go_execute(t, messages, tools, think),
             Format::Nemotron3Nano { v35 } => Ok(nemotron::render(messages, tools, think, *v35)),
+            Format::Qwen4 => Ok(qwen4::render(messages, tools, think)),
         }
     }
 

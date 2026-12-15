@@ -552,6 +552,11 @@ pub enum OutputFormat {
     Harmony,
     /// Gemma 4 channels and tool calls.
     Gemma4,
+    /// Qwen 4 (Ollama's `qwen4` parser): plain text with `<think>` blocks
+    /// and Qwen3-Coder-style `<tool_call>` XML, parsed like [`Self::Plain`],
+    /// except that those tags are control tokens in its vocabulary, so the
+    /// generated text must keep control tokens' text.
+    Qwen4,
 }
 
 impl OutputFormat {
@@ -560,6 +565,7 @@ impl OutputFormat {
         match (architecture, parser.unwrap_or("")) {
             (_, "harmony") | ("gpt-oss" | "gptoss", _) => OutputFormat::Harmony,
             (_, "gemma4") | ("gemma4", _) => OutputFormat::Gemma4,
+            (_, "qwen4") | ("qwen4exp", _) => OutputFormat::Qwen4,
             _ => OutputFormat::Plain,
         }
     }
@@ -593,7 +599,7 @@ impl OutputParser {
         match format {
             OutputFormat::Harmony => return OutputParser { harmony: Some(Harmony::new()), gemma4: None, think: None, tools: None },
             OutputFormat::Gemma4 => return OutputParser { harmony: None, gemma4: Some(Gemma4::new()), think: None, tools: None },
-            OutputFormat::Plain => {}
+            OutputFormat::Plain | OutputFormat::Qwen4 => {}
         }
         OutputParser {
             harmony: None,
@@ -763,5 +769,31 @@ mod tests {
         let mut t = ToolSplitter::new();
         assert_eq!(t.push("Sure, the answer is 4."), "Sure, the answer is 4.");
         assert_eq!(t.finish().1.len(), 0);
+    }
+
+    /// Qwen 4 keeps control tokens (its think and tool-call tags are ones)
+    /// and parses them like plain text.
+    #[test]
+    fn qwen4_keeps_control_tokens() {
+        let f = OutputFormat::for_model("qwen4exp", Some("qwen4"));
+        assert_eq!(f, OutputFormat::Qwen4);
+        assert!(f.needs_special());
+        assert_eq!(OutputFormat::for_model("qwen2", None), OutputFormat::Plain);
+        let mut p = OutputParser::with_format(f, true, true, true);
+        let (mut th, mut co) = (String::new(), String::new());
+        let text = "Check the weather.</think>Let me look.\n<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>";
+        for piece in text.as_bytes().chunks(5) {
+            let (a, b) = p.push(std::str::from_utf8(piece).unwrap());
+            th.push_str(&a);
+            co.push_str(&b);
+        }
+        let (a, b, calls) = p.finish();
+        th.push_str(&a);
+        co.push_str(&b);
+        assert_eq!(th, "Check the weather.");
+        assert_eq!(co.trim(), "Let me look.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, "get_weather");
+        assert_eq!(calls[0].function.arguments["city"], "Oslo");
     }
 }

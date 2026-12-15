@@ -450,7 +450,8 @@ fn mixture_of_experts() {
     // Expert matmuls (with biases), split over two weight chunks (the second
     // recorded without a barrier), then the weighted sum.
     let gemv: Vec<Kernels> = engine::kernels::GEMV_ROWS.iter().map(|&r| Kernels::with_gemv_rows(&dev, r).unwrap()).collect();
-    for (ty, kernels) in [GgmlType::MXFP4, GgmlType::Q4_K, GgmlType::F16].into_iter().flat_map(|t| gemv.iter().map(move |kn| (t, kn))) {
+    let types = [GgmlType::MXFP4, GgmlType::Q4_K, GgmlType::Q5_0, GgmlType::Q8_0, GgmlType::F16];
+    for (ty, kernels) in types.into_iter().flat_map(|t| gemv.iter().map(move |kn| (t, kn))) {
         let k = if ty.block_size() == 256 { 256 } else { k };
         let raw = random_weights(&mut rng, ty, n_expert * m * k);
         let mut wf = vec![0f32; n_expert * m * k];

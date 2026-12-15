@@ -4,7 +4,9 @@
 //! Shaders can pull in other files with a `//!include name` line
 //! (`shaders/name.wgsl`). Templated shaders include `quant`, which is replaced
 //! by each weight format in turn (`shaders/quant/<format>.wgsl`), producing
-//! one kernel per format, e.g. `mul_mat_vec_q4_k`.
+//! one kernel per format, e.g. `mul_mat_vec_q4_k`. Lines between `//!if
+//! <flag>` and `//!endif` are compiled only into a `<name>_<flag>` variant
+//! (see [`FLAGS`]); the plain kernel leaves them out.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -26,8 +28,34 @@ const PLAIN: &[&str] = &[
     "moe_combine", "penalize", "topk", "flash_attn", "ln_mod", "gate_add", "rope_tab", "swiglu", "ew", "group_norm",
     "group_norm_apply", "conv2d", "softmax_rows", "flash_prefill", "qk_rope_store", "flash_decode",
     "flash_decode_merge", "quantize_q8", "glu_fused", "moe_wscale", "ssm_conv", "ssm_scan", "ssm_scan_r4", "ssm_norm", "moe_sort",
-    "moe_route_sigmoid",
+    "moe_route_sigmoid", "nextn_concat", "layer_norm",
 ];
+
+/// Flags for `//!if <flag>` … `//!endif` blocks: a plain shader that has
+/// such a block is also compiled as `<name>_<flag>` with the block kept
+/// (`snap`: Mamba2 kernels that save state snapshots for speculative decoding).
+const FLAGS: &[&str] = &["snap"];
+
+/// Keeps the lines between `//!if <f>` and `//!endif` only when `f` is
+/// `flag` (blocks don't nest), and drops the marker lines.
+fn select(src: &str, flag: Option<&str>) -> String {
+    let mut out = String::new();
+    let mut block: Option<&str> = None;
+    for line in src.lines() {
+        let t = line.trim();
+        if let Some(f) = t.strip_prefix("//!if ") {
+            assert!(block.is_none(), "nested //!if");
+            block = Some(f.trim());
+        } else if t == "//!endif" {
+            assert!(block.take().is_some(), "//!endif without //!if");
+        } else if block.is_none() || block == flag {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    assert!(block.is_none(), "//!if without //!endif");
+    out
+}
 
 fn expand(dir: &Path, src: &str, vars: &HashMap<&str, &str>, depth: u32) -> String {
     assert!(depth < 8, "include nesting too deep");
@@ -99,9 +127,17 @@ fn main() {
     for shader in PLAIN {
         let path = dir.join(format!("{shader}.wgsl"));
         println!("cargo:rerun-if-changed={}", path.display());
-        let src = expand(dir, &fs::read_to_string(&path).unwrap(), &HashMap::new(), 0);
+        let full = expand(dir, &fs::read_to_string(&path).unwrap(), &HashMap::new(), 0);
+        let src = select(&full, None);
         compile(shader, &src, &out_dir);
         names.push(shader.to_string());
+        for flag in FLAGS {
+            if full.lines().any(|l| l.trim() == format!("//!if {flag}")) {
+                let name = format!("{shader}_{flag}");
+                compile(&name, &select(&full, Some(flag)), &out_dir);
+                names.push(name);
+            }
+        }
         // Head-size variants: `{shader}_d64` from `const D: u32 = 128u;`.
         if src.contains("const D: u32 = 128u;") && *shader != "flash_attn" {
             let name = format!("{shader}_d64");

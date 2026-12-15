@@ -25,7 +25,9 @@ use crate::vision::{MllamaVision, PreparedImage};
 mod cross;
 mod draft;
 mod hybrid;
+mod mtp;
 pub use draft::{MAX_DRAFT, draft_reserve};
+pub use mtp::{MTP_MAX_DRAFT, nextn_from_env};
 
 /// How to load a model.
 #[derive(Debug, Clone)]
@@ -47,11 +49,18 @@ pub struct LoadOptions {
     pub profile: bool,
     /// Bytes to leave free on the last device (for a draft model loaded after).
     pub reserve_last: u64,
+    /// Load the model's multi-token prediction head for speculative decoding,
+    /// if it has one (Nemotron 3.5 Lightning; see `model/mtp.rs`). It costs
+    /// its weights (~1.1 GB there), a small KV cache and Mamba2 state
+    /// snapshots, and keeping its cache up to date costs time on every batch.
+    /// On by default here; `run` and `serve` set it from [`nextn_from_env`]
+    /// (off unless `$VKLLM_DRAFT` asks for drafts).
+    pub nextn: bool,
 }
 
 impl Default for LoadOptions {
     fn default() -> Self {
-        LoadOptions { devices: Vec::new(), split: None, n_ctx: 0, n_batch: 512, allow_host_memory: true, profile: false, reserve_last: 0 }
+        LoadOptions { devices: Vec::new(), split: None, n_ctx: 0, n_batch: 512, allow_host_memory: true, profile: false, reserve_last: 0, nextn: true }
     }
 }
 
@@ -267,6 +276,11 @@ struct Shard {
     hidden_out: Option<Buffer>,
     /// Last device only: buffers for selecting the best logits on the GPU.
     top: Option<TopBufs>,
+    /// Last device only: the multi-token prediction head, if loaded.
+    mtp: Option<mtp::Mtp>,
+    /// Mamba2 state snapshot to restore before the next batch (after drafts
+    /// were rejected; see `hybrid`).
+    restore: Option<usize>,
     dummy: Buffer,
     /// Per-pair rotary frequencies (see HParams::layer_rope_table), one per
     /// distinct rotary size, base and factors among the model's layers.
@@ -352,6 +366,8 @@ pub struct Model {
     profile_host: [f64; 3],
     /// Gemma 4's draft model for speculative decoding, if loaded (see `draft`).
     draft: Option<draft::Draft>,
+    /// Rows of the last verification batch (multi-token prediction drafts).
+    verify_len: usize,
     /// Llama 3.2 Vision's image encoder and image state.
     image: Option<ImageState>,
     _instance: Arc<Instance>,
@@ -697,10 +713,16 @@ impl Model {
             hybrid::check_shape(s)?;
         }
         let layer_weights: Vec<u64> = (0..hp.n_layer).map(|l| bytes_of(&layer_names(l))).collect::<Result<_>>()?;
+        // Nemotron 3.5's multi-token prediction head (on the last device),
+        // and the Mamba2 state snapshots it needs.
+        let nextn = hp.n_nextn > 0 && opts.nextn;
+        let snaps = if nextn { MTP_MAX_DRAFT } else { 0 };
+        let nextn_weights = if nextn { bytes_of(&mtp::tensor_names(&gguf, hp.n_layer))? } else { 0 };
         // The last device's fixed share: output weights, plus room kept
         // for a draft model, plus Llama 3.2 Vision's image encoder.
         let output_weights = bytes_of(&[output_name.to_owned(), "output_norm.weight".to_owned()])?
             + opts.reserve_last
+            + nextn_weights
             + crate::vision::gpu_bytes(&gguf)?;
         let cache_lens_for = |n_ctx: usize| -> Vec<usize> { (0..hp.n_layer).map(|l| cache_len(&hp, l, n_ctx, n_batch)).collect() };
         // Memory needs at a context of `n_ctx`: per layer its weights and KV
@@ -711,13 +733,13 @@ impl Model {
                 LayerKind::Transformer | LayerKind::Attention | LayerKind::CrossAttention => {
                     2 * (hp.attn(l).n_head_kv * cache_lens[l] * hp.attn(l).head_dim * 2) as u64
                 }
-                LayerKind::Mamba => hp.ssm.as_ref().map_or(0, hybrid::state_bytes),
+                LayerKind::Mamba => hp.ssm.as_ref().map_or(0, |s| hybrid::state_bytes(s, snaps)),
                 LayerKind::Ffn => 0,
             };
             Budget {
                 layer_weights: layer_weights.clone(),
                 layer_cache: (0..hp.n_layer).map(kv_layer).collect(),
-                output_weights,
+                output_weights: output_weights + if nextn { mtp::buffer_bytes(&hp, n_ctx, n_batch) } else { 0 },
                 scratch: Self::scratch_bytes(&hp, n_ctx, n_batch),
             }
         };
@@ -815,6 +837,7 @@ impl Model {
                 n_batch,
                 opts,
                 &layer_names,
+                snaps,
             )
             .with_context(|| format!("loading onto device {} ({})", info.index, info.name))?;
             shards.push(shard);
@@ -874,6 +897,7 @@ impl Model {
             profile: Vec::new(),
             profile_host: [0.0; 3],
             draft: None,
+            verify_len: 0,
             image,
             profile_steps: 0,
             _instance: instance.clone(),
@@ -1125,7 +1149,7 @@ impl Model {
         self.prepare_cross(tokens)?;
         for chunk in tokens.chunks(self.n_batch) {
             let pos0 = self.cache.len();
-            self.forward_mode(chunk, pos0, false, None)?;
+            self.forward_mode(chunk, pos0, false, None, 0)?;
             self.cache.extend_from_slice(chunk);
         }
         Ok(&self.logits)
@@ -1157,7 +1181,7 @@ impl Model {
             let n_chunks = tokens.len().div_ceil(self.n_batch);
             for (i, chunk) in tokens.chunks(self.n_batch).enumerate() {
                 let pos0 = self.cache.len();
-                self.forward_mode(chunk, pos0, false, (i + 1 == n_chunks).then_some(req))?;
+                self.forward_mode(chunk, pos0, false, (i + 1 == n_chunks).then_some(req), 0)?;
                 self.cache.extend_from_slice(chunk);
             }
         }
@@ -1290,7 +1314,7 @@ impl Model {
         let mut rows = vec![0f32; self.n_batch * e];
         for chunk in tokens.chunks(self.n_batch) {
             let pos0 = self.cache.len();
-            self.forward_mode(chunk, pos0, true, None)?;
+            self.forward_mode(chunk, pos0, true, None, 0)?;
             self.cache.extend_from_slice(chunk);
             let out = self.shards.last().unwrap().hidden_out.as_ref().unwrap();
             out.read_f32(0, &mut rows[..chunk.len() * e])?;
@@ -1355,12 +1379,15 @@ impl Model {
                 if i == 0 {
                     self.fill_input(chunks[j])?;
                 }
+                if i + 1 == n_shards {
+                    self.fill_nextn(chunks[j])?;
+                }
                 let pos0 = pos_start + j * micro;
                 let last = i + 1 == n_shards;
                 let req = (last && j + 1 == m).then_some(top);
                 let shard = &mut self.shards[i];
                 shard.rec.hold_splits = false;
-                shard.record(&self.hp, chunks[j].len(), pos0, self.n_ctx, i == 0, last, false, req)?;
+                shard.record(&self.hp, chunks[j].len(), pos0, self.n_ctx, i == 0, last, false, req, 0)?;
                 shard.rec.submit()?;
             }
             for &(i, _) in &active {
@@ -1386,8 +1413,11 @@ impl Model {
 
     /// Runs one batch (at most `n_batch` tokens) at positions `pos0..`,
     /// ending in hidden states, top-k candidates or (neither) all logits.
-    fn forward_mode(&mut self, tokens: &[u32], pos0: usize, hidden: bool, top: Option<TopReq>) -> Result<()> {
+    fn forward_mode(&mut self, tokens: &[u32], pos0: usize, hidden: bool, top: Option<TopReq>, snap: usize) -> Result<()> {
         self.fill_input(tokens)?;
+        self.fill_nextn(tokens)?;
+        // Only the batch just verified can have drafts rejected (`uncache`).
+        self.verify_len = 0;
         let n = tokens.len();
         let e = self.hp.n_embd;
         let n_shards = self.shards.len();
@@ -1409,7 +1439,7 @@ impl Model {
         // Devices run one after another; each one's commands are recorded
         // while the previous device computes.
         let t = Instant::now();
-        self.shards[0].record(hp, n, pos0, n_ctx, true, n_shards == 1, hidden, top)?;
+        self.shards[0].record(hp, n, pos0, n_ctx, true, n_shards == 1, hidden, top, snap)?;
         t_rec += t.elapsed();
         self.shards[0].rec.submit()?;
         for i in 0..n_shards {
@@ -1419,7 +1449,7 @@ impl Model {
                 // Its input arrives only after this device finishes, so
                 // long steps' early parts must not be submitted while recording.
                 self.shards[i + 1].rec.hold_splits = true;
-                self.shards[i + 1].record(hp, n, pos0, n_ctx, false, i + 2 == n_shards, hidden, top)?;
+                self.shards[i + 1].record(hp, n, pos0, n_ctx, false, i + 2 == n_shards, hidden, top, snap)?;
                 t_rec += t.elapsed();
             }
             let t = Instant::now();
@@ -1539,6 +1569,7 @@ impl Shard {
         n_batch: usize,
         opts: &LoadOptions,
         layer_names: &dyn Fn(usize) -> Vec<String>,
+        snaps: usize,
     ) -> Result<Shard> {
         let info = dev.info().clone();
         gpu::trace::trace(|| format!("shard on device {} ({}): layers {layers:?}, last {last}", info.index, info.name));
@@ -1548,6 +1579,13 @@ impl Shard {
         let mut plans: Vec<Planned> = Vec::new();
         for l in layers.clone() {
             for name in layer_names(l) {
+                plans.push(plan_tensor(tensor_info(gguf, &name)?, limits)?);
+            }
+        }
+        // The multi-token prediction head goes with the output (`snaps`: it's loaded).
+        let nextn = last && snaps > 0;
+        if nextn {
+            for name in mtp::tensor_names(gguf, hp.n_layer) {
                 plans.push(plan_tensor(tensor_info(gguf, &name)?, limits)?);
             }
         }
@@ -1645,7 +1683,7 @@ impl Shard {
         let n_local = layers.len();
         let mut layer_list = Vec::with_capacity(n_local);
         let (hybrid, state_bytes) = if hp.arch == Arch::NemotronH {
-            hybrid::build(&dev, hp, layers.clone(), &mut tensors, &mut caches, opts.allow_host_memory)?
+            hybrid::build(&dev, hp, layers.clone(), &mut tensors, &mut caches, opts.allow_host_memory, snaps)?
         } else {
             (Vec::new(), 0)
         };
@@ -1771,6 +1809,7 @@ impl Shard {
             }
             layer_list.push(layer);
         }
+        let mtp = if nextn { Some(mtp::build(&dev, hp, hp.n_layer, &mut tensors, n_ctx, n_batch).context("loading the multi-token prediction head")?) } else { None };
         let output_norm = if last { take_t(&mut tensors, "output_norm.weight") } else { None };
         let output = if last { take_t(&mut tensors, "output.weight") } else { None };
         let mut rope_tables = Vec::with_capacity(rope.tables.len());
@@ -1789,7 +1828,7 @@ impl Shard {
         let ffn_w = hp.n_ff.max(hp.n_ff_shexp) as u64;
         let nb = n_batch as u64;
         let qd = (hp.n_head * hp.head_dim) as u64;
-        let kd = hp.layers.iter().map(|a| a.n_head_kv * a.head_dim).max().unwrap_or(0) as u64;
+        let kd = hp.layers.iter().map(|a| a.n_head_kv * a.head_dim).max().unwrap_or(0).max(hp.nextn_head_kv * hp.head_dim) as u64;
         let align = info.min_storage_offset_alignment;
         // Attention runs over query chunks; chunk boundaries must be bindable offsets.
         let row_aligned = hp.layers.iter().all(|a| (hp.n_head * a.head_dim) as u64 * f % align == 0);
@@ -1835,7 +1874,9 @@ impl Shard {
             let ssm_k = hp.ssm.map_or(0, |s| s.d_inner);
             // Expert down products quantize every pair's row.
             let exp_k = hp.n_expert_used * hp.n_ff_exp;
-            let max_k = hp.n_embd.max(hp.n_head * hp.head_dim).max(hp.n_ff).max(hp.n_ff_shexp).max(ssm_k).max(exp_k) as u64;
+            // The multi-token prediction head's input rows are 2·n_embd wide.
+            let nextn_k = if nextn { 2 * hp.n_embd } else { 0 };
+            let max_k = hp.n_embd.max(hp.n_head * hp.head_dim).max(hp.n_ff).max(hp.n_ff_shexp).max(ssm_k).max(exp_k).max(nextn_k) as u64;
             sizes.extend([nb * max_k, nb * max_k / 32 * 8]);
         }
         if let Some(s) = &hp.ssm {
@@ -1917,6 +1958,8 @@ impl Shard {
             io_out,
             hidden_out,
             top,
+            mtp,
+            restore: None,
             dummy,
             rope_tables,
             rope_mscale: rope.tables[0].1,
@@ -2135,8 +2178,10 @@ impl Shard {
         rec.dispatch(&k.rms_norm, &[x.whole(), w.whole(), y.whole()], p.bytes(), rows_threads(rows as u64))
     }
 
-    /// Records the forward pass of this device's layers for `n` tokens at `pos0..`.
-    #[allow(clippy::too_many_arguments)]
+    /// Records the forward pass of this device's layers for `n` tokens at
+    /// `pos0..`; Mamba2 blocks save their states after each of the first
+    /// `snap` tokens (speculative decoding). On the last device, a loaded
+    /// multi-token prediction head catches up on the batch (see `mtp`).
     #[allow(clippy::too_many_arguments)]
     fn record(
         &mut self,
@@ -2148,6 +2193,7 @@ impl Shard {
         last: bool,
         hidden: bool,
         top: Option<TopReq>,
+        snap: usize,
     ) -> Result<()> {
         let sg = self.sg();
         let q_chunk = self.q_chunk;
@@ -2156,12 +2202,21 @@ impl Shard {
         let submit_flops = self.submit_flops;
         let rope_mscale = self.rope_mscale;
         let (cross_from, cross_len) = (self.cross_from, self.cross_len);
-        let Shard { rec, layers, hybrid, output_norm, output, act, io_in, io_out, hidden_out, top: top_bufs, dummy, rope_tables, kernels: k, .. } =
-            self;
+        let Shard {
+            rec, layers, hybrid, output_norm, output, act, io_in, io_out, hidden_out, top: top_bufs, mtp, restore, dummy, rope_tables, kernels: k, ..
+        } = self;
         let q8 = act.q8.as_ref();
         let e = hp.n_embd;
         let f = 4u64;
         rec.begin()?;
+        // Speculative decoding left work for this batch: the Mamba2 states
+        // after the last accepted draft, and the head's carried-over state.
+        if let Some(t) = restore.take() {
+            hybrid::restore_states(rec, hybrid, t)?;
+        }
+        if let Some(m) = mtp.as_mut() {
+            m.record_seed(rec, e)?;
+        }
         rec.copy(io_in.slice(0, (n * e) as u64 * f), act.x.slice(0, (n * e) as u64 * f))?;
         let _ = first;
 
@@ -2187,7 +2242,7 @@ impl Shard {
         // Nemotron-H's blocks (`layers` is empty for it).
         if !hybrid.is_empty() {
             let ctx = hybrid::Ctx { k, act, dummy, sg, q_chunk, split_len, ml_off, submit_flops };
-            Self::record_hybrid(rec, &ctx, hp, hybrid, n, pos0, n_ctx)?;
+            Self::record_hybrid(rec, &ctx, hp, hybrid, n, pos0, n_ctx, snap)?;
         }
 
         for (li, layer) in layers.iter().enumerate() {
@@ -2490,6 +2545,10 @@ impl Shard {
             }
         }
 
+        // The head needs every row's final-normed state.
+        if let Some(m) = mtp.as_ref() {
+            Self::rms(rec, k, &act.x, 0, output_norm.as_ref().unwrap(), m.hidden_rows(), n, e, hp.rms_eps)?;
+        }
         if last && hidden {
             let on = output_norm.as_ref().unwrap();
             Self::rms(rec, k, &act.x, 0, on, &act.cur, n, e, hp.rms_eps)?;
@@ -2517,6 +2576,10 @@ impl Shard {
             }
         } else {
             rec.copy(act.x.slice(0, (n * e) as u64 * f), io_out.slice(0, (n * e) as u64 * f))?;
+        }
+        if let Some(m) = mtp.as_ref() {
+            let ctx = hybrid::Ctx { k, act, dummy, sg, q_chunk, split_len, ml_off, submit_flops };
+            m.record_catch_up(rec, &ctx, hp, n, pos0, n_ctx)?;
         }
         Ok(())
     }

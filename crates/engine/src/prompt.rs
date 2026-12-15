@@ -3,8 +3,9 @@
 //! The prompt format follows Ollama: a model's Ollama template (Go
 //! `text/template`, from its template layer) wins; otherwise the Jinja chat
 //! template embedded in the GGUF; otherwise one of Ollama's built-in
-//! renderers for models that ship neither (gpt-oss's harmony format,
-//! Nemotron-H's `nemotron-3-nano`); otherwise ChatML. Go templates are
+//! renderers for models that ship neither or name one in their config
+//! (gpt-oss's harmony format, Nemotron-H's `nemotron-3-nano` and
+//! `nemotron-3.5-nano`); otherwise ChatML. Go templates are
 //! executed the way Ollama's `template.Execute` does it (message collation,
 //! `.System`, classic per-turn rendering for templates without `.Messages`).
 
@@ -109,14 +110,17 @@ type {{ .Function.Name }} = () => any;
 enum Format {
     Go(GoTemplate),
     Jinja(ChatTemplate),
-    /// Ollama's `nemotron-3-nano` renderer, ported (see [`nemotron`]).
-    Nemotron3Nano,
+    /// Ollama's `nemotron-3-nano` renderer, or with `v35` its
+    /// `nemotron-3.5-nano` variant, ported (see [`nemotron`]).
+    Nemotron3Nano { v35: bool },
 }
 
 /// How a model's prompts are rendered: its Ollama Go template if it has one
 /// that parses (and is more than a bare `{{ .Prompt }}`), else the GGUF's
 /// Jinja template, else ChatML (gpt-oss without either gets a built-in
-/// harmony template, Nemotron-H Ollama's `nemotron-3-nano` renderer).
+/// harmony template, Nemotron-H Ollama's `nemotron-3-nano` renderer). A
+/// built-in renderer the model's config names (`nemotron-3-nano`,
+/// `nemotron-3.5-nano`) wins over the Jinja template, as in Ollama.
 pub struct PromptFormat {
     format: Format,
     /// The template source (for capability detection and `/api/show`).
@@ -139,15 +143,24 @@ impl PromptFormat {
         Ok(PromptFormat { source: t.source.clone(), format: Format::Jinja(t) })
     }
 
-    /// For a model: its Ollama template if given, else the GGUF's.
-    pub fn for_model(model: &Model, go: Option<&str>) -> Result<Self> {
+    /// For a model: its Ollama template if given, else a built-in renderer
+    /// that `renderer` (the `renderer` field of its Ollama config) names,
+    /// else the GGUF's template.
+    pub fn for_model(model: &Model, go: Option<&str>, renderer: Option<&str>) -> Result<Self> {
         if matches!(model.info.architecture.as_str(), "gpt-oss" | "gptoss") && model.info.chat_template.is_none() {
             let usable = go.filter(|g| GoTemplate::parse(g).is_ok());
             return Self::new(Some(usable.unwrap_or(HARMONY)), None, "", "");
         }
         let usable_go = go.is_some_and(|g| !g.trim().is_empty() && g.trim() != "{{ .Prompt }}" && GoTemplate::parse(g).is_ok());
-        if matches!(model.info.architecture.as_str(), "nemotron_h" | "nemotron_h_moe") && model.info.chat_template.is_none() && !usable_go {
-            return Ok(PromptFormat { format: Format::Nemotron3Nano, source: nemotron::SOURCE.to_owned() });
+        let nemotron = |v35: bool| Ok(PromptFormat { format: Format::Nemotron3Nano { v35 }, source: nemotron::source(v35) });
+        match renderer {
+            _ if usable_go => {}
+            Some("nemotron-3-nano") => return nemotron(false),
+            Some("nemotron-3.5-nano") => return nemotron(true),
+            _ if matches!(model.info.architecture.as_str(), "nemotron_h" | "nemotron_h_moe") && model.info.chat_template.is_none() => {
+                return nemotron(false);
+            }
+            _ => {}
         }
         let tok = &model.tokenizer;
         let text = |id: Option<u32>| id.map(|i| tok.token_text(i).to_owned()).unwrap_or_default();
@@ -159,7 +172,7 @@ impl PromptFormat {
         match self.format {
             Format::Go(_) => "ollama",
             Format::Jinja(_) => "jinja",
-            Format::Nemotron3Nano => "renderer",
+            Format::Nemotron3Nano { .. } => "renderer",
         }
     }
 
@@ -167,7 +180,7 @@ impl PromptFormat {
     /// (Ollama takes them from the renderer and parser).
     pub fn renderer_capabilities(&self) -> &'static [&'static str] {
         match self.format {
-            Format::Nemotron3Nano => &["tools", "thinking"],
+            Format::Nemotron3Nano { .. } => &["tools", "thinking"],
             _ => &[],
         }
     }
@@ -182,7 +195,7 @@ impl PromptFormat {
         match &self.format {
             Format::Jinja(t) => t.render(messages, tools, true, think.map(Think::enabled)),
             Format::Go(t) => go_execute(t, messages, tools, think),
-            Format::Nemotron3Nano => Ok(nemotron::render(messages, tools, think)),
+            Format::Nemotron3Nano { v35 } => Ok(nemotron::render(messages, tools, think, *v35)),
         }
     }
 

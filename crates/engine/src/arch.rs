@@ -193,7 +193,8 @@ pub struct HParams {
     pub arch: Arch,
     /// `general.architecture` as written in the file.
     pub arch_name: String,
-    /// Transformer blocks.
+    /// Transformer blocks (the trunk; trailing multi-token prediction blocks
+    /// are counted in [`HParams::n_nextn`] instead).
     pub n_layer: usize,
     /// Hidden size (residual stream width).
     pub n_embd: usize,
@@ -262,6 +263,16 @@ pub struct HParams {
     /// tokens one image yields (Llama 3.2 Vision: 4 tiles of 1601; 0 without
     /// cross-attention layers).
     pub n_cross_ctx: usize,
+    /// Multi-token prediction ("NextN") blocks stored after the trunk, as
+    /// `blk.{n_layer}.*` (Nemotron 3.5 Lightning: 1; 0 for other models).
+    /// They predict the token after next from the trunk's last hidden state
+    /// and serve as a built-in draft model for speculative decoding.
+    pub n_nextn: usize,
+    /// KV heads of the multi-token prediction block's attention (0 without one).
+    pub nextn_head_kv: usize,
+    /// LayerNorm epsilon (`attention.layer_norm_epsilon`): the Nemotron-H
+    /// multi-token prediction head ends in a mean-centred LayerNorm.
+    pub norm_eps: f32,
 }
 
 impl HParams {
@@ -275,28 +286,38 @@ impl HParams {
         let key = |k: &str| format!("{arch_name}.{k}");
         let req = |k: &str| f.get_u64(&key(k)).map(|v| v as usize).with_context(|| format!("missing {}", key(k)));
         let n_embd = req("embedding_length")?;
-        let n_layer = req("block_count")?;
         let n_head = req("attention.head_count")?;
-        // A single value, or (Gemma 4) one per layer.
         // Nemotron-H: no KV heads marks a block without attention.
         let hybrid = arch == Arch::NemotronH;
-        let kv_heads: Vec<usize> = match f.get_array(&key("attention.head_count_kv")).and_then(|a| a.as_i64_vec()) {
+        // `block_count` includes the multi-token prediction blocks that
+        // Nemotron 3.5 Lightning appends after its trunk (as llama.cpp does);
+        // the per-layer arrays below cover them too.
+        let n_layer_all = req("block_count")?;
+        let n_nextn = if hybrid { f.get_u64(&key("nextn_predict_layers")).unwrap_or(0) as usize } else { 0 };
+        ensure!(n_nextn <= 1, "Nemotron-H with {n_nextn} multi-token prediction blocks is not supported yet (only 1)");
+        ensure!(n_nextn < n_layer_all, "bad {}", key("nextn_predict_layers"));
+        let n_layer = n_layer_all - n_nextn;
+        // A single value, or (Gemma 4, Nemotron-H) one per layer.
+        let mut kv_heads: Vec<usize> = match f.get_array(&key("attention.head_count_kv")).and_then(|a| a.as_i64_vec()) {
             Some(v) => {
-                ensure!(v.len() == n_layer && v.iter().all(|&h| h > 0 || (hybrid && h == 0)), "bad per-layer {}", key("attention.head_count_kv"));
+                ensure!(v.len() == n_layer_all && v.iter().all(|&h| h > 0 || (hybrid && h == 0)), "bad per-layer {}", key("attention.head_count_kv"));
                 v.into_iter().map(|h| h as usize).collect()
             }
-            None => vec![f.get_u64(&key("attention.head_count_kv")).map_or(n_head, |v| v as usize); n_layer],
+            None => vec![f.get_u64(&key("attention.head_count_kv")).map_or(n_head, |v| v as usize); n_layer_all],
         };
+        let nextn_head_kv = kv_heads.split_off(n_layer).first().copied().unwrap_or(0);
+        ensure!(n_nextn == 0 || nextn_head_kv > 0, "multi-token prediction block without attention is not supported");
         let n_head_kv = kv_heads.iter().copied().max().unwrap_or(n_head);
         // Nemotron-H: a block with neither KV heads nor a feed-forward width is
         // a Mamba2 mixer, one with KV heads is attention, the rest are FFNs.
-        let ff_lens: Vec<usize> = match f.get_array(&key("feed_forward_length")).and_then(|a| a.as_i64_vec()) {
+        let mut ff_lens: Vec<usize> = match f.get_array(&key("feed_forward_length")).and_then(|a| a.as_i64_vec()) {
             Some(v) => {
-                ensure!(v.len() == n_layer && v.iter().all(|&n| n >= 0), "bad per-layer {}", key("feed_forward_length"));
+                ensure!(v.len() == n_layer_all && v.iter().all(|&n| n >= 0), "bad per-layer {}", key("feed_forward_length"));
                 v.into_iter().map(|n| n as usize).collect()
             }
-            None => vec![req("feed_forward_length")?; n_layer],
+            None => vec![req("feed_forward_length")?; n_layer_all],
         };
+        ff_lens.truncate(n_layer);
         // Llama 3.2 Vision lists its cross-attention layers.
         let cross: Vec<usize> = if arch == Arch::Mllama {
             let v = f
@@ -498,6 +519,9 @@ impl HParams {
             ssm,
             n_ff_shexp: if hybrid { f.get_u64(&key("expert_shared_feed_forward_length")).unwrap_or(0) as usize } else { 0 },
             n_cross_ctx,
+            n_nextn,
+            nextn_head_kv,
+            norm_eps: f.get_f32(&key("attention.layer_norm_epsilon")).unwrap_or(1e-5),
             arch_name: arch_name.clone(),
         };
         if hp.n_expert > 0 {
@@ -517,12 +541,14 @@ impl HParams {
                 "Nemotron-H with grouped expert routing is not supported yet"
             );
             ensure!(f.get_u64(&key("moe_latent_size")).unwrap_or(0) == 0, "Nemotron-H latent MoE (Nemotron 3 Super) is not supported yet");
-            ensure!(f.get_u64(&key("nextn_predict_layers")).unwrap_or(0) == 0, "Nemotron-H multi-token prediction layers are not supported yet");
             ensure!(hp.n_expert == 0 || hp.n_ff_shexp > 0, "Nemotron-H MoE without a shared expert is not supported yet");
         }
         if hp.arch == Arch::Gemma4 {
             ensure!(f.get_u64(&key("embedding_length_per_layer_input")).unwrap_or(0) == 0, "Gemma 4 per-layer embeddings (E2B/E4B) are not supported yet");
             ensure!(f.get_u64(&key("attention.shared_kv_layers")).unwrap_or(0) == 0, "Gemma 4 shared KV layers (E2B/E4B) are not supported yet");
+        }
+        if hp.n_nextn > 0 && hp.n_head % hp.nextn_head_kv != 0 {
+            bail!("multi-token prediction block: head_count ({}) is not a multiple of head_count_kv ({})", hp.n_head, hp.nextn_head_kv);
         }
         for (l, a) in hp.layers.iter().enumerate() {
             if hp.n_head % a.n_head_kv != 0 {

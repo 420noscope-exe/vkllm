@@ -119,6 +119,35 @@ pub fn last_logits(f: &GgufFile, hp: &HParams, tokens: &[u32]) -> Result<Vec<f32
 /// image. Before it, and with no image, cross-attention layers pass the
 /// tokens through unchanged (as in Meta's reference implementation).
 pub fn last_logits_with_image(f: &GgufFile, hp: &HParams, tokens: &[u32], image: Option<(&[f32], usize)>) -> Result<Vec<f32>> {
+    last_logits_with_images(f, hp, tokens, image.as_slice())
+}
+
+/// Which images each of `n` tokens sees, given the positions of the image
+/// tokens (in order): Meta's `create_vision_mask` (transformers'
+/// `get_cross_attention_token_mask`), image i from its token up to the next
+/// image token, the last up to the end, and image tokens in a row up to
+/// where the last of them ends.
+pub fn cross_image_mask(tags: &[usize], n: usize) -> Vec<Vec<usize>> {
+    let mut spans: Vec<[usize; 2]> = tags.windows(2).map(|w| [w[0], w[1]]).collect();
+    if let Some(&last) = tags.last() {
+        spans.push([last, n]);
+    }
+    let mut last_end = spans.last().map_or(n, |s| s[1]);
+    for s in spans.iter_mut().rev() {
+        if s[0] + 1 == s[1] {
+            s[1] = last_end;
+        }
+        last_end = s[1];
+    }
+    (0..n).map(|t| (0..spans.len()).filter(|&i| spans[i][0] <= t && t < spans[i][1]).collect()).collect()
+}
+
+/// [`last_logits`] for Llama 3.2 Vision with several images: each is the
+/// encoder's states and the position of its image token, and the tokens see
+/// them as [`cross_image_mask`] says. A token that sees several attends to
+/// all of their tokens at once; one that sees none passes the
+/// cross-attention layers unchanged.
+pub fn last_logits_with_images(f: &GgufFile, hp: &HParams, tokens: &[u32], images: &[(&[f32], usize)]) -> Result<Vec<f32>> {
     if hp.arch == crate::arch::Arch::NemotronH {
         return hybrid_last_logits(f, hp, tokens);
     }
@@ -139,8 +168,10 @@ pub fn last_logits_with_image(f: &GgufFile, hp: &HParams, tokens: &[u32], image:
     let n = tokens.len();
     for l in 0..hp.n_layer {
         if hp.is_cross(l) {
-            if let Some((states, at)) = image {
-                cross_layer(&r, l, &mut x[at.min(n)..], states)?;
+            if !images.is_empty() {
+                let tags: Vec<usize> = images.iter().map(|i| i.1).collect();
+                let states: Vec<&[f32]> = images.iter().map(|i| i.0).collect();
+                cross_layer(&r, l, &mut x, &states, &cross_image_mask(&tags, n))?;
             }
             continue;
         }
@@ -329,57 +360,67 @@ pub fn last_logits_with_image(f: &GgufFile, hp: &HParams, tokens: &[u32], image:
 /// `x += tanh(attn_gate) · Wo · attention(q_norm(Wq · rms(x)), k_norm(Wk · s), Wv · s)`,
 /// then `x += tanh(mlp_gate) · down(silu(gate · rms(x)) · up · rms(x))`.
 /// Keys and values are rounded to f16 like the GPU cache.
-fn cross_layer(r: &Ref, l: usize, x: &mut [Vec<f32>], states: &[f32]) -> Result<()> {
+fn cross_layer(r: &Ref, l: usize, x: &mut [Vec<f32>], images: &[&[f32]], sees: &[Vec<usize>]) -> Result<()> {
     let hp = r.hp;
     let p = |s: &str| format!("blk.{l}.{s}");
     let (e, nh) = (hp.n_embd, hp.n_head);
     let a = hp.attn(l);
     let (hd, nkv) = (a.head_dim, a.n_head_kv);
-    let n_img = states.len() / e;
     let gate = |name: &str| -> Result<f64> { Ok((r.vec(&p(name))?[0] as f64).tanh()) };
     let (g_attn, g_mlp) = (gate("cross_attn_attn_gate")?, gate("cross_attn_mlp_gate")?);
     let h16 = |v: f32| half::f16::from_f32(v).to_f32();
     let (qn, kn) = (r.vec(&p("cross_attn_q_norm.weight"))?, r.vec(&p("cross_attn_k_norm.weight"))?);
-    let mut k = gemm_tensor(r.f, r.t(&p("cross_attn_k_proj.weight"))?, states, n_img)?;
-    let v = gemm_tensor(r.f, r.t(&p("cross_attn_v_proj.weight"))?, states, n_img)?;
-    for row in k.chunks_mut(hd) {
-        let normed = r.rms(row, &kn);
-        row.copy_from_slice(&normed);
+    // Each image's keys and values, `[token][kv head][dim]`.
+    let mut kv = Vec::new();
+    for states in images {
+        let n_img = states.len() / e;
+        let mut k = gemm_tensor(r.f, r.t(&p("cross_attn_k_proj.weight"))?, states, n_img)?;
+        let v = gemm_tensor(r.f, r.t(&p("cross_attn_v_proj.weight"))?, states, n_img)?;
+        for row in k.chunks_mut(hd) {
+            let normed = r.rms(row, &kn);
+            row.copy_from_slice(&normed);
+        }
+        kv.push((k.iter().map(|&a| h16(a)).collect::<Vec<f32>>(), v.iter().map(|&a| h16(a)).collect::<Vec<f32>>(), n_img));
     }
-    let (k, v): (Vec<f32>, Vec<f32>) = (k.iter().map(|&a| h16(a)).collect(), v.iter().map(|&a| h16(a)).collect());
 
+    // Only the rows that see an image.
+    let rows: Vec<usize> = (0..x.len()).filter(|&t| !sees[t].is_empty()).collect();
     let an = r.vec(&p("attn_norm.weight"))?;
-    let cur: Vec<Vec<f32>> = x.iter().map(|row| r.rms(row, &an)).collect();
+    let cur: Vec<Vec<f32>> = rows.iter().map(|&t| r.rms(&x[t], &an)).collect();
     let mut q = r.matmul(&p("cross_attn_q_proj.weight"), &cur)?;
     let scale = 1.0 / (hd as f64).sqrt();
-    let mut att = vec![vec![0f32; nh * hd]; x.len()];
-    for (t, qt) in q.iter_mut().enumerate() {
+    let mut att = vec![vec![0f32; nh * hd]; rows.len()];
+    for (i, qt) in q.iter_mut().enumerate() {
+        let seen: Vec<&(Vec<f32>, Vec<f32>, usize)> = sees[rows[i]].iter().map(|&j| &kv[j]).collect();
         for h in 0..nh {
             let normed = r.rms(&qt[h * hd..(h + 1) * hd], &qn);
             let kvh = h / (nh / nkv);
-            let s: Vec<f64> = (0..n_img)
-                .map(|j| normed.iter().zip(&k[(j * nkv + kvh) * hd..][..hd]).map(|(a, b)| *a as f64 * *b as f64).sum::<f64>() * scale)
+            let s: Vec<f64> = seen
+                .iter()
+                .flat_map(|(k, _, n_img)| (0..*n_img).map(move |j| (k, j)))
+                .map(|(k, j)| normed.iter().zip(&k[(j * nkv + kvh) * hd..][..hd]).map(|(a, b)| *a as f64 * *b as f64).sum::<f64>() * scale)
                 .collect();
             let m = s.iter().cloned().fold(f64::MIN, f64::max);
             let w: Vec<f64> = s.iter().map(|v| (v - m).exp()).collect();
             let sum: f64 = w.iter().sum();
             for d in 0..hd {
-                att[t][h * hd + d] = ((0..n_img).map(|j| w[j] * v[(j * nkv + kvh) * hd + d] as f64).sum::<f64>() / sum) as f32;
+                let vals = seen.iter().flat_map(|(_, v, n_img)| (0..*n_img).map(move |j| v[(j * nkv + kvh) * hd + d] as f64));
+                att[i][h * hd + d] = (w.iter().zip(vals).map(|(w, v)| w * v).sum::<f64>() / sum) as f32;
             }
         }
     }
     let o = r.matmul(&p("cross_attn_o_proj.weight"), &att)?;
-    for (row, o) in x.iter_mut().zip(&o) {
-        row.iter_mut().zip(o).for_each(|(a, b)| *a += (g_attn * *b as f64) as f32);
+    for (&t, o) in rows.iter().zip(&o) {
+        x[t].iter_mut().zip(o).for_each(|(a, b)| *a += (g_attn * *b as f64) as f32);
     }
     let fnw = r.vec(&p("ffn_norm.weight"))?;
-    let cur: Vec<Vec<f32>> = x.iter().map(|row| r.rms(row, &fnw)).collect();
+    let cur: Vec<Vec<f32>> = rows.iter().map(|&t| r.rms(&x[t], &fnw)).collect();
     let g = r.matmul(&p("ffn_gate.weight"), &cur)?;
     let u = r.matmul(&p("ffn_up.weight"), &cur)?;
     let hcur: Vec<Vec<f32>> = g.iter().zip(&u).map(|(g, u)| g.iter().zip(u).map(|(g, u)| g / (1.0 + (-g).exp()) * u).collect()).collect();
     let d = r.matmul(&p("ffn_down.weight"), &hcur)?;
-    for (row, d) in x.iter_mut().zip(&d) {
-        row.iter_mut().zip(d).for_each(|(a, b)| *a += (g_mlp * *b as f64) as f32);
+    for (&t, d) in rows.iter().zip(&d) {
+        x[t].iter_mut().zip(d).for_each(|(a, b)| *a += (g_mlp * *b as f64) as f32);
     }
     Ok(())
 }
@@ -886,4 +927,25 @@ pub fn nextn_drafts(f: &GgufFile, hp: &HParams, tokens: &[u32], next: u32, steps
         pairs.push((hn, tok));
     }
     Ok((drafts, first.unwrap_or_default()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cross_image_mask;
+
+    #[test]
+    fn vision_mask_follows_meta() {
+        let none: Vec<usize> = Vec::new();
+        assert_eq!(cross_image_mask(&[3], 6), [none.clone(), none.clone(), none.clone(), vec![0], vec![0], vec![0]]);
+        // Each image up to the next image token.
+        let m = cross_image_mask(&[2, 6], 9);
+        assert_eq!(m[1], none);
+        assert!((2..6).all(|t| m[t] == [0]) && (6..9).all(|t| m[t] == [1]));
+        // Image tokens in a row: the text after them sees all of them.
+        let m = cross_image_mask(&[1, 2, 5], 8);
+        assert_eq!(m[0], none);
+        assert_eq!(m[1], [0]);
+        assert!((2..5).all(|t| m[t] == [0, 1]) && (5..8).all(|t| m[t] == [2]));
+        assert_eq!(cross_image_mask(&[2, 3], 6)[5], [0, 1]);
+    }
 }

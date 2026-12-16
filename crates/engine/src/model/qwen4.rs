@@ -40,8 +40,16 @@
 //! pooled QSA keys only move forward: like Nemotron-H's, the model's cache
 //! can't be rewound (`Model::truncate`), and a step at position 0 starts
 //! from zeroed states. The final mixer (no injection) replaces the output
-//! norm. The multi-token prediction block (`blk.{n_layer}`) and the image
-//! encoder are not loaded.
+//! norm. The multi-token prediction block (`blk.{n_layer}`) is not loaded.
+//!
+//! **Images** come from Qwen 3.5's image encoder ([`crate::qwen_vision`],
+//! the same `qwen3vl_merger` projector shape) and sit in the prompt as in
+//! Qwen 3.5 (`model/images.rs`): placeholders between
+//! `<|vision_start|>` and `<|vision_end|>`, M-RoPE positions for the image
+//! and the text after it (in the attention layers' queries and keys, the
+//! QSA indexer's queries and the pooled block keys, each block by its first
+//! member's position), and `<|image_pad|>` (`ple.image_token_id`) in the
+//! Engram hash for every image position.
 
 use std::ops::Range;
 
@@ -174,6 +182,17 @@ pub(super) struct Qwen4 {
     head: Option<Mix>,
     k: Qwen4Kernels,
     s: Scratch,
+    /// Rotary positions of the batch's tokens (`[token][temporal, height,
+    /// width, extra]`, `u32`) and of the first member of each QSA block the
+    /// batch completes (`[block - pos0 / block][…]`), written here (host
+    /// memory) and copied to `pos` and `pool_pos` (device memory) when
+    /// `use_pos` is set: prompts with images, whose tokens' positions aren't
+    /// their cache slots (see `Model::fill_positions`).
+    pub pos_host: Buffer,
+    pub pool_host: Buffer,
+    pos: Buffer,
+    pool_pos: Buffer,
+    pub use_pos: bool,
 }
 
 impl Qwen4 {
@@ -464,7 +483,29 @@ pub(super) fn build(
             _ => None,
         },
     };
-    Ok((Qwen4 { blocks, head, k: Qwen4Kernels::new(dev)?, s }, state_bytes))
+    let pos_bytes = (n_batch * 16) as u64;
+    let pool_bytes = (pool_blocks(hp, n_batch) * 16) as u64;
+    let device = |bytes: u64| dev.create_buffer(bytes, MemoryKind::Device).or_else(|_| dev.create_buffer(bytes, MemoryKind::Host));
+    Ok((
+        Qwen4 {
+            blocks,
+            head,
+            k: Qwen4Kernels::new(dev)?,
+            s,
+            pos_host: dev.create_buffer(pos_bytes, MemoryKind::Host)?,
+            pool_host: dev.create_buffer(pool_bytes, MemoryKind::Host)?,
+            pos: device(pos_bytes)?,
+            pool_pos: device(pool_bytes)?,
+            use_pos: false,
+        },
+        state_bytes,
+    ))
+}
+
+/// The most QSA blocks a batch of `n_batch` tokens completes (at least 1).
+pub(super) fn pool_blocks(hp: &HParams, n_batch: usize) -> usize {
+    let block = hp.qwen4.as_ref().and_then(|q| q.indexer.as_ref()).map_or(1, |ix| ix.block.max(1));
+    n_batch / block + 2
 }
 
 fn bytes_of(v: &[f32]) -> &[u8] {
@@ -494,6 +535,10 @@ impl Shard {
     /// states from zero.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn record_qwen4(rec: &mut Recorder, c: &Ctx, hp: &HParams, q4: &Qwen4, rope_tables: &[Buffer], n: usize, pos0: usize, n_ctx: usize) -> Result<()> {
+        if q4.use_pos {
+            rec.copy(q4.pos_host.slice(0, n as u64 * 16), q4.pos.slice(0, n as u64 * 16))?;
+            rec.copy(q4.pool_host.whole(), q4.pool_pos.whole())?;
+        }
         let mut pending = 0u64;
         for (bi, b) in q4.blocks.iter().enumerate() {
             let attn_flops = match &b.mixer {
@@ -617,7 +662,10 @@ impl Shard {
     /// `s.blk`. While every query sees at most the indexer's budget of
     /// blocks, QSA keeps every position, and the flash kernels run;
     /// otherwise the scores of the unpicked blocks are masked before the
-    /// softmax.
+    /// softmax. With `use_pos` (a prompt with images), queries, keys,
+    /// indexer queries and pooled block keys turn by their M-RoPE positions
+    /// (llama.cpp's `inp_pos` and `new_pool_pos`); blocks, causality and
+    /// the cache still go by slot.
     #[allow(clippy::too_many_arguments)]
     fn q4_attention(
         rec: &mut Recorder,
@@ -636,7 +684,9 @@ impl Shard {
         let q8 = act.q8.as_ref();
         let f = 4u64;
         let table = &rope_tables[a.rope];
-        Self::record_gated_qkv(rec, c, k4, hp, a, &s.qg, rope_tables, None, n, pos0, n_ctx)?;
+        let mrope = q4.use_pos.then_some(&q4.pos);
+        Self::record_gated_qkv(rec, c, k4, hp, a, &s.qg, rope_tables, mrope, n, pos0, n_ctx)?;
+        let [sec0, sec1, sec2, sec3] = hp.rope_sections;
 
         // QSA: pool the blocks this batch completes, keep the last raw keys,
         // and see whether any query sees more blocks than it may pick.
@@ -656,7 +706,25 @@ impl Shard {
                 mode: 0,
             };
             let pool_in = [s.ik.whole(), ix.ring.whole(), ix.k_norm.whole(), table.whole(), ix.pool.whole()];
-            if b1 > b0 {
+            if b1 > b0 && q4.use_pos {
+                let mp = QsaPoolMropeParams {
+                    b0: pp.b0,
+                    n_tok: pp.n_tok,
+                    pos0: pp.pos0,
+                    dim: pp.dim,
+                    n_rot: pp.n_rot,
+                    block: pp.block,
+                    eps: pp.eps,
+                    mode: 0,
+                    sec0,
+                    sec1,
+                    sec2,
+                    sec3,
+                };
+                let mut b = pool_in.to_vec();
+                b.push(q4.pool_pos.whole());
+                rec.dispatch(&k4.qsa_pool_mrope, &b, mp.bytes(), [(b1 - b0) as u32, 1, 1])?;
+            } else if b1 > b0 {
                 rec.dispatch(&k4.qsa_pool, &pool_in, pp.bytes(), [(b1 - b0) as u32, 1, 1])?;
             }
             pp.mode = 1;
@@ -667,7 +735,26 @@ impl Shard {
                 Self::matmul(rec, k, dummy, q8, sg, &ix.q_proj, &act.cur, &s.iq, n, ih * dim, None, false)?;
                 Self::rms(rec, k, &s.iq, 0, &ix.q_norm, &s.iqn, n * ih, dim, hp.rms_eps)?;
                 let rp = RopeParams { n_tok: n as u32, n_heads: ih as u32, head_dim: dim as u32, n_rot: a.n_rot.min(dim) as u32, pos0: pos0 as u32, mode: 1, mscale: 1.0 };
-                rec.dispatch(&k.rope, &[s.iqn.whole(), table.whole()], rp.bytes(), groups_1d((n * ih * a.n_rot.min(dim) / 2) as u64, 256))?;
+                let groups = groups_1d((n * ih * a.n_rot.min(dim) / 2) as u64, 256);
+                match mrope {
+                    Some(pos) => {
+                        let mp = RopeMropeParams {
+                            n_tok: rp.n_tok,
+                            n_heads: rp.n_heads,
+                            head_dim: rp.head_dim,
+                            n_rot: rp.n_rot,
+                            pos0: rp.pos0,
+                            mode: rp.mode,
+                            mscale: rp.mscale,
+                            sec0,
+                            sec1,
+                            sec2,
+                            sec3,
+                        };
+                        rec.dispatch(&k4.rope_mrope, &[s.iqn.whole(), table.whole(), pos.whole()], mp.bytes(), groups)?;
+                    }
+                    None => rec.dispatch(&k.rope, &[s.iqn.whole(), table.whole()], rp.bytes(), groups)?,
+                }
                 sparse = Some((ix, ixs));
             }
         }
@@ -760,7 +847,9 @@ impl super::Model {
     /// Engram: writes the n-gram table rows of tokens `t0..t0 + n` of
     /// `tokens` (which start at position `pos`; earlier positions come from
     /// the cache) into the input buffer of the device holding the Engram
-    /// layer, if the model has one. The hash runs here because it needs
+    /// layer, if the model has one. Image placeholders ([`super::IMAGE_EMBD`])
+    /// hash as [`crate::arch::Ple::image_token`], where they stand and as
+    /// predecessors. The hash runs here because it needs
     /// 64-bit integers; the rows are read from the memory-mapped table (the
     /// pages a prompt touches stay in the OS cache), dequantised, and
     /// multiplied by the table's scale if it has one (FP8 checkpoints).
@@ -782,11 +871,14 @@ impl super::Model {
         let (rb, n_rows, hd, w) = (table.row_bytes() as usize, table.n_rows(), p.head_dim, p.width());
         let data = gguf.tensor_data(table);
         let cache: &[u32] = cache;
-        let at = |q: usize| -> Option<u32> { if q >= pos { tokens.get(q - pos).copied() } else { cache.get(q).copied() } };
+        // Image embeddings hash as the model's image token.
+        let image = u32::try_from(p.image_token).unwrap_or(u32::MAX);
+        let id = |t: u32| if t == super::IMAGE_EMBD { image } else { t };
+        let at = |q: usize| -> Option<u32> { if q >= pos { tokens.get(q - pos).copied().map(id) } else { cache.get(q).copied().map(id) } };
         let fill = |t: usize, dst: &mut [u8]| -> Result<()> {
             let q = pos + t;
             let mut rows = Vec::with_capacity(p.n_heads());
-            p.rows(tokens[t], |s| q.checked_sub(s).and_then(at), &mut rows);
+            p.rows(id(tokens[t]), |s| q.checked_sub(s).and_then(at), &mut rows);
             let mut v = vec![0f32; hd];
             for (h, &r) in rows.iter().enumerate() {
                 ensure!(r < n_rows, "Engram row {r} is outside the table ({n_rows} rows)");

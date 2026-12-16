@@ -282,6 +282,11 @@ pub struct Ple {
     /// The token that cuts an n-gram (`ple.eos_token_id`): it and everything
     /// before it read as this token.
     pub eos: u64,
+    /// The token an image embedding hashes as (`ple.image_token_id`,
+    /// `<|image_pad|>`; [`Ple::eos`] for a file without the key), as
+    /// llama.cpp's `ple_embd_token`: an image's positions, and the
+    /// predecessors of the tokens after it, read as this token.
+    pub image_token: u64,
     /// Width of one table row (`embedding_length_per_layer_input`).
     pub head_dim: usize,
     /// Per n-gram position multipliers of the hash (`ple.layer_multipliers`).
@@ -392,12 +397,14 @@ impl Qwen4Shape {
                 let layer = layers[0] as usize;
                 ensure!(layer < n_layer, "Engram layer {layer} is out of range");
                 let u64s = |k: &str| ints(k).map(|v| v.into_iter().map(|x| x as u64).collect::<Vec<u64>>()).with_context(|| format!("missing {}", key(k)));
+                let eos = f.get_u64(&key("ple.eos_token_id")).with_context(|| format!("missing {}", key("ple.eos_token_id")))?;
                 let p = Ple {
                     layer,
                     ngram: req("ple.ngram_size")?,
                     heads_per_ngram: req("ple.heads_per_ngram")?,
                     conv_kernel: req("ple.conv_kernel")?,
-                    eos: f.get_u64(&key("ple.eos_token_id")).with_context(|| format!("missing {}", key("ple.eos_token_id")))?,
+                    eos,
+                    image_token: f.get_u64(&key("ple.image_token_id")).filter(|&t| t != 0).unwrap_or(eos),
                     head_dim: req("embedding_length_per_layer_input")?,
                     multipliers: u64s("ple.layer_multipliers")?,
                     offsets: u64s("ple.head_offsets")?,

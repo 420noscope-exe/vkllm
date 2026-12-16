@@ -15,15 +15,18 @@
 //! (`<think></think>`) when the effort is `off`; a conversation that ends in
 //! an assistant turn leaves that turn open instead (prefill).
 //!
+//! A message's images are placed with Ollama's image tags (as its server
+//! renders them, `RenderImgTags`; see [`super::render_image_tags`]), which
+//! [`super::encode_prompt`] turns into the images' placeholders.
+//!
 //! Differences from Ollama: vkllm's messages carry no tool-call ids, so tool
 //! results keep their input order (Ollama sorts a run of them into the
-//! order of the calls when every result names its call), images are not
-//! rendered (Qwen 4's image encoder isn't supported), and object keys are
+//! order of the calls when every result names its call), and object keys are
 //! listed in key order (Ollama keeps the request's order).
 
 use serde_json::Value;
 
-use super::Think;
+use super::{Think, render_image_tags};
 use crate::chat::Message;
 
 const TOOL_PREAMBLE: &str = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
@@ -71,13 +74,16 @@ pub(super) fn render(messages: &[Message], tools: Option<&Value>, think: Option<
 
     let role = |m: &Message| if m.role == "developer" { "system".to_owned() } else { m.role.clone() };
     let open_turn = messages.last().is_some_and(|m| role(m) == "assistant");
+    let mut offset = 0;
     for (i, m) in messages.iter().enumerate() {
+        let content = render_image_tags(&m.content, m.images.len(), offset);
+        offset += m.images.len();
         match role(m).as_str() {
             "assistant" => {
                 out.push_str("<|im_start|>assistant\n<think>");
                 out.push_str(strip(m.thinking.as_deref().unwrap_or("")));
                 out.push_str("</think>");
-                out.push_str(strip(&m.content));
+                out.push_str(strip(&content));
                 for c in &m.tool_calls {
                     out.push_str(&format!("<tool_call>\n<function={}>\n", c.function.name));
                     if let Value::Object(args) = &c.function.arguments {
@@ -95,8 +101,8 @@ pub(super) fn render(messages: &[Message], tools: Option<&Value>, think: Option<
                     out.push_str("<|im_end|>\n");
                 }
             }
-            "tool" => out.push_str(&format!("<|im_start|>tool\n{}\n<|im_end|>\n", m.content)),
-            r => out.push_str(&format!("<|im_start|>{r}\n{}<|im_end|>\n", m.content)),
+            "tool" => out.push_str(&format!("<|im_start|>tool\n{content}\n<|im_end|>\n")),
+            r => out.push_str(&format!("<|im_start|>{r}\n{content}<|im_end|>\n")),
         }
     }
     if !open_turn {

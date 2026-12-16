@@ -3,8 +3,10 @@
 // times V. Query t sits at position pos0 + t and sees keys p <= pos0 + t
 // (and p > pos0 + t - window with a sliding window); with attention sinks
 // (gpt-oss) each head's logit SINK[h] joins the denominator. With `kv_len`
-// set (cross-attention: Llama 3.2 Vision's image tokens), every query sees
-// keys 0..kv_len instead.
+// set, every query sees keys 0..kv_len instead, still within its window:
+// Llama 3.2 Vision's cross-attention over its image tokens, and a batch of
+// one image's tokens that attend to each other both ways (Gemma 3 and 4,
+// `kv_len` = pos0 + n_tok).
 // Tiled like flash_attn.wgsl: 64 queries x 64 keys per step, each thread 4x4
 // scores and 4 queries x D/16 output dims.
 // Ring caches (Gemma's sliding-window layers, `ring` set) hold position p in
@@ -23,7 +25,7 @@ struct Params {
     has_sink: u32,
     scale: f32,
     ring: u32,     // 1: ring cache (slot p % ctx)
-    kv_len: u32,   // 0: causal by position
+    kv_len: u32,   // 0: causal by position; else every query sees keys < kv_len
 }
 var<immediate> P: Params;
 
@@ -79,7 +81,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         kv_end = P.kv_len;
     }
     var kv_lo = 0u;
-    if (P.kv_len == 0u && P.window > 0u && P.pos0 + q0 + 1u > P.window) {
+    if (P.window > 0u && P.pos0 + q0 + 1u > P.window) {
         kv_lo = (P.pos0 + q0 + 1u - P.window) / KB * KB;
     }
     if (li < QB) {
@@ -141,7 +143,8 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
                 var ok = p <= pos;
                 if (P.kv_len > 0u) {
                     ok = p < P.kv_len;
-                } else if (P.window > 0u) {
+                }
+                if (P.window > 0u) {
                     ok = ok && p + P.window > pos;
                 }
                 ps[qi * PAD + kj] = select(NEG, s[i * 4u + j], ok);

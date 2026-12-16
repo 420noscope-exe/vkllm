@@ -25,7 +25,7 @@
 //! forward, so the cache can't be rewound (`Model::truncate`). Images go
 //! in as rows of embeddings from the vision encoder (`qwen_vision.rs`, a
 //! separate projector file in Ollama) at M-RoPE positions (see
-//! `model/qwen_images.rs`). The multi-token prediction block after the
+//! `model/images.rs`). The multi-token prediction block after the
 //! trunk (`blk.{n_layer}`, counted by `nextn_predict_layers`), a gated
 //! full-attention block with the trunk's feed-forward, drafts tokens for
 //! speculative decoding when it is loaded (see `mtp.rs` and

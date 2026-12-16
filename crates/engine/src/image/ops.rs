@@ -306,6 +306,10 @@ impl Ops {
     /// are contiguous (`w.k` floats each), Y rows `y_stride` apart.
     #[allow(clippy::too_many_arguments)]
     pub fn matmul(&self, rec: &mut Recorder, w: &Mat, x: BufferSlice, y: BufferSlice, n: usize, y_stride: usize, y_off: usize, acc: bool) -> Result<()> {
+        // The float formats' matrix kernels read rows in blocks of 8 (`QK` in
+        // quant/f32.wgsl), so other row lengths would read past each row (the
+        // image encoders pad theirs; `conv` has no such limit).
+        anyhow::ensure!(w.ty.block_size() > 1 || w.k % 8 == 0, "matrix rows of {} values: float rows must be a multiple of 8", w.k);
         let bias = w.bias.as_ref().map(|b| b.whole());
         self.matmul_raw(rec, w.ty, w.buf.whole(), w.m, w.k, bias, x, y, n, y_stride, y_off, acc)
     }
@@ -483,6 +487,12 @@ impl Ops {
     /// In-place GELU, tanh approximation (`gelu_pytorch_tanh`), of `n` floats.
     pub fn gelu_tanh(&self, rec: &mut Recorder, x: BufferSlice, n: usize) -> Result<()> {
         let p = EwParams { n: n as u32, mode: 5, a: 0.0, b: 0.0 };
+        rec.dispatch(&self.ew, &[x, self.dummy.whole()], p.bytes(), groups_1d(n as u64, 256))
+    }
+
+    /// In-place quick GELU, `x·σ(1.702x)` (CLIP's `quick_gelu`), of `n` floats.
+    pub fn gelu_quick(&self, rec: &mut Recorder, x: BufferSlice, n: usize) -> Result<()> {
+        let p = EwParams { n: n as u32, mode: 6, a: 0.0, b: 0.0 };
         rec.dispatch(&self.ew, &[x, self.dummy.whole()], p.bytes(), groups_1d(n as u64, 256))
     }
 

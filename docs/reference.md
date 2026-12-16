@@ -28,7 +28,7 @@ overview; this page is the complete list. Facts here are taken from the source
   * [Qwen 3.5 and 3.6 (Gated DeltaNet hybrid)](#qwen-35-and-36-gated-deltanet-hybrid)
   * [Qwen 4 (hyper-connections, Gated DeltaNet, QSA, Engram)](#qwen-4-hyper-connections-gated-deltanet-qsa-engram)
   * [Llama 3.2 Vision](#llama-32-vision)
-  * [Qwen 3.5 and 3.6 with images](#qwen-35-and-36-with-images)
+  * [Images through a vision projector](#images-through-a-vision-projector)
   * [Q4_K and Q6_K layouts](#q4_k-and-q6_k-layouts)
   * [Gemma 4 mixture of experts (26B-A4B)](#gemma-4-mixture-of-experts-26b-a4b)
   * [Speculative decoding with Gemma 4's draft model](#speculative-decoding-with-gemma-4s-draft-model)
@@ -88,7 +88,7 @@ or a path to a `.gguf` file. A name that isn't downloaded yet is pulled first.
 | `--height <PX>` | `1024` | Image models: height (same rules). |
 | `--steps <N>` | model's | Image models: denoising steps (clamped to 1..100). Default: 4 for FLUX.2 [klein], 9 for Z-Image-Turbo. |
 | `-o`, `--output <FILE>` | from prompt | Image models: PNG to write. Default: the first 40 characters of the prompt, lower-cased, non-alphanumerics as `-`, plus `.png`. |
-| `-i`, `--image <FILE>` | none | [Llama 3.2 Vision](#llama-32-vision) and [Qwen 3.5 and 3.6](#qwen-35-and-36-with-images) (with their projector): a PNG, JPEG or WebP to ask about. It goes with the first message, and again with the first after `/clear`. Other models refuse it. |
+| `-i`, `--image <FILE>` | none | [Llama 3.2 Vision](#llama-32-vision) and the models with a [vision projector](#images-through-a-vision-projector) (Qwen 3.5, 3.6 and 4, Gemma 3 and 4, LLaVA): a PNG, JPEG or WebP to ask about. It goes with the first message, and again with the first after `/clear`. Other models refuse it. |
 
 Other sampling options (top-k, top-p, penalties, stop strings, …) come from
 the model's Ollama `params` layer; `run` has no flags for them (the server
@@ -252,7 +252,8 @@ User-facing:
 | `OLLAMA_KEEP_ALIVE` | `serve` | duration | Default `--keep-alive`. |
 | `OLLAMA_ORIGINS` | `serve` | comma list | Extra allowed CORS origins; `*` allows all, a trailing `*` is a prefix match. Localhost, `127.0.0.1`, `0.0.0.0`, `[::1]` and `app://`, `file://`, `tauri://`, `vscode-webview://`, `vscode-file://` origins are always allowed; a request carrying any other `Origin` header gets 403. |
 | `OLLAMA_MODELS` | all commands | directory | An Ollama store searched read-only (as are `~/.ollama/models` and `/usr/share/ollama/.ollama/models`). |
-| `VKLLM_VISION` | `run`, `serve` | `0` | Don't load the vision projector of [Qwen 3.5 and 3.6](#qwen-35-and-36-with-images) tags (saves its VRAM; requests with images are then refused and `/api/show` drops `vision`). Any other value or unset: load it when the model has one. |
+| `VKLLM_VISION` | `run`, `serve` | `0` | Don't load the [vision projector](#images-through-a-vision-projector) beside a model (Qwen 3.5, 3.6 and 4, Gemma 3 and 4, LLaVA; saves its VRAM; requests with images are then refused and `/api/show` drops `vision`). Any other value or unset: load it when the model has one. |
+| `VKLLM_CROSS_IMAGES` | `run`, `serve` | positive integer, default `2` | [Llama 3.2 Vision](#llama-32-vision): room in the cross-attention caches for this many images in a row (image tokens next to each other, seen together), counted as full-size 4-tile images (a 1-tile image takes a quarter). Each costs about 210 MB of VRAM (11b); a group that doesn't fit is an error. |
 
 Performance switches (read when a model loads; they apply per device):
 
@@ -278,7 +279,7 @@ Diagnostics:
 | `VKLLM_DRAFT_TIMING` | `run` and `serve` with a draft model or prediction head: print the time spent drafting and verifying. |
 | `VKLLM_PROFILE_PROMPT` | With `--profile`: also count prompt batches, which `--profile` otherwise skips. The "per generated token" averages then cover every batch (plain path only, not pipelined prompts). |
 | `VKLLM_IMAGE_SYNC` | Image models: wait for each piece of GPU work, print per-stage submissions, total and slowest time, and name the stage that fails. Slower. |
-| `VKLLM_VERBOSE` | Print total load time (LLM and image models); for Z-Image also the placement and each device's weights in VRAM and host memory; for Qwen 3.5 and 3.6 each image's token grid and encoder time. |
+| `VKLLM_VERBOSE` | Print total load time (LLM and image models); for Z-Image also the placement and each device's weights in VRAM and host memory; for models with a vision projector each image's token grid and encoder time; for Llama 3.2 Vision each image's tokens and encoder time. |
 | `VKLLM_LOAD_TRACE=<file>` | LLM loading: append each allocation, tensor upload and copy to `<file>`, flushed to disk line by line so the last step before a system crash survives. Slower loads. See [Finding a load crash](#finding-a-load-crash). |
 
 Build, UI and tests:
@@ -289,26 +290,29 @@ Build, UI and tests:
 | `VKLLM_UI_SCREENSHOTS=<dir>` | `vkllm-ui` screenshot mode: visit every tab, save screenshots to `<dir>`, exit. |
 | `VKLLM_UI_START` | In screenshot mode: start the server on the Server tab and wait for it. |
 | `VKLLM_UI_PROMPT`, `VKLLM_UI_MODEL` | In screenshot mode: send this prompt (to this model) on the Chat tab and wait for the reply. |
-| `VKLLM_TEST_DEVICE=<index>` | Kernel, image-kernel, Qwen 4 (and 3.5) kernel (`qwen4_kernels`), Qwen 3.5 image-encoder (`qwen35_vision`) and bandwidth tests: run on this device. |
+| `VKLLM_TEST_DEVICE=<index>` | Kernel, image-kernel, Qwen 4 (and 3.5) kernel (`qwen4_kernels`), image-encoder (`vision`, `mllama`) and bandwidth tests: run on this device. |
 | `VKLLM_VALIDATION` | Kernel tests: enable the validation layer. |
 | `VKLLM_Q8_SHAPE=ty,m,k,n` | `matmul_q8_formats` test: one shape only (e.g. `q4_k,2048,1024,64`). |
 | `VKLLM_TEST_MODELS=a.gguf,b.gguf` | `moe` test: GGUFs to check against the CPU reference. |
 | `VKLLM_TEST_TOKENS=<n>` | `moe`, `gemma4`, `gemma3` and `nemotron_h` tests: prompt length (default 150, 120, 120 and 100). |
 | `VKLLM_TEST_GEMMA4=<file.gguf>` | `gemma4` and `tokenizer` tests: a (truncated) Gemma 4 GGUF to check against the CPU reference and llama.cpp's tokenizer vectors. |
 | `VKLLM_TEST_GEMMA3=<file.gguf>` | `gemma3` and `tokenizer` tests: a (truncated) Gemma 3 GGUF (gemma3:270m's blob works whole) to check against the CPU reference, and its vocabulary against llama.cpp's Gemma 4 tokenizer vectors. |
-| `VKLLM_TEST_MLLAMA=<file.gguf>` | `mllama` test: a (cut-down) Llama 3.2 Vision GGUF whose image encoder and text model (with an image) are checked against the CPU reference. |
+| `VKLLM_TEST_MLLAMA=<file.gguf>` | `mllama` test: a (cut-down) Llama 3.2 Vision GGUF whose image encoder and text model (with one image, and with several: before, between and in a row) are checked against the CPU reference. |
 | `VKLLM_TEST_NEMOTRON=a.gguf:b.gguf` | `nemotron_h` test: (truncated) Nemotron-H GGUFs, a path list, to check against the CPU reference. |
 | `VKLLM_TEST_NEMOTRON_MTP=a.gguf:b.gguf` | `nemotron_mtp` test: (truncated) Nemotron-H GGUFs with a multi-token prediction block (nemotron-3.5-lightning), a path list: the head's drafts against the CPU reference, and speculative against plain greedy output, also after rejected drafts and split over two devices. |
 | `VKLLM_TEST_QWEN4=<file.gguf>` | `qwen4` test: a Qwen 4 (`qwen4exp`) GGUF, whole (the test runs the real model), loaded twice: with the 8-bit prompt matmuls and with the float ones (the test sets `VKLLM_INT8` itself). With the float ones one batch, batches of 16 and single tokens must agree; with `VKLLM_TEST_QWEN4_REF` both must match llama.cpp. |
 | `VKLLM_TEST_QWEN4_REF=<dir>` | `qwen4` test: a folder with `ids.txt` (comma-separated token ids) and `logits.bin` (llama.cpp's f32 logits after them), optionally `ids_long.txt` / `logits_long.bin` for a prompt past 2048 tokens (QSA's block selection), `prompt.txt` / `prompt_long.txt`, the text behind the ids, to check the tokenizer too, and `greedy.txt` / `greedy_long.txt`, llama.cpp's greedy continuation (comma-separated ids), which vkllm's must equal. Logits must have the same best token, every one within a fifth of the logit range and the mean difference within a twenty-fifth: this model amplifies rounding, and vkllm's own 8-bit and float runs differ by about as much. |
 | `VKLLM_TEST_QWEN35=<file.gguf>` | `qwen35` test: a Qwen 3.5 or 3.6 (`qwen35` or `qwen35moe`) GGUF, whole, loaded twice like `VKLLM_TEST_QWEN4`'s: with the float matmuls one batch, batches of 16 and single tokens must agree, and with `VKLLM_TEST_QWEN35_REF` both runs must match llama.cpp. |
 | `VKLLM_TEST_QWEN35_REF=<dir>` | `qwen35` test: a reference folder laid out like `VKLLM_TEST_QWEN4_REF`'s (`ids.txt`, `logits.bin`, optionally `prompt.txt`, `greedy.txt` and the `_long` variants for a second, longer prompt). Logits must have the same best token, every one within a tenth of the logit range and the mean difference within a fiftieth. |
-| `VKLLM_TEST_QWEN35_PROJECTOR=<file.gguf>` | `qwen35_vision` test: a Qwen 3.5 or 3.6 vision projector (`qwen3vl_merger`) whose image embeddings are checked against `VKLLM_TEST_QWEN35_VISION_REF`; with `VKLLM_TEST_QWEN35` the text model's logits and greedy continuation after a prompt holding the image too, and, if the model has a multi-token prediction head, that drafting leaves that continuation as it is. |
-| `VKLLM_TEST_QWEN35_VISION_REF=<dir>` | `qwen35_vision` test: llama.cpp's results for one image: `image.png`, `embd.bin` (its f32 embeddings), `prompt.txt` (a rendered prompt with `[img-0]`), `ids.txt` (the ids it evaluated, 4294967295 per image embedding), `logits.bin` and `greedy.txt`; optionally `inp_pos_emb.bin` and `layer_out-N.bin`, encoder states to compare layer by layer. Embeddings must be within 5% (worst row) and 1% (mean), logits as for `VKLLM_TEST_QWEN35_REF`. |
+| `VKLLM_TEST_VISION_PROJECTOR=<file.gguf>` | `vision` test: a [vision projector](#images-through-a-vision-projector) (Qwen, Gemma 3 or 4, LLaVA) whose image embeddings are checked against `VKLLM_TEST_VISION_REF`. |
+| `VKLLM_TEST_VISION=<file.gguf>` | `vision` test: the text model that goes with `VKLLM_TEST_VISION_PROJECTOR`: its logits and greedy continuation after a prompt holding the image, in one batch and in small ones (for Gemma, one batch for the image), and, if the model has a multi-token prediction head, that drafting leaves that continuation as it is. |
+| `VKLLM_TEST_VISION_REF=<dir>` | `vision` test: llama.cpp's results for one image: `image.png`, `embd.bin` (its f32 embeddings), `prompt.txt` (a rendered prompt with `[img-0]`), `ids.txt` (the ids it evaluated, 4294967295 per image embedding), `logits.bin` and `greedy.txt`; optionally encoder states to compare layer by layer: before the first layer (`inp_pos_emb.bin` for Qwen, `pos_embed.bin` for Gemma 3, `pos_embd.bin` for Gemma 4, `pre_ln.bin` for LLaVA) and `layer_out-N.bin`. Embeddings must be within 5% (worst row) and 1% (mean), logits as for `VKLLM_TEST_QWEN35_REF` (Qwen 4: as in its `qwen4` test) once a shift common to all logits is taken out. |
+| `VKLLM_TEST_VISION_TOL=<fraction>` | `vision` test: how far logits may be from llama.cpp's, as a share of their range (default 0.1, Qwen 4 0.2; the mean difference may be a fifth of that). qwen3.6:27b needs 0.15. |
+| `VKLLM_TEST_DUMP=<file>` | `vision` test: also write vkllm's embeddings (f32) to this file, each compared encoder state next to it (`<file>.<name>.bin`) and the text model's logits after the prompt (`<file>.logits-<n_batch>.bin`). |
 | `VKLLM_TEST_QWEN35_MTP=<file.gguf>` | `qwen35_mtp` test: a Qwen 3.6 GGUF with a multi-token prediction block (qwen3.6:27b or 35b), whole: with `VKLLM_TEST_QWEN35_MTP_REF`, the trunk's pick and the head's three drafts and their logits against llama.cpp (prompts in batches of 16 and of 512); greedy output with 1, 2 and 4 drafts against plain; and drafts with one wrong token at every place, after which the recurrent states and the head's cache must match a fresh run's. |
 | `VKLLM_TEST_QWEN35_MTP_REF=<dir>` | `qwen35_mtp` test: `ref.log` from llama.cpp's head run as its `draft-mtp` driver does (lines `IDS n: <ids>`, `NEXT <id>`, `DRAFTS: <ids>`) and `draft_logits.bin`, the head's f32 logits for each draft. Drafts must be llama.cpp's, logits within a tenth of their range (mean within a fiftieth). |
-| `VKLLM_TEST_GREEDY_MIN=<n>` | `qwen35` and `qwen35_vision` tests: how many of llama.cpp's greedy tokens vkllm's continuation must repeat before it may part (default: all of them). A near-tie between two tokens, such as 0.06 apart in a logit range of 38, can flip with rounding. |
-| `VKLLM_TEST_DEVICES=<i,j>` | `qwen4`, `qwen35`, `qwen35_vision` and `qwen35_mtp` tests: the devices to load on (default: every usable one). |
+| `VKLLM_TEST_GREEDY_MIN=<n>` | `qwen35` and `vision` tests: how many of llama.cpp's greedy tokens vkllm's continuation must repeat before it may part (default: all of them). A near-tie between two tokens, such as 0.06 apart in a logit range of 38, can flip with rounding. |
+| `VKLLM_TEST_DEVICES=<i,j>` | `qwen4`, `qwen35`, `vision` and `qwen35_mtp` tests: the devices to load on (default: every usable one). |
 | `VKLLM_TEST_WINDOW=<n>` | Loading: overrides the sliding-window size of every windowed layer (tests use it to make Gemma 3's and 4's ring caches wrap on short inputs; it changes the model's output, so not for real use). |
 | `VKLLM_GPTOSS_OLD`, `VKLLM_GPTOSS_NEW` | `gptoss_compat` test: the two gpt-oss conversions to compare. |
 | `VKLLM_TEMPLATE_DIR=<dir>` | `templates` test: directory of Ollama `*.template` files. |
@@ -425,10 +429,15 @@ How the ranges are chosen (`engine/src/model.rs`):
    group only as many devices as needed are used (the output device first,
    then by free memory), sharing layers in proportion to free memory. Devices
    that get no layers are dropped, so a small model runs on the fastest GPU
-   alone.
+   alone. An image encoder on the output device (a vision projector's, or
+   Llama 3.2 Vision's) must fit there too, but doesn't count when layers are
+   shared out: it costs no time per token, and moving layers for it would
+   unbalance the pipeline (gemma4:31b's prompts on two P40s ran 3.6% slower
+   when its 1.2 GB projector moved two layers off the output device).
 3. **Fallback by free memory**: if a device can't be timed (no GPU timestamps)
    or the model doesn't fit at 85%, layers are shared in proportion to each
-   device's free memory after scratch (and the output on the last device).
+   device's free memory after scratch (and the output and image encoder on the
+   last device).
 
 ## Memory: weights, KV cache and scratch buffers
 
@@ -651,12 +660,14 @@ tag and follow-up requests):
   keep no snapshots and reuse a prefix only within the ring's reach; models
   with a [recurrent state](#recurrent-state-nemotron-h-qwen-35-36-and-4) (Nemotron-H, Qwen 3.5, 3.6 and 4) keep no
   snapshots and reuse a prefix only when the prompt continues the whole cache;
-* with [Qwen 3.5 and 3.6](#qwen-35-and-36-with-images), a prefix counts past
-  an image only if the request has the same image in the same place;
-* with [Llama 3.2 Vision](#llama-32-vision), a prefix counts past the image
-  token only if it was computed with the request's image (or, for a request
-  without one, the image the cross-attention caches hold); snapshots remember
-  their image, and restoring one with another image re-runs the encoder.
+* with [images through a projector](#images-through-a-vision-projector), a
+  prefix counts past an image only if the request has the same image in the
+  same place, and (Gemma) never ends inside an image;
+* with [Llama 3.2 Vision](#llama-32-vision), a prefix counts past an image
+  token only if it was computed with the request's image for that token (or,
+  for a request without images, an image the cross-attention caches hold);
+  snapshots remember their images, and continuing one whose images the
+  caches don't hold re-runs the encoder.
 
 ## Kernel selection
 
@@ -789,9 +800,10 @@ on gemma4:26b (pp512: +8%, +13%, +12% and −2%).
 
 ### Gemma 3
 
-Architecture `gemma3` (270M, 1B, 4B, 12B, 27B; text only, the vision
-projector of 4B and up is a separate file vkllm doesn't load), as in
-llama.cpp's `gemma3.cpp`:
+Architecture `gemma3` (270M, 1B, 4B, 12B, 27B; 4B and up take images through
+the vision projector beside the model, see
+[Images through a vision projector](#gemma-3-images)), as in llama.cpp's
+`gemma3.cpp`:
 
 * five sliding-window layers per global one (layer l is global when
   `(l + 1) % 6 = 0`, or every n-th for a numeric `sliding_window_pattern`, or
@@ -894,7 +906,7 @@ Transformers' `qwen3_5` and `qwen3_5_moe` modelling code
 (`engine/src/model/qwen35.rs`, with the token mixers it shares with Qwen 4
 in `model/gdn.rs` and `model/gated_attn.rs`). Images go through the vision
 projector Ollama keeps beside the model (see
-[Qwen 3.5 and 3.6 with images](#qwen-35-and-36-with-images)), and the
+[Qwen 3.5 and 3.6 with images](#images-through-a-vision-projector)), and the
 multi-token prediction block of qwen3.6:27b and 35b can draft tokens (see
 [multi-token prediction](#multi-token-prediction-qwen-35-and-36)). The
 small tags' bundled draft model is not used.
@@ -922,7 +934,7 @@ small tags' bundled draft model is not used.
   `attn_q` gives each head its query and an output gate, q and k get
   per-head RMS norms and NeoX rotary embedding on their first 64 of 256
   values (`rope.dimension_count`; the interleaved M-RoPE sections reduce to
-  that for text, and [images](#qwen-35-and-36-with-images) give the tokens
+  that for text, and [images](#images-through-a-vision-projector) give the tokens
   after them positions of their own), attention runs with the usual flash prefill, flash
   decode or chunked scores, and the output is multiplied by the sigmoid of
   the gate (`attn_gate`) before `attn_output` adds it to the residual.
@@ -957,7 +969,7 @@ small tags' bundled draft model is not used.
   `</think>`, tool calls parsed as for Nemotron-H and Qwen 4. The server
   reports `tools` and `thinking` for the `qwen3.5` parser. A message's
   images become Ollama's `[img-N]` tags (see
-  [images](#qwen-35-and-36-with-images)). Differences from Ollama:
+  [images](#images-through-a-vision-projector)). Differences from Ollama:
   `developer` messages count as `system` ones, and tool-call arguments are
   listed in key order.
 * The tags' parameters (`temperature` 1, `top_k` 20, `top_p` 0.95,
@@ -1001,8 +1013,9 @@ small tags' bundled draft model is not used.
 Architecture `qwen4exp` (Ollama's `qwen4`, e.g. qwen4:35b-a3b), written
 following llama.cpp's `src/models/qwen4exp.cpp` and checked against
 Transformers' `qwen4_exp` modelling code (`engine/src/model/qwen4.rs`).
-Text only: the image encoder and the multi-token prediction block
-(`blk.{n_layer}`) are left on disk.
+Images go through the vision projector beside the model (see
+[Images through a vision projector](#qwen-35-36-and-4-images)); the multi-token
+prediction block (`blk.{n_layer}`) is left on disk.
 
 * **Hyper-connections**: a token's hidden state is `hyper_connection.count`
   (4) residual streams of `n_embd`, which start as copies of the embedding
@@ -1109,10 +1122,26 @@ Ollama's file holds both, beside each other.
   V are `k_norm(Wk · s)` and `Wv · s` of the image's states `s`, grouped heads
   as in the other layers. They are computed once per image into the layer's
   cache (f16, 1024 values per image token: about 210 MB for the eight layers
-  at 6404 tokens). Tokens before the image token, and every token of a prompt
-  without an image, pass through these layers unchanged, as in Meta's code.
-  Prompts use flash prefill and flash decode with the image's tokens as keys
-  (no causal mask).
+  at 6404 tokens, times `VKLLM_CROSS_IMAGES`, below). Tokens before the first
+  image token, and every token of a prompt without an image, pass through
+  these layers unchanged, as in Meta's code. Prompts use flash prefill and
+  flash decode with the image's tokens as keys (no causal mask).
+* **Several images** follow Meta's `create_vision_mask` (transformers'
+  `get_cross_attention_token_mask`): the tokens from an image token up to the
+  next one see that image; image tokens in a row form a group, and the text
+  after the group's last one sees all of its images at once (each image
+  token itself sees the group's images up to its own); the last image (or
+  group) is seen to the end. The cross-attention caches hold one group, its
+  images one after another, so a token's images are always the caches'
+  first `len` slots (`cross.rs`'s `Seen`); an evaluation is cut before each
+  image token that starts a new group (`Model::cross_parts`), and a group
+  that isn't in the caches yet is encoded (or re-encoded) when its first
+  tokens are evaluated. The caches hold `VKLLM_CROSS_IMAGES` images' worth
+  (2 by default), so that many may come in a row; more is an error. Images
+  in a row are one set of keys to the text, with nothing that tells their
+  order: asked about "the first" and "the second" of two pictures sent
+  together, the 11b model describes the same one first either way. (Meta
+  trained it on one image at a time.)
 * **Image preprocessing** (transformers' `MllamaImageProcessor`): the image
   (transparency over white) is fitted without distortion into the best canvas
   of up to four 560×560 tiles (1×1, 1×2, 1×3, 1×4, 2×1, 2×2, 3×1, 4×1: the
@@ -1141,27 +1170,123 @@ Ollama's file holds both, beside each other.
   10 s in the encoder and 1 s for the cross-attention keys and values; it runs
   when the image token is first evaluated and not again for the same image
   (images are told apart by a hash of their bytes).
-* **Prompts**: as in Ollama, the image goes with the latest message that has
-  one, as `<|image|>` before its text (unless the text has the tag already),
-  and images of earlier messages are dropped: one image per conversation. A
-  message with two images, or a prompt with two image tokens, is refused.
-  `/api/generate` takes `images` the same way (the tag goes before the
-  prompt). `/api/show` and loaded models report the `vision` capability.
+* **Prompts**: each message with images gets one `<|image|>` per image
+  before its text (unless the text has as many already), and the images go
+  to the model in the order of their tags, every message's (Ollama, which
+  no longer runs this model, kept only the latest message's image). So two
+  images in one message are seen together by its text, and an image in a
+  later message replaces the earlier ones for the text after it.
+  `/api/generate` takes `images` the same way (the tags go before the
+  prompt). A prompt with more image tokens than images is an error.
+  `/api/show` and loaded models report the `vision` capability.
 
-### Qwen 3.5 and 3.6 with images
+### Images through a vision projector
 
-Ollama's `qwen3.5` and `qwen3.6` tags carry a vision projector beside the
-model: a layer of type `application/vnd.ollama.image.projector`, a GGUF of
-architecture `clip` with `clip.projector_type` `qwen3vl_merger` (Qwen3-VL's
-vision transformer and patch merger). `run` and `serve` load it with the
-model unless `VKLLM_VISION=0` (`LoadOptions::projector`); a `qwen35` or
-`qwen35moe` model loaded without one (a bare GGUF path, a tag without the
-layer, or `VKLLM_VISION=0`) refuses requests with images, and `/api/show`
-reports the `vision` capability only when the projector is there. The code
-is in `engine/src/qwen_vision.rs` (the encoder) and
-`engine/src/model/qwen_images.rs` (where images sit in the prompt), after
-llama.cpp's `tools/mtmd/models/qwen3vl.cpp`, `mtmd-image.cpp` and
-`mtmd.cpp` and Transformers' `Qwen3_5VisionModel`.
+Ollama keeps the image encoder of most vision models beside the model: a
+layer of type `application/vnd.ollama.image.projector`, a GGUF of
+architecture `clip` whose `clip.projector_type` (or
+`clip.vision.projector_type`) names the encoder. vkllm runs these, following
+llama.cpp's `mtmd` library (which Ollama now runs, at tag b13269), with
+Transformers' models where llama.cpp's code is unclear:
+
+| family | text arch | projector type | encoder | tokens per image | code |
+|---|---|---|---|---|---|
+| Qwen 3.5 and 3.6, Qwen 4 | `qwen35`, `qwen35moe`, `qwen4exp` | `qwen3vl_merger` | ViT, 2×2 merger | 8 to 4096 (a 500×375 photo: 192) | `qwen_vision.rs` |
+| Gemma 3 | `gemma3` | `gemma3` | SigLIP, 4×4 pooling | 256 | `gemma_vision.rs` |
+| Gemma 4 26B and 31B | `gemma4` | `gemma4v` | SigLIP with 2-D RoPE, 3×3 pooling | 70 to 280 (a 500×375 photo: 80) | `gemma_vision.rs` |
+| Gemma 4 12B | `gemma4` | `gemma4uv` | patch embedding only | 70 to 280 | `gemma_vision.rs` |
+| LLaVA (1.5-style) | `llama` | `mlp` | CLIP ViT-L/14, two-layer MLP | 576 | `clip_vision.rs` |
+
+`run` and `serve` load the projector with the model unless `VKLLM_VISION=0`
+(`LoadOptions::projector`); a model loaded without one (a bare GGUF path, a
+tag without the layer, or `VKLLM_VISION=0`) refuses requests with images,
+and `/api/show` reports the `vision` capability only when the projector is
+there and of a type above. Other projector types (LLaVA 1.6's tiled
+`image_grid_pinpoints`, MiniCPM-V's resampler, Gemma 4 E2B/E4B) are not
+loaded. Where images sit in the prompt is `engine/src/model/images.rs`.
+
+* **Prompts**: a template model (Gemma 3, LLaVA) writes each image as an
+  `[img-N]` tag, numbering the conversation's images from 0, before its
+  message's text with no space (or in place of an `[img]` in the text), as
+  Ollama's template path does; a model with a renderer (Qwen, Gemma 4) puts
+  the tags before the text followed by a space, as Ollama's renderers do.
+  vkllm replaces each image's first tag with the family's wrap tokens around
+  one placeholder per image token: `<|vision_start|>` … `<|vision_end|>`
+  (Qwen), `<start_of_image>` … `<end_of_image>` (Gemma 3), `<|image>` …
+  `<image|>` (Gemma 4), none (LLaVA). Where a placeholder goes into the
+  model, its row of the image's embeddings takes the place of a token
+  embedding (unscaled, also where the text embeddings are scaled). A
+  message may carry any number of images, and so may a conversation; an
+  image without its tag in the rendered prompt (a request's own `template`,
+  or `raw`) is an error. `/api/chat` takes each message's `images`,
+  `/api/generate` its `images`, `/v1/chat/completions` `image_url` parts with
+  `data:` URLs, and `vkllm run` one `--image`, sent with the first message.
+* **Attention within an image**: Gemma's image tokens attend to each other
+  both ways (llama.cpp's non-causal image decode; all Gemma 3 and the Gemma 4
+  sizes above): each image's placeholders run as a batch of their own, in
+  which every query sees the whole batch (the attention kernels' `bidir`
+  mode, still within a sliding window). An image's tokens must then fit one
+  batch (`--batch`, 512 by default, holds every image above), and a cached
+  prefix is only reused up to the start of an image it would cut. Qwen's and
+  LLaVA's image tokens are causal like text.
+* **Caching**: images are told apart by a hash of their bytes, and an
+  image's embeddings are kept while requests keep sending it, so the images
+  of a chat, sent again with every turn, are encoded once. A cached prefix
+  counts past an image only if the request has the same image in the same
+  place (saved snapshots remember their images). A prompt whose images don't
+  fit the context is an error, since cutting it would split an image, and
+  generation stops (`length`) when it fills a context holding an image
+  instead of shifting it, as llama.cpp's server does.
+* **Memory**: the encoder runs on the device with the output matrix, its
+  weights in the projector's format (0.2 GB for gemma4:12b, 0.6 GB for
+  llava:13b, 0.85 GB for gemma3:4b, about 0.9 GB for Qwen and 1.2 GB for
+  gemma4:26b and 31b) plus the activations of the largest image, counted
+  when layers are placed. `VKLLM_VERBOSE` prints each image's token grid and
+  encoder time.
+* **Accuracy** (`engine/tests/vision.rs`, against llama.cpp's `mtmd` run on
+  the CPU with the projector converted to F32: with BF16 weights its CPU
+  backend rounds activations to BF16, which alone moves its embeddings by
+  about 1%). Embeddings are compared row by row (relative error), then the
+  logits after a chat prompt holding the picture and the 24-token greedy
+  description:
+
+  | model | picture (tokens) | embeddings worst / mean | logits max / mean over range | greedy |
+  |---|---|---|---|---|
+  | qwen3.6:35b | 500×375 (192) | 0.72% / 0.11% | 1.08 / 0.14 over 31.7 | 24 of 24 |
+  | qwen3.6:27b | 500×375 (192) | 0.28% / 0.05% | 3.52 / 0.33 over 34.0 | 10 of 24¹ |
+  | qwen3.5:0.8b | 500×375 (192) | 0.80% / 0.10% | 0.67 / 0.11 over 31.5 | 24 of 24 |
+  | qwen4:35b-a3b | 500×375 (192) | 1.17% / 0.09% | 5.10 / 0.80 over 34.8 | 2 of 24² |
+  | qwen4:35b-a3b | 1920×1088 (2040) | 2.39% / 0.17% | 6.25 / 0.90 over 34.6 | 2 of 24² |
+  | gemma3:4b | 500×375 (256) | 0.54% / 0.08% | 5.22 / 0.85 over 123.2 | 24 of 24 |
+  | gemma4:12b | 500×375 (80) | 0.00% / 0.00% | 2.92 / 0.74 over 55.5 | 24 of 24 |
+  | gemma4:12b | 1920×1088 (264) | 0.00% / 0.00% | 3.38 / 0.42 over 55.3 | 24 of 24 |
+  | gemma4:26b | 500×375 (80) | 2.72% / 0.25% | 4.51 / 1.30 over 52.9³ | 8 of 24⁴ |
+  | gemma4:31b | 500×375 (80) | 2.82% / 0.25% | 4.16 / 0.58 over 50.9 | 24 of 24 |
+  | llava:13b | 500×375 (576) | 4.43% / 0.18% | 0.17 / 0.03 over 32.5 | 24 of 24 |
+
+  1. qwen3.6:27b's follows llama.cpp's for 10 tokens, then writes " moons"
+     where llama.cpp writes " the": three tokens lie within 0.17 of each
+     other there (20.97, 20.85, 20.80), well inside the two runs' rounding.
+     Its logits are touchy: the merger's exact GELU instead of the tanh form
+     (a 0.1% change of the embeddings) brings the largest difference down to
+     2.66.
+  2. Qwen 4 amplifies rounding (its text alone is a tenth of the logit range
+     from llama.cpp's, as far as vkllm's own 8-bit and float paths are from
+     each other). After "This image" llama.cpp's greedy run writes
+     " displays" (" captures" for the second picture) where vkllm writes
+     " is" (" shows"); given "This image" as part of the prompt, llama.cpp
+     itself picks " is" (18.76, against 18.61 and 17.81 for " displays"), so
+     its own runs part there.
+  3. Mostly a shift common to every logit, which doesn't change any
+     probability: 3.21 and 0.39 once it is taken out.
+  4. After "This image displays a", llama.cpp's two best tokens lie 0.04
+     apart (" series" 23.68, " comparison" 23.65); vkllm writes the second.
+
+#### Qwen 3.5, 3.6 and 4 images
+
+After llama.cpp's `tools/mtmd/models/qwen3vl.cpp`, `mtmd-image.cpp` and
+`mtmd.cpp` and Transformers' `Qwen3_5VisionModel`. Qwen 4's projector has
+the same shapes and tensor names as qwen3.6:35b's (other weights).
 
 * **Preprocessing** (llama.cpp's `mtmd-image.cpp`, after Transformers'
   `smart_resize`): the image (PNG, JPEG or WebP; transparency dropped, as
@@ -1173,28 +1298,18 @@ llama.cpp's `tools/mtmd/models/qwen3vl.cpp`, `mtmd-image.cpp` and
   becomes 512×384, 16×12 = 192 tokens). The resize is Pillow's bicubic
   filter, as llama.cpp ports it. Pixels are normalised with mean and
   deviation 0.5 and cut into 16×16 patches.
-* **Encoder** (27 layers 1152 wide in qwen3.6:27b and 35b, 12 layers 768
-  wide in qwen3.5:0.8b): each patch through the patch embedding (the file
-  splits its kernel over Qwen-VL's two video frames, which a still image
-  sums), plus the learned 48×48 position embedding resized to the patch
-  grid; then pre-norm layers with attention over all of the image's patches
-  (a 2-D rotary embedding by patch row and column) and a tanh-GELU MLP. The
-  merger LayerNorms the states, puts each 2×2 window's four side by side and
-  maps them through an exact-GELU MLP to the text model's width: one
-  embedding per merged token. Projectors with deepstack layers (Qwen3-VL's
-  own models) are refused.
-* **Prompts**: Ollama's renderer writes each image as a tag, `[img-N]`,
-  numbering the conversation's images from 0: each `[img]` in a message's
-  text takes the next number, and images left over go before the text,
-  followed by a space. vkllm replaces the first `[img-N]` of each image with
-  `<|vision_start|>`, one placeholder per merged token and
-  `<|vision_end|>`; where a placeholder goes into the model, its row of the
-  image's embeddings takes the place of a token embedding. A message may
-  carry any number of images, and so may a conversation; an image without
-  its tag in the rendered prompt (a request's own `template`, or `raw`) is
-  an error. `/api/chat` takes each message's `images`, `/api/generate` its
-  `images`, `/v1/chat/completions` `image_url` parts with `data:` URLs, and
-  `vkllm run` one `--image`, sent with the first message.
+* **Encoder** (27 layers 1152 wide in qwen3.6:27b and 35b and qwen4:35b-a3b,
+  12 layers 768 wide in qwen3.5:0.8b): each patch through the patch
+  embedding (the file splits its kernel over Qwen-VL's two video frames,
+  which a still image sums), plus the learned 48×48 position embedding
+  resized to the patch grid; then pre-norm layers with attention over all of
+  the image's patches (a 2-D rotary embedding by patch row and column) and a
+  tanh-GELU MLP. The merger LayerNorms the states, puts each 2×2 window's
+  four side by side and maps them through a GELU MLP to the text model's
+  width: one embedding per merged token. The GELU is llama.cpp's tanh form;
+  Transformers' merger uses the exact one, which moves Qwen 4's embeddings
+  by about 1% (a constant offset), Qwen 3.6's by 0.1%. Projectors with deepstack
+  layers (Qwen3-VL's own models) are refused.
 * **Positions** (multi-axis rotary positions, M-RoPE): a text token has the
   same position on every axis. An image starting at position p gives its
   token i of a grid nx tokens wide the positions (p, p + i / nx, p + i mod
@@ -1206,33 +1321,89 @@ llama.cpp's `tools/mtmd/models/qwen3vl.cpp`, `mtmd-image.cpp` and
   reads each token's positions from a buffer (other batches run the usual
   kernel). The cache, the causal mask and the Gated DeltaNet layers go by
   slot, as in llama.cpp.
-* **Caching**: images are told apart by a hash of their bytes, and an
-  image's embeddings are kept while requests keep sending it, so the images
-  of a chat, sent again with every turn, are encoded once. The prompt cache
-  is reused as for any [recurrent model](#recurrent-state-nemotron-h-qwen-35-36-and-4)
-  (only a prompt that continues the whole cache). A prompt whose images
-  don't fit the context is an error, since cutting it would split an image,
-  and generation stops (`length`) when it fills a context holding an image
-  instead of shifting it, as llama.cpp's server does.
-* **Memory and speed**: the encoder runs on the device with the output
-  matrix, its weights in the projector's 16-bit format (about 0.9 GB for
-  qwen3.6:27b and 35b, 0.2 GB for qwen3.5:0.8b) plus the activations of the
-  largest image, counted when layers are placed. A 500×375 photo takes 61 ms
-  in the encoder on a Tesla P40. `VKLLM_VERBOSE` prints each image's token
-  grid and encoder time.
-* **Accuracy** (`engine/tests/qwen35_vision.rs`, against llama.cpp's `mtmd`
-  run on the CPU with the projector converted to F32: with BF16 weights its
-  CPU backend rounds activations to BF16, which alone moves its embeddings by
-  about 1%): the embeddings of a 500×375 picture (16×12 tokens) are within
-  0.72% (worst row) and 0.11% (mean) of llama.cpp's for qwen3.6:35b and 0.29%
-  and 0.05% for qwen3.6:27b. After a chat prompt holding the picture,
-  every model picks llama.cpp's best token, with logits at most 1.26 apart
-  over a range of 31.7 (mean 0.16) for qwen3.6:35b and 2.66 over 34.0
-  (mean 0.23) for qwen3.6:27b, and the 24-token greedy descriptions equal
-  llama.cpp's for qwen3.6:35b and qwen3.5:0.8b. qwen3.6:27b's follows
-  llama.cpp's for 10 tokens, then writes " moons" where llama.cpp writes
-  " the": three tokens lie within 0.17 of each other there (20.97, 20.85,
-  20.80), well inside the two runs' rounding.
+* **Qwen 4**: the same positions also turn the QSA indexer's queries and the
+  pooled block keys (each block by its first member's position;
+  `qsa_pool_mrope`), and every image position hashes into the Engram table
+  as `<|image_pad|>` (`ple.image_token_id`), as llama.cpp's
+  `llm_graph_input_qwen4exp_ple` does.
+* **Caching**: the prompt cache is reused as for any
+  [recurrent model](#recurrent-state-nemotron-h-qwen-35-36-and-4) (only a
+  prompt that continues the whole cache).
+* **Speed** (Tesla P40): a 500×375 photo takes 61 ms in qwen3.6:35b's
+  encoder; a 1920×1088 one (8160 patches, 2040 tokens) about 5 s, most of
+  it attention over all patches.
+
+#### Gemma 3 images
+
+After llama.cpp's `tools/mtmd/models/siglip.cpp` (`build_siglip` for
+`PROJECTOR_TYPE_GEMMA3`) and Transformers' `Gemma3MultiModalProjector`.
+
+* **Preprocessing**: the image is fitted into 896×896 without distortion
+  (Pillow's bilinear filter, as llama.cpp ports it; the longer side to 896,
+  the other rounded up), centred on black and normalised with mean and
+  deviation 0.5: 64×64 patches of 14×14 pixels.
+* **Encoder**: SigLIP (27 layers 1152 wide in gemma3:4b, 16 heads of 72):
+  the patch embedding (its 588-value rows padded to 592, since the float
+  matrix kernels read rows in blocks of 8) with its bias plus the learned
+  position embedding, then pre-norm layers (LayerNorm with bias, attention
+  with q/k/v biases over all 4096 patches, a tanh-GELU MLP; the file stores
+  the MLP's two matrices under each other's names, told apart by shape) and
+  a final LayerNorm. The projector averages each 4×4 window of patches
+  (16×16 = 256 tokens), RMS-normalises them with `mm.soft_emb_norm` and maps
+  them to the text model's width (`mm.input_projection`, stored transposed).
+* **Tokenizer of Ollama's file**: gemma3:4b's GGUF doesn't say
+  `tokenizer.ggml.add_space_prefix = false`, and marks `<start_of_image>` and
+  `<end_of_image>` as normal tokens, so llama.cpp (and Ollama with it) puts a
+  `▁` after every special token and writes the image markers as text. vkllm
+  keeps the tokens the model was trained with (one id per marker, no extra
+  spaces), as a llama.cpp conversion of the model does; the reference above
+  ran llama.cpp on a copy of the file with that metadata set.
+* **Speed**: the 4096-patch encoder takes about 1.7 s per image on a Tesla
+  P40.
+
+#### Gemma 4 images
+
+After llama.cpp's `tools/mtmd/models/gemma4v.cpp` and `gemma4uv.cpp`.
+
+* **Preprocessing**: the image is resized without padding (Pillow's bicubic
+  filter) to a size near its own, both sides multiples of 48 (16-pixel
+  patches, 3×3 pooled), with 70 to 280 tokens (llama.cpp's
+  `calc_size_preserved_ratio`): a 500×375 photo becomes 480×384, 10×8 = 80
+  tokens. Pixels are scaled to 0…1 (`gemma4uv`) or −1…1 (`gemma4v`).
+* **`gemma4v` (26B, 31B)**: SigLIP layers (27 of 1152, 16 heads of 72) with
+  RMS norms, q/k norms and a weightless norm on the values, a 2-D rotary
+  embedding (NeoX pairs, the first half of each head by patch column, the
+  second by row, base 100), attention scale 1, a GELU-gated MLP and
+  post-attention and post-MLP norms; the patch embedding has no bias, and
+  the learned positions are two tables, by column and by row. The pooler
+  averages each 3×3 window, scales by √1152, subtracts `std_bias` and
+  multiplies by `std_scale`, RMS-normalises and projects.
+* **`gemma4uv` (12B)**: no transformer layers: each 48×48-pixel patch
+  (channel, then row, then column) is LayerNormed, embedded, LayerNormed,
+  given its column and row embeddings, LayerNormed again, RMS-normalised and
+  projected to the text model's width; the text model does the rest.
+* **Speed** (Tesla P40): a 500×375 photo takes 31 ms in gemma4:12b's encoder
+  (a 1920×1088 one, 264 tokens, 126 ms) and 0.23 s in 26B's and 31B's.
+
+#### LLaVA images
+
+After llama.cpp's `tools/mtmd/models/llava.cpp` (`PROJECTOR_TYPE_MLP`).
+
+* **Preprocessing**: the image is fitted into 336×336 (Pillow's bicubic
+  filter) and centred on CLIP's mean colour (122, 116, 104), normalised with
+  CLIP's mean and deviation: 24×24 patches of 14×14 pixels.
+* **Encoder**: CLIP ViT-L/14: the patch embedding, a class token and the
+  learned positions, a LayerNorm, then pre-norm layers (16 heads of 64,
+  quick-GELU MLP, with biases; 22 of the 23 layers the file holds, as
+  llama.cpp runs them) and no final norm; the two-layer MLP projector (GELU
+  between) maps 576 of the 577 states to the text model's width. Which ones
+  follows llama.cpp, whose current code differs from Transformers'
+  `LlavaForConditionalGeneration` (and from llama.cpp's own older
+  `clip.cpp`): the class token goes after the patches, so patch i takes
+  position embedding i (Transformers: i + 1) and the class token the last,
+  and the first state is dropped, so the text model gets patches 1 to 575
+  and the class token (Transformers: all 576 patches).
+* **Speed**: 151 ms per image on a Tesla P40.
 
 ### Q4_K and Q6_K layouts
 

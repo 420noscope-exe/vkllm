@@ -6,6 +6,12 @@
 // ([t][dim]); earlier ones from RING, which holds the raw key of the latest
 // position p in slot p % block. mode 1: stores the raw keys of this call's
 // last block positions in RING (run after mode 0 has read it).
+//
+// The `mrope` variant (`qsa_pool_mrope`) rotates block b0 + j by the M-RoPE
+// position of its first member, POS[j] (interleaved sections, as in
+// qk_rope_store.wgsl), instead of b * block: Qwen 4 prompts with images,
+// whose tokens' positions aren't their cache slots (llama.cpp's
+// `new_pool_pos`).
 struct Params {
     b0: u32,
     n_tok: u32,
@@ -15,6 +21,12 @@ struct Params {
     block: u32,
     eps: f32,
     mode: u32,
+//!if mrope
+    sec0: u32,     // M-RoPE sections, in rotated pairs
+    sec1: u32,
+    sec2: u32,
+    sec3: u32,
+//!endif
 }
 var<immediate> P: Params;
 
@@ -23,6 +35,25 @@ var<immediate> P: Params;
 @group(0) @binding(2) var<storage, read> W: array<f32>;
 @group(0) @binding(3) var<storage, read> INV: array<f32>;
 @group(0) @binding(4) var<storage, read_write> POOL: array<f32>;
+//!if mrope
+@group(0) @binding(5) var<storage, read> POS: array<vec4<u32>>; // per pooled block: its first member's positions
+
+// Block j's position for rotated pair i (interleaved M-RoPE).
+fn mrope_pos(j: u32, i: u32) -> u32 {
+    let p = POS[j];
+    let s = i % (P.sec0 + P.sec1 + P.sec2 + P.sec3);
+    if (s % 3u == 1u && s < 3u * P.sec1) {
+        return p.y;
+    }
+    if (s % 3u == 2u && s < 3u * P.sec2) {
+        return p.z;
+    }
+    if (s % 3u == 0u && s < 3u * P.sec0) {
+        return p.x;
+    }
+    return p.w;
+}
+//!endif
 
 //!include reduce
 
@@ -76,6 +107,9 @@ fn main(
         if (i < P.n_rot) {
             let pi = i % half;
             var theta = pos * INV[pi];
+//!if mrope
+            theta = f32(mrope_pos(wg.x, pi)) * INV[pi];
+//!endif
             theta -= TWO_PI * round(theta / TWO_PI);
             let c = cos(theta);
             let s = sin(theta);

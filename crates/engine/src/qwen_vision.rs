@@ -37,10 +37,13 @@
 //!
 //! **Merger**: a final LayerNorm (`v.post_ln`), then each window's four
 //! patch states side by side (4 · width values) through `mm.0` (with bias),
-//! exact GELU (transformers' `nn.GELU()`; llama.cpp uses the tanh form here
-//! too, at most 5e-4 apart) and `mm.2` (with bias) to the text model's
-//! width: one embedding per merged token, row by row over a grid of
-//! `ph/2 × pw/2`.
+//! tanh-approximated GELU and `mm.2` (with bias) to the text model's width:
+//! one embedding per merged token, row by row over a grid of `ph/2 × pw/2`.
+//! The GELU is llama.cpp's (which Ollama runs); Transformers' merger uses
+//! the exact one (`nn.GELU()`). The two are at most 5e-4 apart, but summed
+//! over 4608 mostly small hidden units that moves every token's embedding
+//! by the same small offset: 1% of Qwen 4's (small) embeddings, 0.1% of
+//! Qwen 3.6's.
 
 use anyhow::{Context, Result, bail, ensure};
 use gguf::{GgmlType, GgufFile, TensorInfo};
@@ -624,7 +627,7 @@ impl QwenVision {
         let w4 = MERGE * MERGE * w;
         ops.ln_mod_eps(rec, fs(&act.x, 0, nw), post_ln.whole(), fs(&act.s, 0, nw), n, w, 0, w, c.eps)?;
         ops.matmul(rec, mm0, fs(&act.s, 0, nw), fs(&act.att, 0, nw), m, w4, 0, false)?;
-        ops.gelu(rec, fs(&act.att, 0, nw), nw)?;
+        ops.gelu_tanh(rec, fs(&act.att, 0, nw), nw)?;
         ops.matmul(rec, mm2, fs(&act.att, 0, nw), fs(&act.out, 0, m * c.n_out), m, c.n_out, 0, false)?;
         rec.submit_and_wait().context("running the image encoder")?;
         ops.read(rec, &act.out, 0, m * c.n_out)

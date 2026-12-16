@@ -134,6 +134,26 @@ pub struct PromptFormat {
     format: Format,
     /// The template source (for capability detection and `/api/show`).
     pub source: String,
+    /// For models with [`Model::image_tags`]: how a Go or Jinja template's
+    /// messages get their images' `[img-N]` tags (built-in renderers place
+    /// them themselves).
+    pub image_tags: Option<ImageTags>,
+}
+
+/// How [`PromptFormat::chat`] puts tags for a message's images into its
+/// text before a Go or Jinja template renders it, as Ollama does; the tags
+/// N count the conversation's images in order, and [`encode_prompt`] swaps
+/// them for the images.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageTags {
+    /// Ollama's template path (its server's `imageTaggedMessages`; Gemma 3,
+    /// LLaVA): each `[img]` in the text becomes a tag, the rest go before the
+    /// text with nothing between.
+    Template,
+    /// A renderer's (`renderContentWithImageTags`; Gemma 4, whose Ollama
+    /// renderer vkllm stands in for with the GGUF's template): see
+    /// [`render_image_tags`].
+    Renderer,
 }
 
 impl PromptFormat {
@@ -144,12 +164,12 @@ impl PromptFormat {
         let passthrough = |s: &str| s.trim() == "{{ .Prompt }}";
         if let Some(src) = go.filter(|s| !s.trim().is_empty() && !(passthrough(s) && jinja.is_some())) {
             match GoTemplate::parse(src) {
-                Ok(t) => return Ok(PromptFormat { format: Format::Go(t), source: src.to_owned() }),
+                Ok(t) => return Ok(PromptFormat { format: Format::Go(t), source: src.to_owned(), image_tags: None }),
                 Err(e) => eprintln!("warning: can't use the model's Ollama template ({e:#}); falling back"),
             }
         }
         let t = ChatTemplate::new(jinja, bos, eos)?;
-        Ok(PromptFormat { source: t.source.clone(), format: Format::Jinja(t) })
+        Ok(PromptFormat { source: t.source.clone(), format: Format::Jinja(t), image_tags: None })
     }
 
     /// For a model: its Ollama template if given, else a built-in renderer
@@ -161,9 +181,9 @@ impl PromptFormat {
             return Self::new(Some(usable.unwrap_or(HARMONY)), None, "", "");
         }
         let usable_go = go.is_some_and(|g| !g.trim().is_empty() && g.trim() != "{{ .Prompt }}" && GoTemplate::parse(g).is_ok());
-        let nemotron = |v35: bool| Ok(PromptFormat { format: Format::Nemotron3Nano { v35 }, source: nemotron::source(v35) });
-        let qwen4 = || Ok(PromptFormat { format: Format::Qwen4, source: qwen4::source() });
-        let qwen35 = || Ok(PromptFormat { format: Format::Qwen35, source: qwen35::source() });
+        let nemotron = |v35: bool| Ok(PromptFormat { format: Format::Nemotron3Nano { v35 }, source: nemotron::source(v35), image_tags: None });
+        let qwen4 = || Ok(PromptFormat { format: Format::Qwen4, source: qwen4::source(), image_tags: None });
+        let qwen35 = || Ok(PromptFormat { format: Format::Qwen35, source: qwen35::source(), image_tags: None });
         match renderer {
             _ if usable_go => {}
             // Qwen 4's GGUF template is "for compatibility only"; Ollama renders it in code.
@@ -182,7 +202,11 @@ impl PromptFormat {
         }
         let tok = &model.tokenizer;
         let text = |id: Option<u32>| id.map(|i| tok.token_text(i).to_owned()).unwrap_or_default();
-        Self::new(go, model.info.chat_template.as_deref(), &text(tok.bos), &text(tok.eos))
+        let mut f = Self::new(go, model.info.chat_template.as_deref(), &text(tok.bos), &text(tok.eos))?;
+        if model.image_tags() {
+            f.image_tags = Some(if renderer.is_some() { ImageTags::Renderer } else { ImageTags::Template });
+        }
+        Ok(f)
     }
 
     /// `ollama` (Go template), `jinja`, or `renderer` (built in).
@@ -211,12 +235,30 @@ impl PromptFormat {
     /// Renders a conversation, ending where the assistant's reply starts.
     pub fn chat(&self, messages: &[Message], tools: Option<&Value>, think: Option<&Think>) -> Result<String> {
         match &self.format {
-            Format::Jinja(t) => t.render(messages, tools, true, think.map(Think::enabled)),
-            Format::Go(t) => go_execute(t, messages, tools, think),
+            Format::Jinja(t) => t.render(&self.tagged(messages), tools, true, think.map(Think::enabled)),
+            Format::Go(t) => go_execute(t, &self.tagged(messages), tools, think),
             Format::Nemotron3Nano { v35 } => Ok(nemotron::render(messages, tools, think, *v35)),
             Format::Qwen4 => Ok(qwen4::render(messages, tools, think)),
             Format::Qwen35 => Ok(qwen35::render(messages, tools, think)),
         }
+    }
+
+    /// The messages with their images' tags in their text (see [`ImageTags`]).
+    fn tagged<'a>(&self, messages: &'a [Message]) -> std::borrow::Cow<'a, [Message]> {
+        let Some(style) = self.image_tags.filter(|_| messages.iter().any(|m| !m.images.is_empty())) else {
+            return std::borrow::Cow::Borrowed(messages);
+        };
+        let mut out = messages.to_vec();
+        let mut offset = 0;
+        for m in &mut out {
+            let n = m.images.len();
+            m.content = match style {
+                ImageTags::Renderer => render_image_tags(&m.content, n, offset),
+                ImageTags::Template => template_image_tags(&m.content, n, offset),
+            };
+            offset += n;
+        }
+        std::borrow::Cow::Owned(out)
     }
 
     /// `/api/generate`: a system prompt and one user prompt (and optional
@@ -396,6 +438,50 @@ fn go_execute(t: &GoTemplate, messages: &[Message], tools: Option<&Value>, think
     Ok(out)
 }
 
+/// A message's text with its `images` images placed as Ollama's image tags
+/// (its `renderContentWithImageTags`, which its server's built-in renderers
+/// use): unless the text already holds `[img-`, each `[img]` in it becomes
+/// `[img-N]`, N counting the conversation's images from `offset`, and
+/// images left over go before the text as tags (then a space, unless the
+/// text is empty or starts with whitespace). [`encode_prompt`] swaps the
+/// tags for the images' placeholders.
+fn render_image_tags(content: &str, images: usize, offset: usize) -> String {
+    if images == 0 || content.contains("[img-") {
+        return content.to_owned();
+    }
+    let mut content = content.to_owned();
+    let mut prefix = String::new();
+    for i in offset..offset + images {
+        let tag = format!("[img-{i}]");
+        match content.find("[img]") {
+            Some(at) => content.replace_range(at..at + "[img]".len(), &tag),
+            None => prefix.push_str(&tag),
+        }
+    }
+    // Go's utf8.DecodeRuneInString gives U+FFFD (RuneError) for it too.
+    if !prefix.is_empty() && content.chars().next().is_some_and(|c| c != '\u{FFFD}' && !c.is_whitespace()) {
+        prefix.push(' ');
+    }
+    prefix + &content
+}
+
+/// A message's text with its `images` images placed as Ollama's server
+/// does for templates (`imageTaggedMessages`): each `[img]` becomes
+/// `[img-N]`, N counting the conversation's images from `offset`, and
+/// images left over go before the text as tags, with nothing between.
+fn template_image_tags(content: &str, images: usize, offset: usize) -> String {
+    let mut content = content.to_owned();
+    let mut prefix = String::new();
+    for i in offset..offset + images {
+        let tag = format!("[img-{i}]");
+        match content.find("[img]") {
+            Some(at) => content.replace_range(at..at + "[img]".len(), &tag),
+            None => prefix.push_str(&tag),
+        }
+    }
+    prefix + &content
+}
+
 /// Tokenizes an already-templated prompt, adding BOS if the model wants it
 /// and the template didn't include it.
 pub fn encode(model: &Model, text: &str) -> Vec<u32> {
@@ -415,13 +501,16 @@ pub fn encode(model: &Model, text: &str) -> Vec<u32> {
 /// `[img-N]` tag of each image N marks a place for an image (the tags
 /// Ollama's runner swaps for llama.cpp's media marker, first occurrence each),
 /// and the images fill those places in text order (as llama.cpp's
-/// `mtmd_tokenize` pairs markers and images): each as `<|vision_start|>`,
-/// [`Model::image_len`] [`IMAGE_EMBD`] placeholders and `<|vision_end|>`, the
-/// text around them tokenized as before. An image without a tag is an error.
+/// `mtmd_tokenize` pairs markers and images): each as [`Model::image_len`]
+/// [`IMAGE_EMBD`] placeholders between the family's [`Model::image_wrap`]
+/// tokens (`<|vision_start|>` and `<|vision_end|>` for Qwen; none for
+/// LLaVA), the text around them tokenized as before. An image without a tag
+/// is an error.
 pub fn encode_prompt(model: &Model, text: &str) -> Result<Vec<u32>> {
-    let (Some((open, close)), Some(_)) = (model.image_wrap(), model.image_len(0)) else {
+    if !model.image_tags() || model.image_len(0).is_none() {
         return Ok(encode(model, text));
-    };
+    }
+    let wrap = model.image_wrap();
     let mut places = Vec::new();
     for i in 0.. {
         if model.image_len(i).is_none() {
@@ -438,9 +527,9 @@ pub fn encode_prompt(model: &Model, text: &str) -> Result<Vec<u32>> {
     // The k-th place in the text takes image k.
     for (k, &(start, end)) in places.iter().enumerate() {
         out.extend(tok.encode(&text[from..start], false, true));
-        out.push(open);
+        out.extend(wrap.map(|w| w.0));
         out.extend(std::iter::repeat_n(IMAGE_EMBD, model.image_len(k).unwrap_or(0)));
-        out.push(close);
+        out.extend(wrap.map(|w| w.1));
         from = end;
     }
     out.extend(tok.encode(&text[from..], false, true));

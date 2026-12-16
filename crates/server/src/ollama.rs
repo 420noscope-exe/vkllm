@@ -175,7 +175,8 @@ pub fn show(srv: &Server, req: &Value) -> Result<Value, ApiError> {
     let params = local.params(&srv.store)?.unwrap_or_default();
     let license = local.license(&srv.store)?;
     let tok = engine::tokenizer::Tokenizer::from_gguf(&f).ok();
-    let mut caps = capabilities(jinja, template.as_deref(), tok.as_ref(), local.config(&srv.store).parser.as_deref());
+    let config = local.config(&srv.store);
+    let mut caps = capabilities(jinja, template.as_deref(), tok.as_ref(), config.renderer.as_deref(), config.parser.as_deref());
     let (vision, audio) = image_projector(&f, &local, &srv.store)?;
     if engine::vision::has_encoder(&f) || vision {
         caps.push("vision");

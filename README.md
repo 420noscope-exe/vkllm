@@ -261,6 +261,12 @@ Ollama version 0.12.6.
 Prompts are built the way Ollama builds them: the model's Ollama template (Go
 `text/template`, run by our own interpreter with Ollama's data model and
 functions) wins, then the Jinja template embedded in the GGUF, then ChatML.
+Like current Ollama, vkllm prefers the GGUF's template where it can do more
+than the Ollama one and vkllm has a parser for its output: so far
+MiniCPM5's (see the
+[reference](docs/reference.md#minicpm5)). Jinja templates get Python's
+`tojson` (`ensure_ascii`, `indent`, `separators`, `sort_keys`) and tools in
+Ollama's key order.
 
 Behaviour follows Ollama: one request runs at a time (others queue), a model
 stays loaded for `keep_alive` (default 5m; `0` unloads immediately, negative
@@ -298,7 +304,9 @@ Known gaps:
 ## Models and formats
 
 Architectures: **llama** (Llama 1-3.x, Mistral, TinyLlama, SmolLM; LLaVA
-with its CLIP projector, see [images](#asking-about-images)), **qwen2**
+with its CLIP projector, see [images](#asking-about-images); MiniCPM5 1B,
+openbmb/minicpm5, with its own template's thinking and XML tool calls, see
+the [reference](docs/reference.md#minicpm5)), **qwen2**
 (Qwen 2/2.5, DeepSeek-R1 distills, with q/k/v biases), **qwen3** (dense, with
 per-head q/k norms and thinking), **qwen3moe** (Qwen3-30B-A3B, Qwen3-Coder:
 mixture of experts), **gpt-oss** (MXFP4 experts, attention sinks, alternating
@@ -811,6 +819,20 @@ VKLLM_TEST_DEVICE=1 cargo test --release -p engine --test kernels   # on another
       cargo test --release -p engine --test qwen35 -- --nocapture
   ```
 
+* `engine/tests/minicpm5.rs`: MiniCPM5 on the real GGUF in
+  `VKLLM_TEST_MINICPM5` against the llama.cpp reference folder in
+  `VKLLM_TEST_MINICPM5_REF` (laid out like Qwen 3.5's, with both prompts,
+  their ids, logits and greedy continuations): the tokenizer must give
+  llama.cpp's ids for both prompts (no GPU needed), and with the 8-bit and
+  the float prompt matmuls the logits (within a tenth of the range, a
+  fiftieth on average) and greedy continuations must match llama.cpp's,
+  and one batch, batches of 16 and single tokens must agree:
+
+  ```bash
+  VKLLM_TEST_MINICPM5=/path/to/minicpm5.gguf VKLLM_TEST_MINICPM5_REF=/path/to/ref VKLLM_TEST_DEVICES=1,2 \
+      cargo test --release -p engine --test minicpm5 -- --nocapture
+  ```
+
 * `engine/tests/vision.rs`: the image encoder of a vision projector (Qwen
   3.5, 3.6 and 4, Gemma 3 and 4, LLaVA) in `VKLLM_TEST_VISION_PROJECTOR`: its
   embeddings of the reference folder's `image.png` must match llama.cpp's
@@ -872,8 +894,13 @@ VKLLM_TEST_DEVICE=1 cargo test --release -p engine --test kernels   # on another
   workgroup memory, or reading them as 8-bit values with the int8 dot
   product.
 * Qwen 4's multi-token prediction block (left on disk).
-* More architectures (Gemma 2, Phi-3, Granite, Mistral Nemo, DeepSeek V2/V3),
+* More architectures (Gemma 2, Phi-3, Granite, Mistral Nemo, DeepSeek V2/V3,
+  MiniCPM5's 15B-A2.5B mixture of experts with its DSpark draft model),
   IQ* formats, KV-cache quantization.
+* Ollama's preference for the GGUF's template also for the other models
+  it applies to (deepseek-r1:14b and 32b, llama3.2-vision:11b), with
+  their output parsers; and Ollama's default of thinking on for every
+  thinking model that has no `think` in the request.
 * Nemotron-H: faster Q5_0 matrix-vector products (most of nemotron-3-nano's
   weights), a chunked (SSD) scan for long prompts, and state checkpoints so a
   chat turn needn't re-read the whole conversation.

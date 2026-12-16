@@ -1,8 +1,9 @@
 //! Turning chat messages / raw prompts into tokens.
 //!
 //! The prompt format follows Ollama: a model's Ollama template (Go
-//! `text/template`, from its template layer) wins; otherwise the Jinja chat
-//! template embedded in the GGUF; otherwise one of Ollama's built-in
+//! `text/template`, from its template layer) wins (except where Ollama
+//! prefers the GGUF's template, see [`prefers_gguf_template`]); otherwise
+//! the Jinja chat template embedded in the GGUF; otherwise one of Ollama's built-in
 //! renderers for models that ship neither or name one in their config
 //! (gpt-oss's harmony format, Nemotron-H's `nemotron-3-nano` and
 //! `nemotron-3.5-nano`, Qwen 3.5/3.6's `qwen3.5`, Qwen 4's `qwen4`);
@@ -138,6 +139,93 @@ pub struct PromptFormat {
     /// messages get their images' `[img-N]` tags (built-in renderers place
     /// them themselves).
     pub image_tags: Option<ImageTags>,
+    /// The prompt comes from MiniCPM5's GGUF template (see
+    /// [`minicpm5_template`]), which Ollama hands to llama.cpp's server: an
+    /// unset `think` renders as `enable_thinking` true, as that server
+    /// passes it, and output is read as
+    /// [`OutputFormat::MiniCpm5`](crate::output::OutputFormat::MiniCpm5).
+    pub minicpm5: bool,
+}
+
+/// Whether a GGUF chat template is MiniCPM5's, by what llama.cpp's chat
+/// code looks for to pick its MiniCPM5 format: the template's tool
+/// instructions ("Tool usage guidelines:") and its call syntax,
+/// `<function name="NAME"><param name="ARG">value</param></function>`.
+pub fn minicpm5_template(src: &str) -> bool {
+    src.contains("Tool usage guidelines:") && src.contains("<function name=\"") && src.contains("<param name=\"")
+}
+
+/// Whether a Go template refers to the field `.NAME` (not a longer name
+/// starting with it), a stand-in for Ollama's `Template.Vars`.
+fn go_field(src: &str, name: &str) -> bool {
+    let pat = format!(".{name}");
+    src.match_indices(&pat).any(|(i, _)| !src[i + pat.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+}
+
+/// Ollama's `shouldPreferChatTemplate`: whether it renders a model's prompts
+/// with the GGUF's chat template rather than its Ollama (Go) template,
+/// comparing what each can do. The GGUF's supports tools if it mentions
+/// `tools` or `tool_call`, and thinking if it holds `<think>` and
+/// `</think>` (or splits content on `</think>` without
+/// `reasoning_content`); the Go template supports tools if it uses
+/// `.Tools`, insert with `.Suffix`, thinking with `.Thinking`. The GGUF's
+/// wins with more capabilities (unless only the Go template replays tool
+/// results), or with the same ones including tools when it carries tool
+/// call ids (`[CALL_ID]`) or replays tool results and the Go template doesn't.
+fn ollama_prefers_chat_template(go: &str, jinja: &str) -> bool {
+    let chat_tools = jinja.contains("tools") || jinja.contains("tool_call");
+    let chat_think = (jinja.contains("<think>") && jinja.contains("</think>"))
+        || ((jinja.contains("content.split('</think>')") || jinja.contains("content.split(\"</think>\")"))
+            && !jinja.contains("reasoning_content")
+            && !jinja.contains("<SPECIAL_12>"));
+    let chat_round_trip = chat_tools
+        && (jinja.contains("tool_calls") || jinja.contains("assistant_tool_call"))
+        && (jinja.contains("tool_response")
+            || jinja.contains("tool_results")
+            || jinja.contains("role'] == 'tool'")
+            || jinja.contains("role'] == \"tool\"")
+            || jinja.contains("role\"] == 'tool'")
+            || jinja.contains("role\"] == \"tool\"")
+            || jinja.contains("message.role == 'tool'")
+            || jinja.contains("message.role == \"tool\"")
+            || jinja.contains("ipython"));
+    let go_tools = go_field(go, "Tools");
+    let go_insert = go_field(go, "Suffix");
+    let go_think = go_field(go, "Thinking");
+    let go_round_trip =
+        go_tools && go_field(go, "ToolCalls") && (go.contains("eq .Role \"tool\"") || go.contains("tool_response") || go.contains("TOOL_RESULTS"));
+    let chat_caps = [chat_tools, chat_think].iter().filter(|&&c| c).count();
+    let go_caps = [go_tools, go_insert, go_think].iter().filter(|&&c| c).count();
+    if chat_caps > go_caps {
+        return !go_round_trip || chat_round_trip;
+    }
+    let same = chat_caps == go_caps && chat_tools == go_tools && chat_think == go_think;
+    if !same || !chat_tools {
+        return false;
+    }
+    if jinja.contains("[CALL_ID]") && jinja.contains("tool_call.id") {
+        return true;
+    }
+    chat_round_trip && !go_round_trip
+}
+
+/// Whether a model's prompts come from its GGUF chat template (`jinja`)
+/// although it has an Ollama template (`go`), as Ollama does when the
+/// GGUF's template can do more (Ollama's `shouldPreferChatTemplate`) and
+/// the model's config names no `renderer` or `parser` (Ollama's
+/// `OLLAMA_GO_TEMPLATE`, which overrides that choice, is not read). Ollama then runs the model through llama.cpp's
+/// server, which renders the template and reads the reply with a parser
+/// it picks for that template. vkllm does this where it has that parser:
+/// MiniCPM5's template ([`minicpm5_template`]; its Ollama template is plain
+/// ChatML with neither tools nor thinking). Other models Ollama would
+/// switch (DeepSeek-R1, Llama 3.2 Vision) keep their Ollama template.
+pub fn prefers_gguf_template(go: Option<&str>, jinja: Option<&str>, renderer: Option<&str>, parser: Option<&str>) -> bool {
+    let (Some(go), Some(jinja)) = (go, jinja) else { return false };
+    renderer.is_none_or(str::is_empty)
+        && parser.is_none_or(str::is_empty)
+        && !go.trim().is_empty()
+        && minicpm5_template(jinja)
+        && ollama_prefers_chat_template(go, jinja)
 }
 
 /// How [`PromptFormat::chat`] puts tags for a message's images into its
@@ -164,26 +252,28 @@ impl PromptFormat {
         let passthrough = |s: &str| s.trim() == "{{ .Prompt }}";
         if let Some(src) = go.filter(|s| !s.trim().is_empty() && !(passthrough(s) && jinja.is_some())) {
             match GoTemplate::parse(src) {
-                Ok(t) => return Ok(PromptFormat { format: Format::Go(t), source: src.to_owned(), image_tags: None }),
+                Ok(t) => return Ok(PromptFormat { format: Format::Go(t), source: src.to_owned(), image_tags: None, minicpm5: false }),
                 Err(e) => eprintln!("warning: can't use the model's Ollama template ({e:#}); falling back"),
             }
         }
         let t = ChatTemplate::new(jinja, bos, eos)?;
-        Ok(PromptFormat { source: t.source.clone(), format: Format::Jinja(t), image_tags: None })
+        Ok(PromptFormat { minicpm5: minicpm5_template(&t.source), source: t.source.clone(), format: Format::Jinja(t), image_tags: None })
     }
 
-    /// For a model: its Ollama template if given, else a built-in renderer
-    /// that `renderer` (the `renderer` field of its Ollama config) names,
-    /// else the GGUF's template.
-    pub fn for_model(model: &Model, go: Option<&str>, renderer: Option<&str>) -> Result<Self> {
+    /// For a model: its Ollama template if given (unless Ollama would
+    /// prefer the GGUF's, see [`prefers_gguf_template`]), else a built-in
+    /// renderer that `renderer` (the `renderer` field of its Ollama config)
+    /// names, else the GGUF's template. `parser` is the config's `parser`.
+    pub fn for_model(model: &Model, go: Option<&str>, renderer: Option<&str>, parser: Option<&str>) -> Result<Self> {
+        let go = go.filter(|g| !prefers_gguf_template(Some(g), model.info.chat_template.as_deref(), renderer, parser));
         if matches!(model.info.architecture.as_str(), "gpt-oss" | "gptoss") && model.info.chat_template.is_none() {
             let usable = go.filter(|g| GoTemplate::parse(g).is_ok());
             return Self::new(Some(usable.unwrap_or(HARMONY)), None, "", "");
         }
         let usable_go = go.is_some_and(|g| !g.trim().is_empty() && g.trim() != "{{ .Prompt }}" && GoTemplate::parse(g).is_ok());
-        let nemotron = |v35: bool| Ok(PromptFormat { format: Format::Nemotron3Nano { v35 }, source: nemotron::source(v35), image_tags: None });
-        let qwen4 = || Ok(PromptFormat { format: Format::Qwen4, source: qwen4::source(), image_tags: None });
-        let qwen35 = || Ok(PromptFormat { format: Format::Qwen35, source: qwen35::source(), image_tags: None });
+        let nemotron = |v35: bool| Ok(PromptFormat { format: Format::Nemotron3Nano { v35 }, source: nemotron::source(v35), image_tags: None, minicpm5: false });
+        let qwen4 = || Ok(PromptFormat { format: Format::Qwen4, source: qwen4::source(), image_tags: None, minicpm5: false });
+        let qwen35 = || Ok(PromptFormat { format: Format::Qwen35, source: qwen35::source(), image_tags: None, minicpm5: false });
         match renderer {
             _ if usable_go => {}
             // Qwen 4's GGUF template is "for compatibility only"; Ollama renders it in code.
@@ -235,7 +325,8 @@ impl PromptFormat {
     /// Renders a conversation, ending where the assistant's reply starts.
     pub fn chat(&self, messages: &[Message], tools: Option<&Value>, think: Option<&Think>) -> Result<String> {
         match &self.format {
-            Format::Jinja(t) => t.render(&self.tagged(messages), tools, true, think.map(Think::enabled)),
+            // llama.cpp's server passes `enable_thinking` (true unless told otherwise).
+            Format::Jinja(t) => t.render(&self.tagged(messages), tools, true, think.map(Think::enabled).or(self.minicpm5.then_some(true))),
             Format::Go(t) => go_execute(t, &self.tagged(messages), tools, think),
             Format::Nemotron3Nano { v35 } => Ok(nemotron::render(messages, tools, think, *v35)),
             Format::Qwen4 => Ok(qwen4::render(messages, tools, think)),

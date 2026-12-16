@@ -47,6 +47,12 @@ https://github.com/ggml-org/llama.cpp
 - Gemma 4 E2B and E4B's per-layer embeddings and shared key/value caches
   (`crates/engine/src/model/ple.rs`, `crates/engine/shaders/ple_mul.wgsl`),
   from `src/models/gemma4.cpp`.
+- MiniCPM5's output format in `crates/engine/src/output.rs`
+  (`MiniCpm5Tools`, `may_be_string`) and the test of its template's
+  detection in `crates/engine/src/prompt.rs`, from
+  `common/parsers/minicpm5.cpp`, `common/chat.cpp` and
+  `common/json-schema.cpp`; the Python-style `tojson` filter in
+  `crates/engine/src/chat.rs`, written to match `common/jinja/value.cpp`.
 - Gemma 4 E2B and E4B's audio input in `crates/engine/src/gemma_audio.rs`
   and the shaders `audio_attn.wgsl` and `glu_dwconv.wgsl`: decoding as
   `tools/mtmd/mtmd-helper.cpp` does, the log-mel features of
@@ -98,6 +104,12 @@ https://github.com/ollama/ollama
   then swaps for the images as Ollama's runner does, and the model's vision
   projector layer in the store.
 - The gpt-oss "harmony" fallback template in `crates/engine/src/prompt.rs`.
+- The choice of the GGUF's chat template over Ollama's
+  (`ollama_prefers_chat_template` in `crates/engine/src/prompt.rs`, from
+  `shouldPreferChatTemplate` and the capability checks beside it in
+  `server/images.go`, and `thinking/template.go`), and the key order of tools given to Jinja templates
+  (`tool_value` in `crates/engine/src/chat.rs`, from `api.Tool` in
+  `api/types.go`).
 - Behaviour reproduced for compatibility: the Go `text/template` functions
   and data Ollama gives templates (`crates/engine/src/gotmpl.rs`), message
   collation, request options such as `draft_num_predict`, the native `/api`
@@ -205,6 +217,13 @@ re-implementation. License text: see "Apache License 2.0" below.
 (author: Google Gemma Engineering Team, see the file's header), used as test
 data only and not built into the programs. Gemma 4 is released under the
 Apache License 2.0 (see below).
+
+## MiniCPM5 chat template (Apache-2.0)
+
+`crates/engine/tests/data/minicpm5.jinja` is OpenBMB's MiniCPM5 chat
+template, as embedded in the MiniCPM5 1B GGUF (`tokenizer.chat_template`),
+used as test data only and not built into the programs. MiniCPM5 is
+released under the Apache License 2.0 (see below).
 
 ## Fonts built into vkllm-ui
 

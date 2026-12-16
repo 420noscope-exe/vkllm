@@ -187,12 +187,17 @@ pub fn run(mgr: &mut Manager, mut req: GenRequest, send: &mut dyn FnMut(Event) -
         let has_tools = matches!(&req.input, Input::Chat { tools: Some(Value::Array(a)), .. } if !a.is_empty());
         let output = if raw { engine::output::OutputFormat::Plain } else { l.output };
         params.special = output.needs_special();
+        let tool_defs = match &req.input {
+            Input::Chat { tools, .. } => tools.as_ref(),
+            _ => None,
+        };
         let mut parser = OutputParser::with_format(
             output,
             caps_think && think.as_ref() != Some(&Think::Off) && !raw,
             text.trim_end().ends_with("<think>"),
             has_tools,
-        );
+        )
+        .with_tool_schemas(tool_defs);
         let mut alive = true;
         let g = generate(&mut l.model, &tokens, &params, &mut |s| {
             let (thinking, content) = parser.push(s);

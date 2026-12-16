@@ -264,9 +264,9 @@ pub fn cmd_run(store: &Store, a: RunArgs) -> Result<()> {
     }
     let go_template = local.as_ref().and_then(|l| l.template(store).ok().flatten());
     let config = local.as_ref().map(|l| l.config(store)).unwrap_or_default();
-    let format = engine::prompt::PromptFormat::for_model(&model, go_template.as_deref(), config.renderer.as_deref())?;
+    let format = engine::prompt::PromptFormat::for_model(&model, go_template.as_deref(), config.renderer.as_deref(), config.parser.as_deref())?;
     let parser_name = config.parser;
-    let output = engine::output::OutputFormat::for_model(&model.info.architecture, parser_name.as_deref());
+    let output = engine::output::OutputFormat::for_prompt(&model.info.architecture, parser_name.as_deref(), &format);
     let special_format = output.needs_special();
     let thinking_model = ["<think>", "enable_thinking", ".Thinking", "reasoning_content"].iter().any(|k| format.source.contains(k));
     let think = a.think.as_deref().and_then(|t| engine::prompt::Think::from_json(Some(&serde_json::Value::String(t.into()))));

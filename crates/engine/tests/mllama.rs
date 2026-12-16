@@ -181,6 +181,103 @@ fn text_with_image_matches_reference() {
     let n = model.reuse_prefix(&tokens).unwrap();
     assert_eq!(n, tokens.len(), "cached tokens reused with the same image");
 
-    // Only one image per conversation.
+    // An image token beyond the images given is an error.
     assert!(model.eval(&[image_token]).is_err());
+}
+
+/// Several images, as Meta's `create_vision_mask` has the tokens see them
+/// (see `engine::reference::cross_image_mask`): text before any image, an
+/// image, text, two images in a row, text; all at once, token by token,
+/// continued from a cached prefix, and with the second image changed.
+#[test]
+fn several_images_match_reference() {
+    let Some(path) = test_model() else { return };
+    let inst = Instance::new(false).unwrap();
+    let f = gguf::GgufFile::open(&path).unwrap();
+    let mut model = Model::load(&inst, &path, &LoadOptions { n_ctx: 128, n_batch: 16, ..Default::default() }).unwrap();
+    let hp = model.hp.clone();
+    let image_token = model.image_token().unwrap();
+    let cfg = VisionConfig::from_gguf(&f).unwrap();
+    // One tile each (1601 tokens), so that the CPU encoder stays quick.
+    let pngs: Vec<Vec<u8>> = (1..=4).map(|s| picture(200 + 10 * s, 150, s)).collect();
+    let states: Vec<Vec<f32>> = pngs.iter().map(|p| engine::reference::vision_states(&f, &preprocess(p, &cfg).unwrap()).unwrap()).collect();
+
+    let word = |i: u32| (i * 7919 + 13) % 120_000 + 50;
+    let mut tokens: Vec<u32> = (0..3).map(word).collect();
+    let mut tags = Vec::new();
+    for (run, len) in [(1, 4), (2, 5)] {
+        for _ in 0..run {
+            tags.push(tokens.len());
+            tokens.push(image_token);
+        }
+        tokens.extend((0..len).map(|i| word(100 * run + i)));
+    }
+    // The CPU's logits after `tokens[..end]` with the images behind its tags.
+    let want_at = |end: usize, imgs: &[usize]| {
+        let list: Vec<(&[f32], usize)> =
+            imgs.iter().zip(&tags).filter(|&(_, &t)| t < end).map(|(&i, &t)| (&states[i][..], t)).collect();
+        engine::reference::last_logits_with_images(&f, &hp, &tokens[..end], &list).unwrap()
+    };
+    let want = |imgs: &[usize]| want_at(tokens.len(), imgs);
+    let ignored = engine::reference::last_logits(&f, &hp, &tokens).unwrap();
+    let images = |ids: &[usize]| ids.iter().map(|&i| &pngs[i][..]).collect::<Vec<_>>();
+
+    // Fewer images than image tokens is an error.
+    model.set_images(&images(&[0, 1])).unwrap();
+    assert!(model.eval(&tokens).is_err());
+
+    // All at once (the tokens are cut before the second group of images).
+    model.truncate(0);
+    model.set_images(&images(&[0, 1, 2])).unwrap();
+    let cpu = want(&[0, 1, 2]);
+    let gpu = model.eval(&tokens).unwrap().to_vec();
+    compare_logits("three images, batched", &gpu, &cpu, Some(&ignored));
+    // The last tokens see the second and third image, not the first.
+    let other_first = want(&[3, 1, 2]);
+    let effect = cpu.iter().zip(&other_first).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+    eprintln!("  the first image moves the last logits by {effect:.4}");
+
+    // Token by token, checking on the way: between the first and second
+    // image (sees the first), at the second image token (sees only the
+    // second) and at the third, in a row with it (sees both).
+    model.truncate(0);
+    let mut last = Vec::new();
+    let checks = [(tags[0] + 2, "between the first and second image"), (tags[1], "at the second image"), (tags[2], "at the third image")];
+    for (i, &t) in tokens.iter().enumerate() {
+        last = model.eval(&[t]).unwrap().to_vec();
+        if let Some(&(_, label)) = checks.iter().find(|c| c.0 == i) {
+            let ignored = engine::reference::last_logits(&f, &hp, &tokens[..=i]).unwrap();
+            compare_logits(&format!("  {label}"), &last, &want_at(i + 1, &[0, 1, 2]), Some(&ignored));
+        }
+    }
+    compare_logits("three images, token by token", &last, &cpu, Some(&ignored));
+
+    // From a cached prefix that ends inside the first image's text: the
+    // caches still hold the second group, so the first image is loaded again.
+    let n = model.reuse_prefix(&tokens).unwrap();
+    assert_eq!(n, tokens.len(), "cached tokens with the same images");
+    let cut = tags[0] + 2;
+    model.truncate(cut);
+    let gpu = model.eval(&tokens[cut..]).unwrap().to_vec();
+    compare_logits("three images, continued", &gpu, &cpu, Some(&ignored));
+
+    // Another second image: only the tokens before it are reused.
+    model.set_images(&images(&[0, 3, 2])).unwrap();
+    let n = model.reuse_prefix(&tokens).unwrap();
+    assert_eq!(n, tags[1], "cached tokens reused past a changed image");
+    model.truncate(n);
+    let gpu = model.eval(&tokens[n..]).unwrap().to_vec();
+    compare_logits("second image changed", &gpu, &want(&[0, 3, 2]), Some(&ignored));
+
+    // More images in a row than the cross-attention caches hold.
+    let crowd = engine::model::cross_images() + 1;
+    let mut row = vec![word(1)];
+    row.extend(std::iter::repeat_n(image_token, crowd));
+    row.push(word(2));
+    model.truncate(0);
+    let big: Vec<Vec<u8>> = (0..crowd as u32).map(|s| picture(1300, 700, s + 1)).collect();
+    model.set_images(&big.iter().map(Vec::as_slice).collect::<Vec<_>>()).unwrap();
+    let err = model.eval(&row).unwrap_err();
+    eprintln!("  {crowd} big images in a row: {err:#}");
+    assert!(format!("{err:#}").contains("VKLLM_CROSS_IMAGES"));
 }

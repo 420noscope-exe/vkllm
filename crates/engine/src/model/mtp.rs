@@ -336,7 +336,7 @@ impl Model {
         let out = m.e.mapped_mut().context("embedding buffer is not mapped")?;
         for (t, &tok) in tokens.iter().enumerate() {
             let src: &[f32] = if tok == IMAGE_EMBD {
-                let row = self.qwen_images.as_ref().and_then(|q| q.row(pos0 + t));
+                let row = self.images.as_ref().and_then(|q| q.row(pos0 + t));
                 row.with_context(|| format!("no image embedding for position {}", pos0 + t))?
             } else {
                 let row = &data[tok as usize * rb..(tok as usize + 1) * rb];

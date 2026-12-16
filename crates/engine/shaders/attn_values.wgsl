@@ -1,4 +1,5 @@
-// O[t][h] = sum_p S[t][h][p] * V[kv(h)][p] over positions p <= pos0 + t.
+// O[t][h] = sum_p S[t][h][p] * V[kv(h)][p] over positions p <= pos0 + t (with
+// `bidir`, p < kv_len: see attn_scores.wgsl).
 // Positions are split across workgroups (x) when decoding long contexts;
 // with more than one split, partial sums go to O at [split][t][h][dim] and
 // attn_merge adds them up. Position p is cache slot p % ctx; the _rep4
@@ -14,6 +15,7 @@ struct Params {
     rep_groups: u32,
     split_len: u32,
     window: u32,
+    bidir: u32,
 }
 var<immediate> P: Params;
 
@@ -36,7 +38,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     let ns = 256u / d2;           // position slices per workgroup
     let dw = li % d2;
     let slice = li / d2;
-    let p_end = min(P.pos0 + t + 1u, (wg.x + 1u) * P.split_len);
+    let p_end = min(select(P.pos0 + t + 1u, P.kv_len, P.bidir != 0u), (wg.x + 1u) * P.split_len);
     let lo = select(0u, max(P.pos0 + t + 1u, P.window) - P.window, P.window > 0u);
     let p_begin = max(lo, wg.x * P.split_len);
 

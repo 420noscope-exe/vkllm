@@ -53,33 +53,37 @@ fn bad(e: anyhow::Error) -> ApiError {
 /// Marks where an image goes in prompts for Llama 3.2 Vision.
 const IMAGE_TAG: &str = "<|image|>";
 
-/// Picks the request's image and marks its place in the prompt, as Ollama
-/// does for Llama 3.2 Vision: the image of the latest message that has one
-/// (or `/api/generate`'s `images`), with `<|image|>` put before that
-/// message's text unless the text has it already. Images of earlier
-/// messages are dropped: the model sees one image per conversation.
-/// Returns the image's bytes.
-fn place_image(input: &mut Input, images: &[String]) -> Result<Option<Vec<u8>>, ApiError> {
-    let (list, text) = match input {
-        Input::Chat { messages, .. } => match messages.iter_mut().rev().find(|m| !m.images.is_empty()) {
-            Some(m) => (m.images.clone(), &mut m.content),
-            None => return Ok(None),
-        },
-        Input::Prompt { prompt, .. } if !images.is_empty() => (images.to_vec(), prompt),
-        Input::Prompt { .. } => return Ok(None),
+/// Marks where the request's images go in the prompt for Llama 3.2
+/// Vision, as Ollama does: every message's images (or `/api/generate`'s
+/// `images`), with one `<|image|>` per image put before that message's text
+/// unless the text has as many already. Returns the images' bytes in the
+/// order of their tags (the text from each tag to the next sees its image;
+/// tags in a row see all of theirs).
+fn place_images(input: &mut Input, images: &[String]) -> Result<Vec<Vec<u8>>, ApiError> {
+    let mut out = Vec::new();
+    let mut place = |list: &[String], text: &mut String| -> Result<(), ApiError> {
+        let have = text.matches(IMAGE_TAG).count();
+        if have < list.len() {
+            text.insert_str(0, &IMAGE_TAG.repeat(list.len() - have));
+        }
+        for b in list {
+            out.push(crate::util::decode_base64(b).ok_or_else(|| ApiError::bad("invalid image: expected base64 data"))?);
+        }
+        Ok(())
     };
-    if list.len() > 1 {
-        return Err(ApiError::bad("only one image per message is supported"));
+    match input {
+        Input::Chat { messages, .. } => {
+            for m in messages.iter_mut().filter(|m| !m.images.is_empty()) {
+                place(&m.images, &mut m.content)?;
+            }
+        }
+        Input::Prompt { prompt, .. } => place(images, prompt)?,
     }
-    let bytes = crate::util::decode_base64(&list[0]).ok_or_else(|| ApiError::bad("invalid image: expected base64 data"))?;
-    if !text.contains(IMAGE_TAG) {
-        text.insert_str(0, IMAGE_TAG);
-    }
-    Ok(Some(bytes))
+    Ok(out)
 }
 
 /// The request's images for models that place them with `[img-N]` tags
-/// (Qwen 3.5/3.6), in the order the tags number them, as Ollama sends them:
+/// (those with a projector: Qwen, Gemma, LLaVA), in the order the tags number them, as Ollama sends them:
 /// every message's images in turn (`/api/chat`), or `/api/generate`'s.
 fn tagged_images(input: &Input, images: &[String]) -> Result<Vec<Vec<u8>>, ApiError> {
     let list: Vec<&String> = match input {
@@ -151,15 +155,15 @@ pub fn run(mgr: &mut Manager, mut req: GenRequest, send: &mut dyn FnMut(Event) -
     let result = (|| -> Result<(), ApiError> {
         let l = mgr.current();
         if l.model.image_tags() {
-            // Qwen 3.5/3.6: any number of images, placed by `[img-N]` tags.
+            // Models with a projector: any number of images, placed by `[img-N]` tags.
             let images = tagged_images(&req.input, &req.images)?;
             l.model.set_images(&images.iter().map(Vec::as_slice).collect::<Vec<_>>()).map_err(bad)?;
         } else {
-            let image = place_image(&mut req.input, &req.images)?;
-            if image.is_some() && !l.model.supports_images() {
+            let images = place_images(&mut req.input, &req.images)?;
+            if !images.is_empty() && !l.model.supports_images() {
                 return Err(ApiError::bad(format!("{} does not support images", req.model)));
             }
-            l.model.set_image(image.as_deref()).map_err(bad)?;
+            l.model.set_images(&images.iter().map(Vec::as_slice).collect::<Vec<_>>()).map_err(bad)?;
         }
         let caps_think = l.capabilities.contains(&"thinking");
         if req.think.as_ref().is_some_and(Think::enabled) && !caps_think {
@@ -284,30 +288,34 @@ mod tests {
     }
 
     #[test]
-    fn image_goes_with_the_latest_message_that_has_one() {
+    fn every_message_gets_a_tag_per_image() {
         let messages = vec![
             with_images("user", "first", &["Zm9v"]),
             Message::new("assistant", "ok"),
-            with_images("user", "second", &["YmFy"]),
+            with_images("user", "second", &["YmFy", "YmF6"]),
             Message::new("assistant", "ok"),
             Message::new("user", "third"),
         ];
         let mut input = Input::Chat { messages, tools: None };
-        assert_eq!(place_image(&mut input, &[]).unwrap().as_deref(), Some(&b"bar"[..]));
+        let images = place_images(&mut input, &[]).unwrap();
+        assert_eq!(images, [&b"foo"[..], b"bar", b"baz"]);
         let Input::Chat { messages, .. } = &input else { unreachable!() };
         let texts: Vec<&str> = messages.iter().map(|m| m.content.as_str()).collect();
-        assert_eq!(texts, ["first", "ok", "<|image|>second", "ok", "third"]);
-        // Placing it again (a retried request) keeps one tag.
-        assert!(place_image(&mut input, &[]).unwrap().is_some());
+        assert_eq!(texts, ["<|image|>first", "ok", "<|image|><|image|>second", "ok", "third"]);
+        // Placing them again (a retried request) keeps the tags.
+        assert_eq!(place_images(&mut input, &[]).unwrap().len(), 3);
         let Input::Chat { messages, .. } = &input else { unreachable!() };
-        assert_eq!(messages[2].content, "<|image|>second");
+        assert_eq!(messages[2].content, "<|image|><|image|>second");
+        // A message with one of its tags placed gets the other.
+        let mut one = Input::Chat { messages: vec![with_images("user", "a <|image|> b", &["Zm9v", "YmFy"])], tools: None };
+        place_images(&mut one, &[]).unwrap();
+        let Input::Chat { messages, .. } = &one else { unreachable!() };
+        assert_eq!(messages[0].content, "<|image|>a <|image|> b");
 
         let mut none = Input::Chat { messages: vec![Message::new("user", "hi")], tools: None };
-        assert!(place_image(&mut none, &[]).unwrap().is_none());
-        let mut two = Input::Chat { messages: vec![with_images("user", "hi", &["Zm9v", "YmFy"])], tools: None };
-        assert!(place_image(&mut two, &[]).is_err());
+        assert!(place_images(&mut none, &[]).unwrap().is_empty());
         let mut bad = Input::Chat { messages: vec![with_images("user", "hi", &["not base64!"])], tools: None };
-        assert!(place_image(&mut bad, &[]).is_err());
+        assert!(place_images(&mut bad, &[]).is_err());
     }
 
     #[test]
@@ -321,13 +329,13 @@ mod tests {
             context: Vec::new(),
         };
         let mut p = prompt("What is this?");
-        assert_eq!(place_image(&mut p, &["data:image/png;base64,Zm9v".into()]).unwrap().as_deref(), Some(&b"foo"[..]));
+        assert_eq!(place_images(&mut p, &["data:image/png;base64,Zm9v".into()]).unwrap(), [b"foo"]);
         assert!(matches!(&p, Input::Prompt { prompt, .. } if prompt == "<|image|>What is this?"));
         let mut tagged = prompt("Look: <|image|> what is it?");
-        place_image(&mut tagged, &["Zm9v".into()]).unwrap();
+        place_images(&mut tagged, &["Zm9v".into()]).unwrap();
         assert!(matches!(&tagged, Input::Prompt { prompt, .. } if prompt == "Look: <|image|> what is it?"));
         let mut plain = prompt("hi");
-        assert!(place_image(&mut plain, &[]).unwrap().is_none());
+        assert!(place_images(&mut plain, &[]).unwrap().is_empty());
         assert!(matches!(&plain, Input::Prompt { prompt, .. } if prompt == "hi"));
     }
 }

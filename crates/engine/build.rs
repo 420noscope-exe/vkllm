@@ -35,8 +35,8 @@ const PLAIN: &[&str] = &[
 /// Flags for `//!if <flag>` … `//!endif` blocks: a plain shader that has
 /// such a block is also compiled as `<name>_<flag>` with the block kept
 /// (`snap`: Mamba2 kernels that save state snapshots for speculative decoding;
-/// `mrope`: `qk_rope_store` with per-token M-RoPE positions, for Qwen 3.5/3.6
-/// prompts with images).
+/// `mrope`: `qk_rope_store`, `rope` and `qsa_pool` with per-token M-RoPE
+/// positions, for Qwen 3.5/3.6 and Qwen 4 prompts with images).
 const FLAGS: &[&str] = &["snap", "mrope"];
 
 /// Keeps the lines between `//!if <f>` and `//!endif` only when `f` is

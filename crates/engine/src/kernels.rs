@@ -75,15 +75,19 @@ push_struct!(
 push_struct!(
     /// `attn_scores` and `attn_values` for `n_tok` queries at `pos0..` over
     /// `kv_len` cached positions in a cache of `ctx` slots (position p in slot
-    /// p % `ctx`); `rep_groups`: workgroups per KV head; `window`: sliding window (0: none).
+    /// p % `ctx`); `rep_groups`: workgroups per KV head; `window`: sliding window (0: none);
+    /// `bidir`: 1 when every query sees all `kv_len` positions (a batch of one
+    /// image's tokens, which attend to each other both ways in Gemma 3 and 4).
     AttnParams {
     n_tok: u32, n_head: u32, n_kv: u32, head_dim: u32, pos0: u32, kv_len: u32, ctx: u32, rep_groups: u32,
     extra: u32, // attn_scores: scale (f32 bits); attn_values: split_len
     window: u32,
+    bidir: u32,
 });
 push_struct!(
-    /// `softmax` over scores of `kv_len` positions (causal from `pos0`, windowed, optional sinks).
-    SoftmaxParams { n_head: u32, pos0: u32, kv_len: u32, window: u32, has_sink: u32 });
+    /// `softmax` over scores of `kv_len` positions (causal from `pos0`, or
+    /// with `bidir` all of them; windowed, optional sinks).
+    SoftmaxParams { n_head: u32, pos0: u32, kv_len: u32, window: u32, has_sink: u32, bidir: u32 });
 push_struct!(
     /// `attn_merge`: sums `splits` partial outputs of `n` floats.
     MergeParams { n: u32, splits: u32 });
@@ -271,6 +275,17 @@ push_struct!(
     /// `b0 + workgroup` (`block` positions of `dim`, rotary size `n_rot`);
     /// mode 1 keeps this call's last raw keys for the next calls.
     QsaPoolParams { b0: u32, n_tok: u32, pos0: u32, dim: u32, n_rot: u32, block: u32, eps: f32, mode: u32 });
+push_struct!(
+    /// `qsa_pool_mrope`: [`QsaPoolParams`] (mode 0), then the M-RoPE
+    /// sections under which each block's pooled key is rotated by its first
+    /// member's positions (see qsa_pool.wgsl).
+    QsaPoolMropeParams {
+    b0: u32, n_tok: u32, pos0: u32, dim: u32, n_rot: u32, block: u32, eps: f32, mode: u32, sec0: u32, sec1: u32, sec2: u32, sec3: u32,
+});
+push_struct!(
+    /// `rope_mrope`: [`RopeParams`], then the M-RoPE sections under which
+    /// each pair takes one of a token's four positions (see rope.wgsl).
+    RopeMropeParams { n_tok: u32, n_heads: u32, head_dim: u32, n_rot: u32, pos0: u32, mode: u32, mscale: f32, sec0: u32, sec1: u32, sec2: u32, sec3: u32 });
 push_struct!(
     /// `qsa_score`: indexer scores of `n_tok` tokens at `pos0..` over
     /// `n_blocks` block keys (`n_head` heads of `dim`), scaled by `scale`.
@@ -499,8 +514,14 @@ pub struct Qwen4Kernels {
     /// SwiGLU on fused gate/up expert rows ([`SplitGluParams`]).
     pub swiglu: Kernel,
     /// `qk_rope_store` with each token's M-RoPE positions from a buffer
-    /// ([`QkRopeMropeParams`]): Qwen 3.5/3.6 prompts with images.
+    /// ([`QkRopeMropeParams`]): Qwen 3.5/3.6 and Qwen 4 prompts with images.
     pub qk_rope_mrope: Kernel,
+    /// `rope` with each token's M-RoPE positions from a buffer
+    /// ([`RopeMropeParams`]): Qwen 4's QSA indexer queries after an image.
+    pub rope_mrope: Kernel,
+    /// `qsa_pool` (mode 0) rotating each block by its first member's M-RoPE
+    /// positions ([`QsaPoolMropeParams`]): Qwen 4 prompts with images.
+    pub qsa_pool_mrope: Kernel,
 }
 
 impl Qwen4Kernels {
@@ -530,6 +551,8 @@ impl Qwen4Kernels {
                 &[ReadWrite, Read, Read, ReadWrite, ReadWrite, Read, Read, Read, Read],
                 size_of::<QkRopeMropeParams>(),
             )?,
+            rope_mrope: make(dev, "rope_mrope", &[ReadWrite, Read, Read], size_of::<RopeMropeParams>())?,
+            qsa_pool_mrope: make(dev, "qsa_pool_mrope", &[Read, ReadWrite, Read, Read, ReadWrite, Read], size_of::<QsaPoolMropeParams>())?,
         })
     }
 }

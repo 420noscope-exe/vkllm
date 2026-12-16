@@ -11,10 +11,19 @@
 //!
 //! K and V are `k_norm(Wk · s)` and `Wv · s` of the image encoder's states
 //! `s` (no RoPE, grouped heads as in the text layers), computed once per
-//! image into the layer's cache. Tokens before the image token, and every
-//! token when the prompt has no image, pass through unchanged (Meta zeroes
-//! both branches for text rows that see no image; transformers skips the
-//! layers when there is no image).
+//! image into the layer's cache. Tokens before the first image token, and
+//! every token when the prompt has no image, pass through unchanged (Meta
+//! zeroes both branches for text rows that see no image; transformers skips
+//! the layers when there is no image).
+//!
+//! Several images follow transformers' `cross_attention_mask`: the tokens
+//! from an `<|image|>` token up to the next one see that image; image tokens
+//! in a row make a group, and the tokens after the group's last one see all
+//! of its images (each image token itself sees the group's images up to
+//! it). The caches hold one group at a time, its images one after another
+//! from slot 0, so the images a token sees are always the first `len`
+//! slots ([`Seen`]); a batch never spans two groups (see
+//! `Model::cross_parts`). Up to [`cross_images`] images fit in a row.
 
 use anyhow::{Context, Result, ensure};
 use gguf::{GgmlType, GgufFile};
@@ -23,6 +32,25 @@ use gpu::{Buffer, Recorder};
 use super::{Act, Ffn, Layer, RopeTables, Shard, Tensor, rows_threads, tensor_info};
 use crate::arch::HParams;
 use crate::kernels::*;
+
+/// How many full-size (4-tile) images' tokens the cross-attention caches
+/// hold, so how many image tokens may come in a row:
+/// `$VKLLM_CROSS_IMAGES`, 2 by default (smaller images take less room).
+/// Each costs its share of the caches (Llama 3.2 Vision 11b: 6404 tokens ×
+/// 8 layers × 4 KiB of f16 keys and values, ~200 MiB).
+pub fn cross_images() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("VKLLM_CROSS_IMAGES").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(2))
+}
+
+/// Positions `from..to` attend to the first `len` image tokens in the
+/// cross-attention caches (see the module docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Seen {
+    pub from: usize,
+    pub to: usize,
+    pub len: usize,
+}
 
 /// What `record_cross` needs from its shard.
 pub(super) struct Ctx<'a> {
@@ -105,12 +133,17 @@ pub(super) fn build(
 impl Shard {
     /// Puts the keys and values of `n_img` image states (`n_embd` floats
     /// each, from the image encoder) into this device's cross-attention
-    /// caches, `n_batch` states at a time.
-    pub(super) fn load_cross(&mut self, hp: &HParams, states: &[f32], n_img: usize, n_batch: usize) -> Result<()> {
-        if !self.layers.iter().any(|l| l.cross.is_some()) {
+    /// caches from slot `at` on, `n_batch` states at a time.
+    pub(super) fn load_cross(&mut self, hp: &HParams, states: &[f32], n_img: usize, at: usize, n_batch: usize) -> Result<()> {
+        let Some(cap) = self.layers.iter().find(|l| l.cross.is_some()).map(|l| l.cache_len as usize) else {
             return Ok(());
-        }
-        ensure!(states.len() == n_img * hp.n_embd && n_img <= hp.n_cross_ctx, "{n_img} image tokens don't fit the cross-attention caches");
+        };
+        ensure!(states.len() == n_img * hp.n_embd, "{} image states for {n_img} tokens", states.len() / hp.n_embd);
+        ensure!(
+            at + n_img <= cap,
+            "the images in a row ({} tokens) don't fit the cross-attention caches ({cap}); $VKLLM_CROSS_IMAGES sets how many images fit",
+            at + n_img
+        );
         let sg = self.sg();
         let e = hp.n_embd;
         let f = 4u64;
@@ -141,7 +174,7 @@ impl Shard {
                     n_kv: n_kv as u32,
                     head_dim: hd as u32,
                     n_rot: 0,
-                    pos0: c0 as u32,
+                    pos0: (at + c0) as u32,
                     mode: 0,
                     mscale: 1.0,
                     ctx: layer.cache_len,
@@ -162,9 +195,10 @@ impl Shard {
         Ok(())
     }
 
-    /// Records cross-attention layer `layer` for `n` tokens, the first `t0`
-    /// of which come before the image token and pass through unchanged,
-    /// against `n_img` image tokens in its cache.
+    /// Records cross-attention layer `layer` for `n` tokens at positions
+    /// from `pos0`, which see the image tokens `seen` gives them (sorted by
+    /// position, from the first image token on); the tokens before the first
+    /// pass through unchanged.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn record_cross(
         rec: &mut Recorder,
@@ -173,8 +207,8 @@ impl Shard {
         layer: &Layer,
         (g_attn, g_mlp): (f32, f32),
         n: usize,
-        t0: usize,
-        n_img: usize,
+        pos0: usize,
+        seen: &[Seen],
         n_ctx: usize,
     ) -> Result<()> {
         let (k, act, dummy, sg) = (c.k, c.act, c.dummy, c.sg);
@@ -187,7 +221,15 @@ impl Shard {
         let rep = attn_rep(hd);
         let rep_groups = n_rep.div_ceil(rep);
         let scale = 1.0 / (hd as f32).sqrt();
-        ensure!(n_img > 0, "no image in the cross-attention caches");
+        // This batch's rows of each run, and how many image tokens they see.
+        let runs: Vec<(usize, usize, usize)> = seen
+            .iter()
+            .map(|s| (s.from.max(pos0).min(pos0 + n) - pos0, s.to.max(pos0).min(pos0 + n) - pos0, s.len))
+            .filter(|&(a, b, _)| a < b)
+            .collect();
+        ensure!(!runs.is_empty() && runs.iter().all(|r| r.2 > 0), "no image in the cross-attention caches for these tokens");
+        ensure!(runs.windows(2).all(|w| w[0].1 == w[1].0) && runs.last().unwrap().1 == n, "the image runs don't cover the batch");
+        let t0 = runs[0].0;
 
         Self::rms(rec, k, &act.x, 0, &layer.attn_norm, &act.cur, n, e, hp.rms_eps)?;
         Self::matmul(rec, k, dummy, q8, sg, &layer.wq, &act.cur, &act.q, n, qd, None, false)?;
@@ -214,93 +256,96 @@ impl Shard {
             rows_threads((n * hp.n_head) as u64),
         )?;
 
-        // Every query sees all image tokens.
         let att_all = act.att.slice(0, (n * qd) as u64 * f);
         let flash = if n > 1 { k.flash_prefill_for(hd) } else { None };
-        if let Some(kern) = flash {
-            let p = FlashPrefillParams {
-                n_tok: n as u32,
-                n_head: hp.n_head as u32,
-                n_kv: n_kv as u32,
-                pos0: 0,
-                ctx: layer.cache_len,
-                window: 0,
-                has_sink: 0,
-                scale,
-                ring: 0,
-                kv_len: n_img as u32,
-            };
-            rec.dispatch(
-                kern,
-                &[act.q.slice(0, (n * qd) as u64 * f), layer.k_cache.whole(), layer.v_cache.whole(), att_all, dummy.whole()],
-                p.bytes(),
-                [(n as u32).div_ceil(64), hp.n_head as u32, 1],
-            )?;
-        }
         let decode = match (&k.flash_decode, &k.flash_decode_rep4) {
             (Some((kern, merge)), _) if n == 1 && hd % 8 == 0 && rep == ATTN_REP => Some((kern, merge)),
             (Some((_, merge)), Some(kern)) if n == 1 && hd % 8 == 0 => Some((kern, merge)),
             _ => None,
         };
-        if let Some((kern, merge)) = decode {
-            // Enough splits for ~64 workgroups, of at least 64 positions, within `part`.
-            let wgs = n_kv * rep_groups as usize;
-            let max_splits = n_ctx.div_ceil(c.split_len);
-            let len = n_img.div_ceil(64usize.div_ceil(wgs)).max(64).div_ceil(64) * 64;
-            let len = len.max(n_img.div_ceil(max_splits));
-            let splits = n_img.div_ceil(len);
-            let p = FlashDecodeParams {
-                n_head: hp.n_head as u32,
-                n_kv: n_kv as u32,
-                head_dim: hd as u32,
-                ctx: layer.cache_len,
-                rep_groups,
-                p_start: 0,
-                p_end: n_img as u32,
-                split_len: len as u32,
-                splits: splits as u32,
-                has_sink: 0,
-                scale,
-            };
-            let att = act.att.slice(0, qd as u64 * f);
-            let part = act.part.slice(0, (splits * qd) as u64 * f);
-            let ml = act.part.slice(c.ml_off, (splits * hp.n_head * 2) as u64 * f);
-            let out = if splits == 1 { att } else { part };
-            rec.dispatch(
-                kern,
-                &[act.q.slice(0, qd as u64 * f), layer.k_cache.whole(), layer.v_cache.whole(), out, ml, dummy.whole()],
-                p.bytes(),
-                [splits as u32, n_kv as u32 * rep_groups, 1],
-            )?;
-            if splits > 1 {
-                let mp = FlashDecodeMergeParams { n_head: hp.n_head as u32, head_dim: hd as u32, splits: splits as u32, has_sink: 0 };
-                rec.dispatch(merge, &[part, ml, dummy.whole(), att], mp.bytes(), [hp.n_head as u32, 1, 1])?;
-            }
-        }
-        // Otherwise one query at a time, as the last of `n_img` positions
-        // (the scores buffer holds a row of every head for that many).
-        if flash.is_none() && decode.is_none() {
-            let (scores_k, values_k) = if rep == ATTN_REP { (&k.attn_scores, &k.attn_values) } else { (&k.attn_scores_rep4, &k.attn_values_rep4) };
-            for t in 0..n {
-                let q = act.q.slice((t * qd) as u64 * f, qd as u64 * f);
-                let att = act.att.slice((t * qd) as u64 * f, qd as u64 * f);
-                let mut ap = AttnParams {
-                    n_tok: 1,
+        for &(a, b, n_img) in &runs {
+            let m = b - a;
+            let q_rows = act.q.slice((a * qd) as u64 * f, (m * qd) as u64 * f);
+            let att_rows = act.att.slice((a * qd) as u64 * f, (m * qd) as u64 * f);
+            // Every query of the run sees the first `n_img` image tokens.
+            if let Some(kern) = flash {
+                let p = FlashPrefillParams {
+                    n_tok: m as u32,
+                    n_head: hp.n_head as u32,
+                    n_kv: n_kv as u32,
+                    pos0: 0,
+                    ctx: layer.cache_len,
+                    window: 0,
+                    has_sink: 0,
+                    scale,
+                    ring: 0,
+                    kv_len: n_img as u32,
+                };
+                rec.dispatch(
+                    kern,
+                    &[q_rows, layer.k_cache.whole(), layer.v_cache.whole(), att_rows, dummy.whole()],
+                    p.bytes(),
+                    [(m as u32).div_ceil(64), hp.n_head as u32, 1],
+                )?;
+            } else if let Some((kern, merge)) = decode {
+                // Enough splits for ~64 workgroups, of at least 64 positions, within `part`.
+                let wgs = n_kv * rep_groups as usize;
+                let max_splits = n_ctx.div_ceil(c.split_len);
+                let len = n_img.div_ceil(64usize.div_ceil(wgs)).max(64).div_ceil(64) * 64;
+                let len = len.max(n_img.div_ceil(max_splits));
+                let splits = n_img.div_ceil(len);
+                let p = FlashDecodeParams {
                     n_head: hp.n_head as u32,
                     n_kv: n_kv as u32,
                     head_dim: hd as u32,
-                    pos0: (n_img - 1) as u32,
-                    kv_len: n_img as u32,
                     ctx: layer.cache_len,
                     rep_groups,
-                    extra: scale.to_bits(),
-                    window: 0,
+                    p_start: 0,
+                    p_end: n_img as u32,
+                    split_len: len as u32,
+                    splits: splits as u32,
+                    has_sink: 0,
+                    scale,
                 };
-                rec.dispatch(scores_k, &[q, layer.k_cache.whole(), act.scores.whole()], ap.bytes(), [n_img.div_ceil(64) as u32, n_kv as u32 * rep_groups, 1])?;
-                let sp = SoftmaxParams { n_head: hp.n_head as u32, pos0: (n_img - 1) as u32, kv_len: n_img as u32, window: 0, has_sink: 0 };
-                rec.dispatch(&k.softmax, &[act.scores.whole(), dummy.whole()], sp.bytes(), [hp.n_head as u32, 1, 1])?;
-                ap.extra = n_img as u32;
-                rec.dispatch(values_k, &[act.scores.whole(), layer.v_cache.whole(), att], ap.bytes(), [1, n_kv as u32 * rep_groups, 1])?;
+                let part = act.part.slice(0, (splits * qd) as u64 * f);
+                let ml = act.part.slice(c.ml_off, (splits * hp.n_head * 2) as u64 * f);
+                let out = if splits == 1 { att_rows } else { part };
+                rec.dispatch(
+                    kern,
+                    &[q_rows, layer.k_cache.whole(), layer.v_cache.whole(), out, ml, dummy.whole()],
+                    p.bytes(),
+                    [splits as u32, n_kv as u32 * rep_groups, 1],
+                )?;
+                if splits > 1 {
+                    let mp = FlashDecodeMergeParams { n_head: hp.n_head as u32, head_dim: hd as u32, splits: splits as u32, has_sink: 0 };
+                    rec.dispatch(merge, &[part, ml, dummy.whole(), att_rows], mp.bytes(), [hp.n_head as u32, 1, 1])?;
+                }
+            } else {
+                // One query at a time, as the last of `n_img` positions (the
+                // scores buffer holds a row of every head for that many).
+                let (scores_k, values_k) = if rep == ATTN_REP { (&k.attn_scores, &k.attn_values) } else { (&k.attn_scores_rep4, &k.attn_values_rep4) };
+                for t in a..b {
+                    let q = act.q.slice((t * qd) as u64 * f, qd as u64 * f);
+                    let att = act.att.slice((t * qd) as u64 * f, qd as u64 * f);
+                    let mut ap = AttnParams {
+                        n_tok: 1,
+                        n_head: hp.n_head as u32,
+                        n_kv: n_kv as u32,
+                        head_dim: hd as u32,
+                        pos0: (n_img - 1) as u32,
+                        kv_len: n_img as u32,
+                        ctx: layer.cache_len,
+                        rep_groups,
+                        extra: scale.to_bits(),
+                        window: 0,
+                        bidir: 0,
+                    };
+                    rec.dispatch(scores_k, &[q, layer.k_cache.whole(), act.scores.whole()], ap.bytes(), [n_img.div_ceil(64) as u32, n_kv as u32 * rep_groups, 1])?;
+                    let sp = SoftmaxParams { n_head: hp.n_head as u32, pos0: (n_img - 1) as u32, kv_len: n_img as u32, window: 0, has_sink: 0, bidir: 0 };
+                    rec.dispatch(&k.softmax, &[act.scores.whole(), dummy.whole()], sp.bytes(), [hp.n_head as u32, 1, 1])?;
+                    ap.extra = n_img as u32;
+                    rec.dispatch(values_k, &[act.scores.whole(), layer.v_cache.whole(), att], ap.bytes(), [1, n_kv as u32 * rep_groups, 1])?;
+                }
             }
         }
 

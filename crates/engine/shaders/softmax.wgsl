@@ -1,5 +1,6 @@
 // In-place causal softmax over S[t][h][lo..=pos0+t]; one workgroup per row.
-// `lo` follows the sliding window. With attention sinks (gpt-oss), each head's
+// `lo` follows the sliding window. With `bidir`, rows run to kv_len (a batch
+// of one image's tokens that attend to each other both ways: Gemma 3 and 4). With attention sinks (gpt-oss), each head's
 // learned logit SINK[h] joins the denominator without contributing a value.
 
 struct Params {
@@ -8,6 +9,7 @@ struct Params {
     kv_len: u32,
     window: u32,
     has_sink: u32,
+    bidir: u32,
 }
 var<immediate> P: Params;
 
@@ -26,8 +28,9 @@ fn main(
 ) {
     let t = wg.y;
     let base = (t * P.n_head + wg.x) * P.kv_len;
-    let n = P.pos0 + t + 1u;
-    let lo = select(0u, max(n, P.window) - P.window, P.window > 0u);
+    let causal = P.pos0 + t + 1u;
+    let lo = select(0u, max(causal, P.window) - P.window, P.window > 0u);
+    let n = select(causal, P.kv_len, P.bidir != 0u);
     var m = -3.0e38;
     for (var p = lo + li; p < n; p += 256u) {
         m = max(m, S[base + p]);

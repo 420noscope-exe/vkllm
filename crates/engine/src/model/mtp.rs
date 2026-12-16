@@ -1,6 +1,9 @@
-//! Speculative decoding with Nemotron 3.5's built-in multi-token prediction
-//! ("NextN", MTP) head, following llama.cpp's `nemotron-h-moe.cpp`
-//! (`graph_mtp`) and Ollama's MLX runner (`mtp.go`).
+//! Speculative decoding with a model's built-in multi-token prediction
+//! ("NextN", MTP) head: Nemotron 3.5's, following llama.cpp's
+//! `nemotron-h-moe.cpp` (`graph_mtp`) and Ollama's MLX runner (`mtp.go`),
+//! and Qwen 3.5/3.6's, following llama.cpp's `qwen35.cpp` and
+//! `qwen35moe.cpp` (`graph_mtp`) and its `draft-mtp` driver
+//! (`common/speculative.cpp`).
 //!
 //! The head is one extra block stored after the trunk (`blk.{n_layer}`,
 //! `nextn_predict_layers = 1`). It predicts the token after next: from the
@@ -9,11 +12,22 @@
 //!
 //! ```text
 //! x  = eh_proj · [rms(embd(token)) · enorm ; rms(h) · hnorm]
-//! x += attention(rms(x) · attn_norm)              (no RoPE, its own KV cache)
-//! x += experts(rms(x) · post_attention_norm)      (+ shared expert, as the trunk's)
-//! h' = layer_norm(x) · shared_head_norm           (mean-centred, no bias)
+//! x += attention(rms(x) · attn_norm)              (its own KV cache)
+//! x += ffn(rms(x) · post_attention_norm)          (as the trunk's)
+//! h' = norm(x) · shared_head_norm
 //! logits = output · h'                            (the trunk's output matrix)
 //! ```
+//!
+//! Nemotron's attention has no RoPE, its feed-forward is the trunk's
+//! mixture of experts plus shared expert, and its last norm is a
+//! mean-centred layer norm (no bias). Qwen's block is a gated full-attention
+//! block like the trunk's ([`qwen35::build_nextn`]: per-head q/k norms,
+//! sigmoid output gate, the trunk's RoPE) with the trunk's feed-forward
+//! (experts plus gated shared expert for `qwen35moe`, the MLP for `qwen35`),
+//! and its last norm is an RMS norm. A pair's row is rotated by the
+//! position of the token in it (p + 1), as llama.cpp places it: always from
+//! a position buffer (`pos`), so text pairs and those of image tokens, whose
+//! "token embedding" is their row of the image's embeddings, agree.
 //!
 //! Its KV cache holds one entry per pair: slot p for the pair of the hidden
 //! state of position p and the token at p + 1 (as in training; the first
@@ -27,26 +41,60 @@
 //! `len - 1`), then feeds the head's own output state `h'` and its drafted
 //! token back in for each further draft (slots `len`, `len + 1`, …). The
 //! trunk then verifies the token and its drafts in one batch (see
-//! `generate`); since its Mamba2 states can't step back, that batch also
-//! saves the states after each row (`hybrid`), and rejecting drafts restores
-//! the state after the last accepted row. Pairs of rejected drafts in the
-//! head's cache are overwritten by the next batch.
+//! `generate`); since its recurrent states (Mamba2's, or Gated DeltaNet's)
+//! can't step back, that batch also saves the states after each row
+//! (`hybrid.rs`, `gdn.rs`), and rejecting drafts restores the state after
+//! the last accepted row. Pairs of rejected drafts in the head's cache are
+//! overwritten by the next batch.
 
 use super::*;
 
 /// Most tokens drafted per step with a multi-token prediction head: each
-/// Mamba2 block keeps this many state snapshots. The head was trained to
-/// predict one token ahead, so later drafts are accepted less and less often.
+/// Mamba2 block and Gated DeltaNet layer keeps this many state snapshots.
+/// The head was trained to predict one token ahead, so later drafts are
+/// accepted less and less often.
 pub const MTP_MAX_DRAFT: usize = 4;
 
-/// Whether `run` and `serve` load a model's multi-token prediction head
-/// ([`LoadOptions::nextn`]): only when `$VKLLM_DRAFT` asks for 1 or more
-/// drafts. On the test machine's Tesla P40s, verifying drafts cost about as
-/// much as they saved (nemotron-3.5-lightning: at best 3% faster at
-/// temperature 0, 4% or more slower at temperature 1), and keeping the head's
-/// cache up to date cost 8% of prompt speed, so the head is opt-in.
-pub fn nextn_from_env() -> bool {
-    std::env::var("VKLLM_DRAFT").ok().and_then(|v| v.trim().parse::<usize>().ok()).is_some_and(|n| n > 0)
+/// Which multi-token prediction heads a load brings in
+/// ([`LoadOptions::nextn`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Nextn {
+    /// None: the model runs as if it had no head.
+    Off,
+    /// The heads that pay for themselves on the test machine's Tesla P40s:
+    /// Qwen 3.5/3.6's (qwen3.6:35b generated greedy code 37% and sampled
+    /// prose 5% faster with Ollama's 2 drafts, for 2% of prompt speed), not
+    /// Nemotron 3.5's (verifying drafts cost about as much as they saved:
+    /// at best 3% faster at temperature 0, 4% or more slower at temperature
+    /// 1, and keeping its cache up to date cost 8% of prompt speed).
+    Auto,
+    /// Any head vkllm runs (Nemotron 3.5's, Qwen 3.5/3.6's).
+    On,
+}
+
+/// The heads `run` and `serve` load, from `$VKLLM_DRAFT`: [`Nextn::Off`] for
+/// `0`, [`Nextn::On`] for 1 or more drafts, else [`Nextn::Auto`].
+pub fn nextn_from_env() -> Nextn {
+    match std::env::var("VKLLM_DRAFT").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(0) => Nextn::Off,
+        Some(_) => Nextn::On,
+        None => Nextn::Auto,
+    }
+}
+
+/// The head's block.
+enum Body {
+    /// Nemotron 3.5: attention, then the mixture of experts.
+    Nemotron([hybrid::Block; 2]),
+    /// Qwen 3.5/3.6: a gated full-attention block with the trunk's feed-forward.
+    Qwen35(qwen35::Block),
+}
+
+/// What a Qwen 3.5 head borrows from its shard: the trunk's scratch and
+/// kernels, and the RoPE tables.
+pub(super) struct Trunk<'a> {
+    pub q35: Option<&'a qwen35::Qwen35>,
+    pub rope_tables: &'a [Buffer],
 }
 
 /// The multi-token prediction head and its buffers, on the last device.
@@ -55,8 +103,12 @@ pub(super) struct Mtp {
     hnorm: Tensor,
     eh_proj: Tensor,
     head_norm: Tensor,
-    /// Attention, then the mixture of experts.
-    blocks: [hybrid::Block; 2],
+    body: Body,
+    /// Rotary positions of the rows the head runs next (Qwen: `[row][4]`
+    /// `u32`, see `Model::fill_nextn`), written here (host memory) and
+    /// copied to `pos` (device memory) before the head runs.
+    pos_host: Buffer,
+    pos: Buffer,
     /// The trunk's final-normed hidden states of the last batch (`n_batch` rows).
     h: Buffer,
     /// The hidden state of the last cached token, which pairs with the next token.
@@ -91,11 +143,13 @@ pub(super) fn buffer_bytes(hp: &HParams, n_ctx: usize, n_batch: usize) -> u64 {
     let (e, f) = (hp.n_embd as u64, 4u64);
     let kv = 2 * (hp.nextn_head_kv * hp.head_dim * n_ctx * 2) as u64;
     let rows = (MTP_MAX_DRAFT + 1) as u64;
-    kv + n_batch as u64 * e * f * 4 + 2 * e * f + rows * hp.n_vocab as u64 * f + 2 * topk_scratch_bytes(hp.n_vocab as u32, TOP_K_MAX as u32)
+    let pos = 2 * n_batch as u64 * 16;
+    kv + n_batch as u64 * e * f * 4 + 2 * e * f + rows * hp.n_vocab as u64 * f + 2 * topk_scratch_bytes(hp.n_vocab as u32, TOP_K_MAX as u32) + pos
 }
 
-/// Builds the head of block `l` from the uploaded `tensors` on `dev`.
-pub(super) fn build(dev: &Device, hp: &HParams, l: usize, tensors: &mut Vec<(String, Tensor)>, n_ctx: usize, n_batch: usize) -> Result<Mtp> {
+/// Builds the head of block `l` from the uploaded `tensors` on `dev`
+/// (`rope`: the trunk's RoPE tables, which Qwen's block shares).
+pub(super) fn build(dev: &Device, hp: &HParams, l: usize, tensors: &mut Vec<(String, Tensor)>, rope: &RopeTables, n_ctx: usize, n_batch: usize) -> Result<Mtp> {
     let mut take = |n: &str| -> Result<Tensor> {
         let name = format!("blk.{l}.{n}");
         let i = tensors.iter().position(|(t, _)| *t == name).with_context(|| format!("missing {name}"))?;
@@ -114,7 +168,12 @@ pub(super) fn build(dev: &Device, hp: &HParams, l: usize, tensors: &mut Vec<(Str
     }
     let (kv, e, f) = ((hp.nextn_head_kv * hp.head_dim * n_ctx * 2) as u64, hp.n_embd as u64, 4u64);
     let mut caches = dev.create_buffers(&[kv, kv], MemoryKind::Device)?.into_iter();
-    let blocks = hybrid::build_nextn(hp, l, tensors, caches.next().unwrap(), caches.next().unwrap())?;
+    let (k_cache, v_cache) = (caches.next().unwrap(), caches.next().unwrap());
+    let body = match hp.arch {
+        Arch::NemotronH => Body::Nemotron(hybrid::build_nextn(hp, l, tensors, k_cache, v_cache)?),
+        Arch::Qwen35 => Body::Qwen35(qwen35::build_nextn(hp, l, tensors, rope, k_cache, v_cache)?),
+        a => bail!("{a:?} models' multi-token prediction heads are not supported"),
+    };
     if let Some((name, _)) = tensors.iter().find(|(n, _)| n.starts_with(&format!("blk.{l}."))) {
         eprintln!("note: tensor {name} is not used");
     }
@@ -123,12 +182,15 @@ pub(super) fn build(dev: &Device, hp: &HParams, l: usize, tensors: &mut Vec<(Str
     let n_vocab = hp.n_vocab as u64;
     let mut b = dev.create_buffers(&[nb * e * f, e * f, e * f, nb * 2 * e * f, rows * n_vocab * f], MemoryKind::Device)?.into_iter();
     let topk = topk_scratch_bytes(hp.n_vocab as u32, TOP_K_MAX as u32);
+    let pos = dev.create_buffer(nb * 16, MemoryKind::Device).or_else(|_| dev.create_buffer(nb * 16, MemoryKind::Host))?;
     Ok(Mtp {
         enorm,
         hnorm,
         eh_proj,
         head_norm,
-        blocks,
+        body,
+        pos_host: dev.create_buffer(nb * 16, MemoryKind::Host)?,
+        pos,
         h: b.next().unwrap(),
         pending: b.next().unwrap(),
         chain: b.next().unwrap(),
@@ -149,6 +211,18 @@ impl Mtp {
         &self.h
     }
 
+    /// Whether the head's rows need rotary positions ([`Mtp::write_positions`]).
+    pub(super) fn wants_positions(&self) -> bool {
+        matches!(self.body, Body::Qwen35(_))
+    }
+
+    /// Writes the rotary positions of the rows the head runs next.
+    pub(super) fn write_positions(&mut self, pos: &[[u32; 4]]) -> Result<()> {
+        let bytes: Vec<u8> = pos.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+        ensure!(bytes.len() as u64 <= self.pos_host.size(), "too many rows for the head's positions");
+        self.pos_host.write(0, &bytes)
+    }
+
     /// Records the copy of a waiting seed row into `pending`.
     pub(super) fn record_seed(&mut self, rec: &mut Recorder, n_embd: usize) -> Result<()> {
         if let Some(r) = self.seed_row.take() {
@@ -159,12 +233,31 @@ impl Mtp {
     }
 
     /// Records the head over `m` rows at cache slots `slot0..` (input in
-    /// `cat`, output left in `act.x`).
+    /// `cat`, output left in `act.x`; Qwen: rotary positions in `pos_host`).
     #[allow(clippy::too_many_arguments)]
-    fn record_rows(&self, rec: &mut Recorder, c: &hybrid::Ctx, hp: &HParams, m: usize, slot0: usize, n_ctx: usize) -> Result<()> {
+    fn record_rows(&self, rec: &mut Recorder, c: &hybrid::Ctx, hp: &HParams, t: &Trunk, m: usize, slot0: usize, n_ctx: usize) -> Result<()> {
         let q8 = c.act.q8.as_ref();
         Shard::matmul(rec, c.k, c.dummy, q8, c.sg, &self.eh_proj, &self.cat, &c.act.x, m, hp.n_embd, None, false)?;
-        Shard::record_hybrid(rec, c, hp, &self.blocks, m, slot0, n_ctx, 0)
+        match &self.body {
+            Body::Nemotron(blocks) => Shard::record_hybrid(rec, c, hp, blocks, m, slot0, n_ctx, 0),
+            Body::Qwen35(b) => {
+                let q = t.q35.context("the prediction block needs its device's Qwen 3.5 layers")?;
+                rec.copy(self.pos_host.slice(0, m as u64 * 16), self.pos.slice(0, m as u64 * 16))?;
+                Shard::record_qwen35_nextn(rec, c, hp, q, b, t.rope_tables, Some(&self.pos), m, slot0, n_ctx)
+            }
+        }
+    }
+
+    /// Records the head's last norm of row 0 of `act.x` into `chain`.
+    fn record_head_norm(&self, rec: &mut Recorder, k: &Kernels, hp: &HParams, act: &Act) -> Result<()> {
+        let e = hp.n_embd;
+        match self.body {
+            Body::Nemotron(_) => {
+                let lp = LayerNormParams { n: e as u32, rows: 1, x_off: 0, eps: hp.norm_eps };
+                rec.dispatch(&k.layer_norm, &[act.x.whole(), self.head_norm.whole(), self.chain.whole()], lp.bytes(), [1, 1, 1])
+            }
+            Body::Qwen35(_) => Shard::rms(rec, k, &act.x, 0, &self.head_norm, &self.chain, 1, e, hp.rms_eps),
+        }
     }
 
     /// Records the head's input rows: embeddings from row `e_off` of `e`,
@@ -188,15 +281,16 @@ impl Mtp {
     }
 
     /// Records the catch-up after the trunk ran `n` tokens at `pos0..` (their
-    /// final-normed rows in `h`, their embeddings in `e`): the head runs over
-    /// the batch's pairs (the first token pairs with `pending`, unless it is
-    /// at position 0), and the last row's state becomes `pending`.
+    /// final-normed rows in `h`, their embeddings in `e`, Qwen: the rotary
+    /// positions of the pairs' tokens in `pos_host`): the head runs over the
+    /// batch's pairs (the first token pairs with `pending`, unless it is at
+    /// position 0), and the last row's state becomes `pending`.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn record_catch_up(&self, rec: &mut Recorder, c: &hybrid::Ctx, hp: &HParams, n: usize, pos0: usize, n_ctx: usize) -> Result<()> {
+    pub(super) fn record_catch_up(&self, rec: &mut Recorder, c: &hybrid::Ctx, hp: &HParams, t: &Trunk, n: usize, pos0: usize, n_ctx: usize) -> Result<()> {
         let (m, slot0, e_off, first) = if pos0 == 0 { (n - 1, 0, 1, None) } else { (n, pos0 - 1, 0, Some(&self.pending)) };
         if m > 0 {
             self.record_concat(rec, c.k, hp, m, e_off, first)?;
-            self.record_rows(rec, c, hp, m, slot0, n_ctx)?;
+            self.record_rows(rec, c, hp, t, m, slot0, n_ctx)?;
         }
         let row = hp.n_embd as u64 * 4;
         rec.copy(self.h.slice((n - 1) as u64 * row, row), self.pending.whole())
@@ -209,22 +303,54 @@ impl Model {
         self.shards.last().is_some_and(|s| s.mtp.is_some())
     }
 
+    /// The logits of the multi-token prediction head's last draft step
+    /// ([`Model::draft_next`]), read back from the device: for comparing the
+    /// head with a reference.
+    pub fn draft_logits(&mut self) -> Result<Vec<f32>> {
+        ensure!(self.has_nextn(), "no multi-token prediction head");
+        let n_vocab = self.hp.n_vocab;
+        let sh = self.shards.last_mut().unwrap();
+        let logits = sh.act.logits.as_ref().context("no logits buffer")?;
+        let bytes = n_vocab as u64 * 4;
+        sh.rec.begin()?;
+        sh.rec.copy(logits.slice(0, bytes), sh.io_out.slice(0, bytes))?;
+        sh.rec.submit_and_wait()?;
+        let mut v = vec![0f32; n_vocab];
+        sh.io_out.read_f32(0, &mut v)?;
+        Ok(v)
+    }
+
     /// Writes the token embeddings of `tokens` (the batch the last device
-    /// is about to run) for the multi-token prediction head.
-    pub(super) fn fill_nextn(&mut self, tokens: &[u32]) -> Result<()> {
+    /// is about to run, at cache slots from `pos0`) for the multi-token
+    /// prediction head: image placeholders ([`IMAGE_EMBD`]) take their row
+    /// of the image's embeddings, as llama.cpp's driver gives them. For a
+    /// head that needs them, the rotary positions of the tokens of the rows
+    /// it runs next go with them: the batch's tokens from slot 1 when the
+    /// batch starts the cache (the first token has no pair), else all of
+    /// them.
+    pub(super) fn fill_nextn(&mut self, tokens: &[u32], pos0: usize) -> Result<()> {
         let e = self.hp.n_embd;
         let Some(m) = self.shards.last_mut().and_then(|s| s.mtp.as_mut()) else { return Ok(()) };
         let data = self.gguf.tensor_data(&self.embd);
         let rb = self.embd.row_bytes() as usize;
         let out = m.e.mapped_mut().context("embedding buffer is not mapped")?;
         for (t, &tok) in tokens.iter().enumerate() {
-            let row = &data[tok as usize * rb..(tok as usize + 1) * rb];
-            gguf::dequant::dequantize(self.embd.ty, row, &mut self.embd_row)?;
-            for (d, v) in out[t * e * 4..(t + 1) * e * 4].chunks_exact_mut(4).zip(&self.embd_row) {
+            let src: &[f32] = if tok == IMAGE_EMBD {
+                let row = self.qwen_images.as_ref().and_then(|q| q.row(pos0 + t));
+                row.with_context(|| format!("no image embedding for position {}", pos0 + t))?
+            } else {
+                let row = &data[tok as usize * rb..(tok as usize + 1) * rb];
+                gguf::dequant::dequantize(self.embd.ty, row, &mut self.embd_row)?;
+                &self.embd_row
+            };
+            ensure!(src.len() == e, "an embedding row of {} values, expected {e}", src.len());
+            for (d, v) in out[t * e * 4..(t + 1) * e * 4].chunks_exact_mut(4).zip(src) {
                 d.copy_from_slice(&v.to_le_bytes());
             }
         }
-        m.e.flush(0, (tokens.len() * e * 4) as u64)
+        m.e.flush(0, (tokens.len() * e * 4) as u64)?;
+        let first = if pos0 == 0 { 1 } else { pos0 };
+        self.fill_nextn_positions(first, pos0 + tokens.len() - first)
     }
 
     /// [`Model::verify_rows`] with the multi-token prediction head: the trunk
@@ -277,12 +403,14 @@ impl Model {
     /// with the head's own previous output state.
     pub(super) fn nextn_next(&mut self, tok: u32, pos: usize) -> Result<u32> {
         ensure!(pos > 0, "nothing to draft from");
-        self.fill_nextn(&[tok])?;
+        let step = self.shards.last().and_then(|s| s.mtp.as_ref()).context("no multi-token prediction head")?.step;
+        // The pair at slot `pos - 1 + step` holds the token at `pos + step`.
+        self.fill_nextn(&[tok], pos + step)?;
         let hp = &self.hp;
         let n_ctx = self.n_ctx;
         let sh = self.shards.last_mut().unwrap();
         let sg = sh.sg();
-        let Shard { rec, act, output, dummy, kernels: kr, mtp, top, q_chunk, split_len, ml_off, submit_flops, .. } = sh;
+        let Shard { rec, act, output, dummy, kernels: kr, mtp, top, q_chunk, split_len, ml_off, submit_flops, qwen35, rope_tables, .. } = sh;
         let m = mtp.as_mut().context("no multi-token prediction head")?;
         let slot = pos - 1 + m.step;
         ensure!(slot + 1 < n_ctx, "context is full");
@@ -292,9 +420,9 @@ impl Model {
         let first = if m.step == 0 { &m.pending } else { &m.chain };
         m.record_concat(rec, kr, hp, 1, 0, Some(first))?;
         let ctx = hybrid::Ctx { k: kr, act, dummy, sg, q_chunk: *q_chunk, split_len: *split_len, ml_off: *ml_off, submit_flops: *submit_flops };
-        m.record_rows(rec, &ctx, hp, 1, slot, n_ctx)?;
-        let lp = LayerNormParams { n: e as u32, rows: 1, x_off: 0, eps: hp.norm_eps };
-        rec.dispatch(&kr.layer_norm, &[act.x.whole(), m.head_norm.whole(), m.chain.whole()], lp.bytes(), [1, 1, 1])?;
+        let trunk = Trunk { q35: qwen35.as_ref(), rope_tables };
+        m.record_rows(rec, &ctx, hp, &trunk, 1, slot, n_ctx)?;
+        m.record_head_norm(rec, kr, hp, act)?;
         let (out, logits, tb) = (output.as_ref().unwrap(), act.logits.as_ref().unwrap(), top.as_ref().unwrap());
         Shard::matmul(rec, kr, dummy, None, sg, out, &m.chain, logits, 1, hp.n_vocab, None, false)?;
         let in_a = kr.top_k(rec, logits.whole(), hp.n_vocab as u32, 1, tb.a.whole(), tb.b.whole())?;

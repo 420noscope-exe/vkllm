@@ -11,6 +11,7 @@ pub mod chat;
 pub mod model;
 pub mod output;
 pub mod prompt;
+pub mod qwen_vision;
 pub mod reference;
 pub mod sampler;
 pub mod repack;

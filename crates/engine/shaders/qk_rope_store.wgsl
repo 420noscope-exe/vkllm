@@ -6,6 +6,15 @@
 // are RMS-normalized (no weights) before caching (Gemma 4). Position p goes
 // to cache slot p % ctx, so a cache smaller than the context is a ring
 // (sliding-window layers).
+//
+// The `mrope` variant (`qk_rope_store_mrope`) takes each token's rotary
+// position from POS instead of `pos0 + t` (the cache slot stays `pos0 + t`):
+// four components per token (temporal, height, width, extra), of which pair
+// i uses the one its sector picks under Qwen3-VL's interleaved M-RoPE (ggml's
+// GGML_ROPE_TYPE_IMROPE): sector s = i % (sec0 + sec1 + sec2 + sec3) takes
+// height when s % 3 == 1 and s < 3 sec1, width when s % 3 == 2 and s < 3
+// sec2, temporal when s % 3 == 0 and s < 3 sec0, else the extra one. Image
+// tokens of Qwen 3.5/3.6 have their own height and width positions.
 struct Params {
     n_tok: u32,
     n_head: u32,
@@ -19,6 +28,12 @@ struct Params {
     norm: u32,     // 1: RMS-normalize heads with QN / KN first
     eps: f32,
     vnorm: u32,    // 1: RMS-normalize value heads (no weights)
+//!if mrope
+    sec0: u32,     // M-RoPE sections, in rotated pairs
+    sec1: u32,
+    sec2: u32,
+    sec3: u32,
+//!endif
 }
 var<immediate> P: Params;
 
@@ -30,12 +45,33 @@ var<immediate> P: Params;
 @group(0) @binding(5) var<storage, read> INV: array<f32>;
 @group(0) @binding(6) var<storage, read> QN: array<f32>;
 @group(0) @binding(7) var<storage, read> KN: array<f32>;
+//!if mrope
+@group(0) @binding(8) var<storage, read> POS: array<vec4<u32>>; // per token: temporal, height, width, extra
+//!endif
 
 const TWO_PI: f32 = 6.283185307179586;
 const WG: u32 = 64u;
 
 var<workgroup> xs: array<f32, 512>; // head_dim <= 512
 var<workgroup> red: array<f32, 64>;
+
+//!if mrope
+// Token t's position for rotated pair i (see the header).
+fn mrope_pos(t: u32, i: u32) -> u32 {
+    let p = POS[t];
+    let s = i % (P.sec0 + P.sec1 + P.sec2 + P.sec3);
+    if (s % 3u == 1u && s < 3u * P.sec1) {
+        return p.y;
+    }
+    if (s % 3u == 2u && s < 3u * P.sec2) {
+        return p.z;
+    }
+    if (s % 3u == 0u && s < 3u * P.sec0) {
+        return p.x;
+    }
+    return p.w;
+}
+//!endif
 
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
@@ -75,6 +111,9 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     let half = P.n_rot / 2u;
     for (var i = li; i < half; i += WG) {
         var theta = f32(P.pos0 + t) * INV[i];
+//!if mrope
+        theta = f32(mrope_pos(t, i)) * INV[i];
+//!endif
         // Reduce to [-pi, pi]: GPU sin/cos are only accurate there.
         theta -= TWO_PI * round(theta / TWO_PI);
         let c = cos(theta) * P.mscale;

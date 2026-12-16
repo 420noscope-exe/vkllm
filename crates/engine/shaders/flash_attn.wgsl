@@ -13,7 +13,10 @@
 // block's softmax statistics are kept per query row, and each thread then
 // accumulates 4 queries x D/16 dimensions (td + 16e) of the output from
 // probabilities and V slabs in shared memory. Compiled for D = 128 and, as
-// `flash_attn_d80`, D = 80 (with DC = 16).
+// `flash_attn_d80`, D = 80 (with DC = 16), `flash_attn_d64`, D = 64, and
+// `flash_attn_d72`, D = 72 (with DC = 8 and the `ragged` lines: D is not a
+// multiple of 16, so each thread's last output dimension may lie past D and
+// is computed from stale values but never written).
 struct Params {
     n_q: u32,
     n_kv: u32,
@@ -38,12 +41,13 @@ var<immediate> P: Params;
 @group(0) @binding(3) var<storage, read_write> O: array<f32>;
 
 const D: u32 = 128u;
-const DPT: u32 = D / 16u; // output dims per thread
+const DPT: u32 = (D + 15u) / 16u; // output dims per thread
 const QB: u32 = 64u;
 const KB: u32 = 64u;
 const DC: u32 = 32u;  // dimensions per Q/K slab (divides D)
 const RPP: u32 = 256u / DC; // slab rows loaded per pass
 const VC: u32 = 16u;  // keys per V slab
+const VR: u32 = (VC * D + 255u) / 256u; // passes loading a V slab
 const PAD: u32 = 65u; // padded row of the [dim][query|key] slabs and of P
 const NEG: f32 = -1e30;
 
@@ -168,8 +172,13 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         // O += P V, over the block's keys in slabs of VC.
         for (var v0 = 0u; v0 < KB; v0 += VC) {
             workgroupBarrier();
-            for (var r = 0u; r < VC * D / 256u; r++) {
+            for (var r = 0u; r < VR; r++) {
                 let e = li + 256u * r; // 0..VC * D - 1
+//!if ragged
+                if (e >= VC * D) {
+                    break;
+                }
+//!endif
                 let j = e / D;
                 let d = e % D;
                 var vv = 0.0;
@@ -202,6 +211,11 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
             let l = lrow[qi];
             let inv = select(1.0 / l, 0.0, l == 0.0);
             for (var e = 0u; e < DPT; e++) {
+//!if ragged
+                if (tk + 16u * e >= D) {
+                    break;
+                }
+//!endif
                 O[(q0 + qi) * P.o_stride + h * D + tk + 16u * e] = acc[i * DPT + e] * inv;
             }
         }

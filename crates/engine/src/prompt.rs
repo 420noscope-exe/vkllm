@@ -5,20 +5,22 @@
 //! template embedded in the GGUF; otherwise one of Ollama's built-in
 //! renderers for models that ship neither or name one in their config
 //! (gpt-oss's harmony format, Nemotron-H's `nemotron-3-nano` and
-//! `nemotron-3.5-nano`, Qwen 4's `qwen4`); otherwise ChatML. Go templates are
+//! `nemotron-3.5-nano`, Qwen 3.5/3.6's `qwen3.5`, Qwen 4's `qwen4`);
+//! otherwise ChatML. Go templates are
 //! executed the way Ollama's `template.Execute` does it (message collation,
 //! `.System`, classic per-turn rendering for templates without `.Messages`).
 
 use std::sync::Arc;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
 use crate::chat::{ChatTemplate, Message};
 use crate::gotmpl::{GoTemplate, V};
-use crate::model::Model;
+use crate::model::{IMAGE_EMBD, Model};
 
 mod nemotron;
+mod qwen35;
 mod qwen4;
 
 /// The `think` request setting.
@@ -116,6 +118,8 @@ enum Format {
     Nemotron3Nano { v35: bool },
     /// Ollama's `qwen4` renderer, ported (see [`qwen4`]).
     Qwen4,
+    /// Ollama's `qwen3.5` renderer (Qwen 3.5 and 3.6), ported (see [`qwen35`]).
+    Qwen35,
 }
 
 /// How a model's prompts are rendered: its Ollama Go template if it has one
@@ -123,7 +127,9 @@ enum Format {
 /// Jinja template, else ChatML (gpt-oss without either gets a built-in
 /// harmony template, Nemotron-H Ollama's `nemotron-3-nano` renderer). A
 /// built-in renderer the model's config names (`nemotron-3-nano`,
-/// `nemotron-3.5-nano`) wins over the Jinja template, as in Ollama.
+/// `nemotron-3.5-nano`, `qwen3.5`, `qwen4`) wins over the Jinja template,
+/// as in Ollama; Qwen 3.5/3.6 and Qwen 4 GGUFs get their renderer even
+/// without a config.
 pub struct PromptFormat {
     format: Format,
     /// The template source (for capability detection and `/api/show`).
@@ -157,11 +163,16 @@ impl PromptFormat {
         let usable_go = go.is_some_and(|g| !g.trim().is_empty() && g.trim() != "{{ .Prompt }}" && GoTemplate::parse(g).is_ok());
         let nemotron = |v35: bool| Ok(PromptFormat { format: Format::Nemotron3Nano { v35 }, source: nemotron::source(v35) });
         let qwen4 = || Ok(PromptFormat { format: Format::Qwen4, source: qwen4::source() });
+        let qwen35 = || Ok(PromptFormat { format: Format::Qwen35, source: qwen35::source() });
         match renderer {
             _ if usable_go => {}
             // Qwen 4's GGUF template is "for compatibility only"; Ollama renders it in code.
             Some("qwen4") => return qwen4(),
             _ if model.info.architecture == "qwen4exp" => return qwen4(),
+            // Qwen 3.5/3.6 tags ship a bare `{{ .Prompt }}` template (or none)
+            // and name this renderer; a GGUF without a config gets it too.
+            Some("qwen3.5") => return qwen35(),
+            _ if matches!(model.info.architecture.as_str(), "qwen35" | "qwen35moe") => return qwen35(),
             Some("nemotron-3-nano") => return nemotron(false),
             Some("nemotron-3.5-nano") => return nemotron(true),
             _ if matches!(model.info.architecture.as_str(), "nemotron_h" | "nemotron_h_moe") && model.info.chat_template.is_none() => {
@@ -179,7 +190,7 @@ impl PromptFormat {
         match self.format {
             Format::Go(_) => "ollama",
             Format::Jinja(_) => "jinja",
-            Format::Nemotron3Nano { .. } | Format::Qwen4 => "renderer",
+            Format::Nemotron3Nano { .. } | Format::Qwen4 | Format::Qwen35 => "renderer",
         }
     }
 
@@ -187,7 +198,7 @@ impl PromptFormat {
     /// (Ollama takes them from the renderer and parser).
     pub fn renderer_capabilities(&self) -> &'static [&'static str] {
         match self.format {
-            Format::Nemotron3Nano { .. } | Format::Qwen4 => &["tools", "thinking"],
+            Format::Nemotron3Nano { .. } | Format::Qwen4 | Format::Qwen35 => &["tools", "thinking"],
             _ => &[],
         }
     }
@@ -204,11 +215,14 @@ impl PromptFormat {
             Format::Go(t) => go_execute(t, messages, tools, think),
             Format::Nemotron3Nano { v35 } => Ok(nemotron::render(messages, tools, think, *v35)),
             Format::Qwen4 => Ok(qwen4::render(messages, tools, think)),
+            Format::Qwen35 => Ok(qwen35::render(messages, tools, think)),
         }
     }
 
-    /// `/api/generate`: a system prompt and one user prompt (and optional suffix).
-    pub fn generate(&self, system: &str, prompt: &str, suffix: &str, think: Option<&Think>) -> Result<String> {
+    /// `/api/generate`: a system prompt and one user prompt (and optional
+    /// suffix), with the request's `images` (base64) on the user message (as
+    /// Ollama does for renderers; templates mostly ignore them).
+    pub fn generate(&self, system: &str, prompt: &str, suffix: &str, think: Option<&Think>, images: &[String]) -> Result<String> {
         if !suffix.is_empty() {
             let Format::Go(t) = &self.format else { bail!("template does not support insert") };
             if !self.supports_suffix() {
@@ -221,7 +235,9 @@ impl PromptFormat {
         if !system.is_empty() {
             msgs.push(Message::new("system", system));
         }
-        msgs.push(Message::new("user", prompt));
+        let mut user = Message::new("user", prompt);
+        user.images = images.to_vec();
+        msgs.push(user);
         self.chat(&msgs, None, think)
     }
 }
@@ -392,6 +408,49 @@ pub fn encode(model: &Model, text: &str) -> Vec<u32> {
         ids.insert(0, b);
     }
     ids
+}
+
+/// [`encode`] for a prompt that may place images: for a model with
+/// [`Model::image_tags`] and images given ([`Model::set_images`]), the first
+/// `[img-N]` tag of each image N marks a place for an image (the tags
+/// Ollama's runner swaps for llama.cpp's media marker, first occurrence each),
+/// and the images fill those places in text order (as llama.cpp's
+/// `mtmd_tokenize` pairs markers and images): each as `<|vision_start|>`,
+/// [`Model::image_len`] [`IMAGE_EMBD`] placeholders and `<|vision_end|>`, the
+/// text around them tokenized as before. An image without a tag is an error.
+pub fn encode_prompt(model: &Model, text: &str) -> Result<Vec<u32>> {
+    let (Some((open, close)), Some(_)) = (model.image_wrap(), model.image_len(0)) else {
+        return Ok(encode(model, text));
+    };
+    let mut places = Vec::new();
+    for i in 0.. {
+        if model.image_len(i).is_none() {
+            break;
+        }
+        let tag = format!("[img-{i}]");
+        let at = text.find(&tag).with_context(|| format!("image {i} has no {tag} tag in the prompt"))?;
+        places.push((at, at + tag.len()));
+    }
+    places.sort();
+    let tok = &model.tokenizer;
+    let mut out = Vec::new();
+    let mut from = 0;
+    // The k-th place in the text takes image k.
+    for (k, &(start, end)) in places.iter().enumerate() {
+        out.extend(tok.encode(&text[from..start], false, true));
+        out.push(open);
+        out.extend(std::iter::repeat_n(IMAGE_EMBD, model.image_len(k).unwrap_or(0)));
+        out.push(close);
+        from = end;
+    }
+    out.extend(tok.encode(&text[from..], false, true));
+    if tok.add_bos
+        && let Some(b) = tok.bos
+        && out.first() != Some(&b)
+    {
+        out.insert(0, b);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

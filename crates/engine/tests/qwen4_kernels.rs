@@ -1,6 +1,7 @@
 //! Checks Qwen 4's kernels (`Qwen4Kernels`: hyper-connection mixing, Gated
-//! DeltaNet, Engram, QSA block selection) against CPU references on random
-//! data. Needs a Vulkan device: `VKLLM_TEST_DEVICE=<index>` picks one
+//! DeltaNet, also Qwen 3.5's, Engram, QSA block selection) and Qwen 3.5's
+//! gated shared expert (`shexp_add`) and M-RoPE rope-and-store
+//! (`qk_rope_store_mrope`) against CPU references on random data. Needs a Vulkan device: `VKLLM_TEST_DEVICE=<index>` picks one
 //! (default: the first usable GPU, else any usable device).
 
 use std::sync::Arc;
@@ -170,29 +171,155 @@ fn gated_delta_net() {
             check(&format!("gdn_prep q/k l2 norm ({tag})"), &read(&xb, x.len()), &want_x, 1e-2, 1e-4);
             check(&format!("gdn_prep beta/decay ({tag})"), &read(&bab, ba.len()), &want_ba, 1e-2, 1e-4);
             // Fewer workgroups than state rows: the kernel strides over them.
-            let sp = GdnScanParams { n_tok: n_tok as u32, n_v: n_v as u32, n_k: n_k as u32, hd: hd as u32, x_stride: stride as u32, scale: 1.0 / (hd as f32).sqrt() };
+            let sp = GdnScanParams { n_tok: n_tok as u32, n_v: n_v as u32, n_k: n_k as u32, hd: hd as u32, x_stride: stride as u32, scale: 1.0 / (hd as f32).sqrt(), snap: 0 };
             run(&dev, &k.gdn_scan, &[&xb, &bab, &state, &yb], sp.bytes(), [3, 1, 1]);
             let ymax = want_y.iter().fold(0f64, |m, v| m.max(v.abs()));
             check(&format!("gdn_scan output ({tag})"), &read(&yb, want_y.len()), &want_y, ymax * 1e-2, 1e-3);
             let smax = cpu.s.iter().fold(0f64, |m, v| m.max(v.abs()));
             check(&format!("gdn_scan state ({tag})"), &read(&state, cpu.s.len()), &cpu.s, smax * 1e-2, 1e-3);
-            // Norm against the GPU's own recurrence output, so only the norm is checked.
+            // Norm against the GPU's own recurrence output, so only the norm
+            // is checked: gated by sigmoid(z) (Qwen 4), then by silu(z)
+            // (Qwen 3.5) on a copy.
             let y_gpu = read(&yb, want_y.len());
-            let np = GdnNormParams { n_tok: n_tok as u32, n_head: n_v as u32, hd: hd as u32, z_stride: zs as u32, z_off: stride as u32, eps };
-            run(&dev, &k.gdn_norm, &[&yb, &qkvzb, &wb], np.bytes(), [n_v as u32, n_tok as u32, 1]);
-            let mut want_n = vec![0f64; y_gpu.len()];
-            for t in 0..n_tok {
-                for h in 0..n_v {
-                    let base = (t * n_v + h) * hd;
-                    let ms = y_gpu[base..base + hd].iter().map(|&v| (v as f64).powi(2)).sum::<f64>() / hd as f64;
-                    for j in 0..hd {
-                        want_n[base + j] = y_gpu[base + j] as f64 / (ms + eps as f64).sqrt() * w[j] as f64 * sigmoid(z[t * n_v * hd + h * hd + j] as f64);
+            let yb2 = buf(&dev, &y_gpu);
+            for (mode, yb) in [(0u32, &yb), (1, &yb2)] {
+                let np = GdnNormParams { n_tok: n_tok as u32, n_head: n_v as u32, hd: hd as u32, z_stride: zs as u32, z_off: stride as u32, eps, silu: mode };
+                run(&dev, &k.gdn_norm, &[yb, &qkvzb, &wb], np.bytes(), [n_v as u32, n_tok as u32, 1]);
+                let mut want_n = vec![0f64; y_gpu.len()];
+                for t in 0..n_tok {
+                    for h in 0..n_v {
+                        let base = (t * n_v + h) * hd;
+                        let ms = y_gpu[base..base + hd].iter().map(|&v| (v as f64).powi(2)).sum::<f64>() / hd as f64;
+                        for j in 0..hd {
+                            let zj = z[t * n_v * hd + h * hd + j] as f64;
+                            let gate = if mode == 1 { silu(zj) } else { sigmoid(zj) };
+                            want_n[base + j] = y_gpu[base + j] as f64 / (ms + eps as f64).sqrt() * w[j] as f64 * gate;
+                        }
                     }
                 }
+                check(&format!("gdn_norm silu={mode} ({tag})"), &read(yb, want_n.len()), &want_n, 1e-2, 1e-4);
             }
-            check(&format!("gdn_norm ({tag})"), &read(&yb, want_n.len()), &want_n, 1e-2, 1e-4);
         }
     }
+}
+
+/// Qwen 3.5's gated shared expert: `X += sigmoid(G[t * g_stride + g_off]) * Y`.
+#[test]
+fn shared_expert_gate() {
+    let dev = device();
+    let k = Kernels::new(&dev).unwrap();
+    let mut rng = Rng(0x5eed_0005);
+    let (n_tok, n, g_stride, g_off) = (7usize, 300usize, 3usize, 1usize);
+    let x = rng.vec(n_tok * n, 2.0);
+    let y = rng.vec(n_tok * n, 2.0);
+    let g = rng.vec(n_tok * g_stride, 4.0);
+    let (xb, yb, gb) = (buf(&dev, &x), buf(&dev, &y), buf(&dev, &g));
+    let p = ShexpAddParams { n_tok: n_tok as u32, n: n as u32, g_stride: g_stride as u32, g_off: g_off as u32 };
+    run(&dev, &k.shexp_add, &[&xb, &yb, &gb], p.bytes(), groups_1d((n_tok * n) as u64, 256));
+    let want: Vec<f64> = (0..n_tok * n).map(|i| x[i] as f64 + sigmoid(g[i / n * g_stride + g_off] as f64) * y[i] as f64).collect();
+    check("shexp_add", &read(&xb, want.len()), &want, 1e-2, 1e-5);
+}
+
+/// Qwen 3.5/3.6's interleaved M-RoPE (ggml's `ggml_mrope_cache_init` with
+/// `is_imrope`, NeoX pairs over the first `n_rot` of each head): queries
+/// rotated in place and keys into the f16 cache at slots `pos0..`, each pair
+/// turned by the position component its sector picks.
+#[test]
+fn mrope_rope_store() {
+    let dev = device();
+    let k = Qwen4Kernels::new(&dev).unwrap();
+    let mut rng = Rng(0x5eed_0006);
+    let (n_tok, n_head, n_kv, hd, n_rot, pos0, ctx) = (5usize, 4usize, 2usize, 256usize, 64usize, 3usize, 16usize);
+    let sec = [11u32, 11, 10, 0];
+    let base = 1e7f64;
+    let q = rng.vec(n_tok * n_head * hd, 1.0);
+    let kk = rng.vec(n_tok * n_kv * hd, 1.0);
+    let v = rng.vec(n_tok * n_kv * hd, 1.0);
+    // Temporal, height, width, extra: all different, as image tokens' are.
+    let pos: Vec<[u32; 4]> = (0..n_tok as u32).map(|t| [40 + t, 50 + 3 * t, 70 + 7 * t, 9]).collect();
+    let inv: Vec<f32> = (0..n_rot / 2).map(|i| base.powf(-2.0 * i as f64 / n_rot as f64) as f32).collect();
+    let (qb, kb, vb, ib) = (buf(&dev, &q), buf(&dev, &kk), buf(&dev, &v), buf(&dev, &inv));
+    let kc = buf(&dev, &vec![0f32; n_kv * ctx * hd / 2]);
+    let vc = buf(&dev, &vec![0f32; n_kv * ctx * hd / 2]);
+    let ones = buf(&dev, &vec![1f32; hd]);
+    let pb = {
+        let bytes: Vec<u8> = pos.iter().flatten().flat_map(|x| x.to_le_bytes()).collect();
+        let mut b = dev.create_buffer(bytes.len() as u64, MemoryKind::Host).unwrap();
+        b.write(0, &bytes).unwrap();
+        b
+    };
+    let p = QkRopeMropeParams {
+        n_tok: n_tok as u32,
+        n_head: n_head as u32,
+        n_kv: n_kv as u32,
+        head_dim: hd as u32,
+        n_rot: n_rot as u32,
+        pos0: pos0 as u32,
+        mode: 1,
+        mscale: 1.0,
+        ctx: ctx as u32,
+        norm: 0,
+        eps: 1e-6,
+        vnorm: 0,
+        sec0: sec[0],
+        sec1: sec[1],
+        sec2: sec[2],
+        sec3: sec[3],
+    };
+    let wgs = (n_tok * (n_head + n_kv)) as u32;
+    run(&dev, &k.qk_rope_mrope, &[&qb, &kb, &vb, &kc, &vc, &ib, &ones, &ones, &pb], p.bytes(), [wgs, 1, 1]);
+    // ggml: sector = pair % (sum of sections), then h, w, t or e by sector % 3.
+    let component = |i: usize| -> usize {
+        let s = (i % sec.iter().sum::<u32>() as usize) as u32;
+        if s % 3 == 1 && s < 3 * sec[1] {
+            1
+        } else if s % 3 == 2 && s < 3 * sec[2] {
+            2
+        } else if s % 3 == 0 && s < 3 * sec[0] {
+            0
+        } else {
+            3
+        }
+    };
+    let rotate = |x: &[f32], t: usize| -> Vec<f64> {
+        let mut out: Vec<f64> = x.iter().map(|&a| a as f64).collect();
+        for i in 0..n_rot / 2 {
+            let theta = pos[t][component(i)] as f64 * base.powf(-2.0 * i as f64 / n_rot as f64);
+            let (x0, x1) = (x[i] as f64, x[i + n_rot / 2] as f64);
+            out[i] = x0 * theta.cos() - x1 * theta.sin();
+            out[i + n_rot / 2] = x0 * theta.sin() + x1 * theta.cos();
+        }
+        out
+    };
+    let want_q: Vec<f64> = (0..n_tok * n_head).flat_map(|r| rotate(&q[r * hd..(r + 1) * hd], r / n_head)).collect();
+    check("qk_rope_store_mrope queries", &read(&qb, want_q.len()), &want_q, 1e-2, 2e-3);
+    // Keys: f16 pairs at head h, slot pos0 + t.
+    let raw = read(&kc, n_kv * ctx * hd / 2);
+    let mut got_k = Vec::new();
+    let mut want_k = Vec::new();
+    for t in 0..n_tok {
+        for h in 0..n_kv {
+            want_k.extend(rotate(&kk[(t * n_kv + h) * hd..(t * n_kv + h + 1) * hd], t));
+            let row = &raw[(h * ctx + pos0 + t) * hd / 2..][..hd / 2];
+            for w in row {
+                let b = w.to_bits();
+                got_k.push(half_to_f32(b as u16));
+                got_k.push(half_to_f32((b >> 16) as u16));
+            }
+        }
+    }
+    check("qk_rope_store_mrope keys (f16)", &got_k, &want_k, 1e-1, 2e-3);
+}
+
+/// An IEEE half's value.
+fn half_to_f32(h: u16) -> f32 {
+    let (sign, exp, man) = ((h >> 15) as u32, ((h >> 10) & 0x1f) as i32, (h & 0x3ff) as f32);
+    let v = match exp {
+        0 => man * 2f32.powi(-24),
+        31 => f32::INFINITY,
+        e => (1.0 + man / 1024.0) * 2f32.powi(e - 15),
+    };
+    if sign == 1 { -v } else { v }
 }
 
 #[test]

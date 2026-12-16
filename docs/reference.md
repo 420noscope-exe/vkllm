@@ -17,7 +17,7 @@ overview; this page is the complete list. Facts here are taken from the source
     * [Finding a load crash](#finding-a-load-crash)
 * [Context length, truncation and context shift](#context-length-truncation-and-context-shift)
 * [Ring KV caches (Gemma 3 and 4)](#ring-kv-caches-gemma-3-and-4)
-* [Recurrent state (Nemotron-H, Qwen 4)](#recurrent-state-nemotron-h-qwen-4)
+* [Recurrent state (Nemotron-H, Qwen 3.5, 3.6 and 4)](#recurrent-state-nemotron-h-qwen-35-36-and-4)
 * [KV-cache prefix reuse and snapshots](#kv-cache-prefix-reuse-and-snapshots)
 * [Kernel selection](#kernel-selection)
   * [Matrix-vector kernels and rows per subgroup](#matrix-vector-kernels-and-rows-per-subgroup)
@@ -25,12 +25,15 @@ overview; this page is the complete list. Facts here are taken from the source
   * [Attention: flash prefill and flash decode](#attention-flash-prefill-and-flash-decode)
   * [Gemma 3](#gemma-3)
   * [Nemotron-H (Mamba2 hybrid)](#nemotron-h-mamba2-hybrid)
+  * [Qwen 3.5 and 3.6 (Gated DeltaNet hybrid)](#qwen-35-and-36-gated-deltanet-hybrid)
   * [Qwen 4 (hyper-connections, Gated DeltaNet, QSA, Engram)](#qwen-4-hyper-connections-gated-deltanet-qsa-engram)
   * [Llama 3.2 Vision](#llama-32-vision)
+  * [Qwen 3.5 and 3.6 with images](#qwen-35-and-36-with-images)
   * [Q4_K and Q6_K layouts](#q4_k-and-q6_k-layouts)
   * [Gemma 4 mixture of experts (26B-A4B)](#gemma-4-mixture-of-experts-26b-a4b)
   * [Speculative decoding with Gemma 4's draft model](#speculative-decoding-with-gemma-4s-draft-model)
   * [Multi-token prediction (Nemotron 3.5)](#multi-token-prediction-nemotron-35)
+  * [Multi-token prediction (Qwen 3.5 and 3.6)](#multi-token-prediction-qwen-35-and-36)
   * [Sampling on the GPU](#sampling-on-the-gpu)
   * [Split submissions](#split-submissions)
 * [Image generation](#image-generation)
@@ -85,7 +88,7 @@ or a path to a `.gguf` file. A name that isn't downloaded yet is pulled first.
 | `--height <PX>` | `1024` | Image models: height (same rules). |
 | `--steps <N>` | model's | Image models: denoising steps (clamped to 1..100). Default: 4 for FLUX.2 [klein], 9 for Z-Image-Turbo. |
 | `-o`, `--output <FILE>` | from prompt | Image models: PNG to write. Default: the first 40 characters of the prompt, lower-cased, non-alphanumerics as `-`, plus `.png`. |
-| `-i`, `--image <FILE>` | none | [Llama 3.2 Vision](#llama-32-vision): a PNG, JPEG or WebP to ask about. It goes with the first message, and again with the first after `/clear`. Other models refuse it. |
+| `-i`, `--image <FILE>` | none | [Llama 3.2 Vision](#llama-32-vision) and [Qwen 3.5 and 3.6](#qwen-35-and-36-with-images) (with their projector): a PNG, JPEG or WebP to ask about. It goes with the first message, and again with the first after `/clear`. Other models refuse it. |
 
 Other sampling options (top-k, top-p, penalties, stop strings, …) come from
 the model's Ollama `params` layer; `run` has no flags for them (the server
@@ -249,6 +252,7 @@ User-facing:
 | `OLLAMA_KEEP_ALIVE` | `serve` | duration | Default `--keep-alive`. |
 | `OLLAMA_ORIGINS` | `serve` | comma list | Extra allowed CORS origins; `*` allows all, a trailing `*` is a prefix match. Localhost, `127.0.0.1`, `0.0.0.0`, `[::1]` and `app://`, `file://`, `tauri://`, `vscode-webview://`, `vscode-file://` origins are always allowed; a request carrying any other `Origin` header gets 403. |
 | `OLLAMA_MODELS` | all commands | directory | An Ollama store searched read-only (as are `~/.ollama/models` and `/usr/share/ollama/.ollama/models`). |
+| `VKLLM_VISION` | `run`, `serve` | `0` | Don't load the vision projector of [Qwen 3.5 and 3.6](#qwen-35-and-36-with-images) tags (saves its VRAM; requests with images are then refused and `/api/show` drops `vision`). Any other value or unset: load it when the model has one. |
 
 Performance switches (read when a model loads; they apply per device):
 
@@ -261,7 +265,7 @@ Performance switches (read when a model loads; they apply per device):
 | `VKLLM_GEMV_ROWS` | `1`, `2`, `4` | Fix the matrix-vector rows per subgroup for every format (skips tuning). Any other value fails the load. |
 | `VKLLM_SMALL_MATMUL` | integer | Largest batch that uses the 32-token-tile matmul (default 32; `0` turns it off). Also the cut-off below which the 8-bit path is not used. |
 | `VKLLM_PIPELINE_CHUNK` | integer | Micro-batch size for [pipelined prompts](#pipelined-prompts-across-devices) on 2+ devices (default 128, or 256 for mixture-of-experts models; capped at `--batch`; `0` turns pipelining off). Read once per process. |
-| `VKLLM_DRAFT` | integer | [Speculative decoding](#speculative-decoding-with-gemma-4s-draft-model) with Gemma 4's draft model or Nemotron 3.5's [multi-token prediction head](#multi-token-prediction-nemotron-35): tokens drafted per round (at most 8 with a draft model, 4 with the head). Wins over the request's `draft_num_predict` option. Unset and without the option: 3 at temperature ≤ 0.5, off above. `0` doesn't load the draft model. The prediction head is only loaded when this is 1 or more. |
+| `VKLLM_DRAFT` | integer | [Speculative decoding](#speculative-decoding-with-gemma-4s-draft-model) with Gemma 4's draft model or a multi-token prediction head ([Nemotron 3.5](#multi-token-prediction-nemotron-35), [Qwen 3.5 and 3.6](#multi-token-prediction-qwen-35-and-36)): tokens drafted per round (at most 8 with a draft model, 4 with a head). Wins over the request's `draft_num_predict` option. Unset and without the option: 3 at temperature ≤ 0.5, off above. `0` loads neither the draft model nor a head. Qwen 3.5/3.6's head is loaded unless this is `0`; Nemotron 3.5's only when it is 1 or more. |
 
 Diagnostics:
 
@@ -274,7 +278,7 @@ Diagnostics:
 | `VKLLM_DRAFT_TIMING` | `run` and `serve` with a draft model or prediction head: print the time spent drafting and verifying. |
 | `VKLLM_PROFILE_PROMPT` | With `--profile`: also count prompt batches, which `--profile` otherwise skips. The "per generated token" averages then cover every batch (plain path only, not pipelined prompts). |
 | `VKLLM_IMAGE_SYNC` | Image models: wait for each piece of GPU work, print per-stage submissions, total and slowest time, and name the stage that fails. Slower. |
-| `VKLLM_VERBOSE` | Print total load time (LLM and image models); for Z-Image also the placement and each device's weights in VRAM and host memory. |
+| `VKLLM_VERBOSE` | Print total load time (LLM and image models); for Z-Image also the placement and each device's weights in VRAM and host memory; for Qwen 3.5 and 3.6 each image's token grid and encoder time. |
 | `VKLLM_LOAD_TRACE=<file>` | LLM loading: append each allocation, tensor upload and copy to `<file>`, flushed to disk line by line so the last step before a system crash survives. Slower loads. See [Finding a load crash](#finding-a-load-crash). |
 
 Build, UI and tests:
@@ -285,7 +289,7 @@ Build, UI and tests:
 | `VKLLM_UI_SCREENSHOTS=<dir>` | `vkllm-ui` screenshot mode: visit every tab, save screenshots to `<dir>`, exit. |
 | `VKLLM_UI_START` | In screenshot mode: start the server on the Server tab and wait for it. |
 | `VKLLM_UI_PROMPT`, `VKLLM_UI_MODEL` | In screenshot mode: send this prompt (to this model) on the Chat tab and wait for the reply. |
-| `VKLLM_TEST_DEVICE=<index>` | Kernel, image-kernel, Qwen 4 kernel (`qwen4_kernels`) and bandwidth tests: run on this device. |
+| `VKLLM_TEST_DEVICE=<index>` | Kernel, image-kernel, Qwen 4 (and 3.5) kernel (`qwen4_kernels`), Qwen 3.5 image-encoder (`qwen35_vision`) and bandwidth tests: run on this device. |
 | `VKLLM_VALIDATION` | Kernel tests: enable the validation layer. |
 | `VKLLM_Q8_SHAPE=ty,m,k,n` | `matmul_q8_formats` test: one shape only (e.g. `q4_k,2048,1024,64`). |
 | `VKLLM_TEST_MODELS=a.gguf,b.gguf` | `moe` test: GGUFs to check against the CPU reference. |
@@ -297,7 +301,14 @@ Build, UI and tests:
 | `VKLLM_TEST_NEMOTRON_MTP=a.gguf:b.gguf` | `nemotron_mtp` test: (truncated) Nemotron-H GGUFs with a multi-token prediction block (nemotron-3.5-lightning), a path list: the head's drafts against the CPU reference, and speculative against plain greedy output, also after rejected drafts and split over two devices. |
 | `VKLLM_TEST_QWEN4=<file.gguf>` | `qwen4` test: a Qwen 4 (`qwen4exp`) GGUF, whole (the test runs the real model), loaded twice: with the 8-bit prompt matmuls and with the float ones (the test sets `VKLLM_INT8` itself). With the float ones one batch, batches of 16 and single tokens must agree; with `VKLLM_TEST_QWEN4_REF` both must match llama.cpp. |
 | `VKLLM_TEST_QWEN4_REF=<dir>` | `qwen4` test: a folder with `ids.txt` (comma-separated token ids) and `logits.bin` (llama.cpp's f32 logits after them), optionally `ids_long.txt` / `logits_long.bin` for a prompt past 2048 tokens (QSA's block selection), `prompt.txt` / `prompt_long.txt`, the text behind the ids, to check the tokenizer too, and `greedy.txt` / `greedy_long.txt`, llama.cpp's greedy continuation (comma-separated ids), which vkllm's must equal. Logits must have the same best token, every one within a fifth of the logit range and the mean difference within a twenty-fifth: this model amplifies rounding, and vkllm's own 8-bit and float runs differ by about as much. |
-| `VKLLM_TEST_DEVICES=<i,j>` | `qwen4` test: the devices to load on (default: every usable one). |
+| `VKLLM_TEST_QWEN35=<file.gguf>` | `qwen35` test: a Qwen 3.5 or 3.6 (`qwen35` or `qwen35moe`) GGUF, whole, loaded twice like `VKLLM_TEST_QWEN4`'s: with the float matmuls one batch, batches of 16 and single tokens must agree, and with `VKLLM_TEST_QWEN35_REF` both runs must match llama.cpp. |
+| `VKLLM_TEST_QWEN35_REF=<dir>` | `qwen35` test: a reference folder laid out like `VKLLM_TEST_QWEN4_REF`'s (`ids.txt`, `logits.bin`, optionally `prompt.txt`, `greedy.txt` and the `_long` variants for a second, longer prompt). Logits must have the same best token, every one within a tenth of the logit range and the mean difference within a fiftieth. |
+| `VKLLM_TEST_QWEN35_PROJECTOR=<file.gguf>` | `qwen35_vision` test: a Qwen 3.5 or 3.6 vision projector (`qwen3vl_merger`) whose image embeddings are checked against `VKLLM_TEST_QWEN35_VISION_REF`; with `VKLLM_TEST_QWEN35` the text model's logits and greedy continuation after a prompt holding the image too, and, if the model has a multi-token prediction head, that drafting leaves that continuation as it is. |
+| `VKLLM_TEST_QWEN35_VISION_REF=<dir>` | `qwen35_vision` test: llama.cpp's results for one image: `image.png`, `embd.bin` (its f32 embeddings), `prompt.txt` (a rendered prompt with `[img-0]`), `ids.txt` (the ids it evaluated, 4294967295 per image embedding), `logits.bin` and `greedy.txt`; optionally `inp_pos_emb.bin` and `layer_out-N.bin`, encoder states to compare layer by layer. Embeddings must be within 5% (worst row) and 1% (mean), logits as for `VKLLM_TEST_QWEN35_REF`. |
+| `VKLLM_TEST_QWEN35_MTP=<file.gguf>` | `qwen35_mtp` test: a Qwen 3.6 GGUF with a multi-token prediction block (qwen3.6:27b or 35b), whole: with `VKLLM_TEST_QWEN35_MTP_REF`, the trunk's pick and the head's three drafts and their logits against llama.cpp (prompts in batches of 16 and of 512); greedy output with 1, 2 and 4 drafts against plain; and drafts with one wrong token at every place, after which the recurrent states and the head's cache must match a fresh run's. |
+| `VKLLM_TEST_QWEN35_MTP_REF=<dir>` | `qwen35_mtp` test: `ref.log` from llama.cpp's head run as its `draft-mtp` driver does (lines `IDS n: <ids>`, `NEXT <id>`, `DRAFTS: <ids>`) and `draft_logits.bin`, the head's f32 logits for each draft. Drafts must be llama.cpp's, logits within a tenth of their range (mean within a fiftieth). |
+| `VKLLM_TEST_GREEDY_MIN=<n>` | `qwen35` and `qwen35_vision` tests: how many of llama.cpp's greedy tokens vkllm's continuation must repeat before it may part (default: all of them). A near-tie between two tokens, such as 0.06 apart in a logit range of 38, can flip with rounding. |
+| `VKLLM_TEST_DEVICES=<i,j>` | `qwen4`, `qwen35`, `qwen35_vision` and `qwen35_mtp` tests: the devices to load on (default: every usable one). |
 | `VKLLM_TEST_WINDOW=<n>` | Loading: overrides the sliding-window size of every windowed layer (tests use it to make Gemma 3's and 4's ring caches wrap on short inputs; it changes the model's output, so not for real use). |
 | `VKLLM_GPTOSS_OLD`, `VKLLM_GPTOSS_NEW` | `gptoss_compat` test: the two gpt-oss conversions to compare. |
 | `VKLLM_TEMPLATE_DIR=<dir>` | `templates` test: directory of Ollama `*.template` files. |
@@ -446,14 +457,16 @@ Per device, in allocation order:
   have no KV cache but a fixed-size f32 state instead (`(d_conv − 1) ×
   (d_inner + 2 × n_group × d_state)` convolution inputs plus `d_inner ×
   d_state` scan values: 4.3 MB per block for nemotron-3-nano:4b, whatever
-  the context), and its FFN blocks have neither. Qwen 4's Gated DeltaNet
-  layers likewise keep a fixed f32 state (`(d_conv − 1) × (2 × key_dim +
-  value_dim)` convolution inputs plus `n_v_head × head_dim²`: 2.2 MB per
-  layer for qwen4:35b-a3b), its full-attention layers add the pooled QSA
+  the context), and its FFN blocks have neither. The Gated DeltaNet layers of
+  Qwen 3.5, 3.6 and 4 likewise keep a fixed f32 state (`(d_conv − 1) × (2 ×
+  key_dim + value_dim)` convolution inputs plus `n_v_head × head_dim²`: 2.2
+  MB per layer for qwen3.6:35b and qwen4:35b-a3b, 3.3 MB for qwen3.6:27b),
+  and only their full-attention layers (one in four) have a KV cache. Qwen
+  4's full-attention layers add the pooled QSA
   keys (`(n_ctx / 4 + 1) × 128` f32, 0.5 KB per 4 positions) to their KV
   cache, and its Engram layer keeps 9 positions of convolution history
   (0.3 MB); see
-  [recurrent state](#recurrent-state-nemotron-h-qwen-4). With a
+  [recurrent state](#recurrent-state-nemotron-h-qwen-35-36-and-4). With a
   [multi-token prediction head](#multi-token-prediction-nemotron-35) loaded,
   each Mamba2 block also keeps 4 snapshots of that state, and the head has a
   KV cache of its own. Falls back to system memory
@@ -471,7 +484,11 @@ Per device, in allocation order:
   scratch: the in-projection (z, x, B, C and time steps), the convolution
   output and the scan output per token; a multi-token prediction head adds
   `n_batch` rows of hidden states, embeddings and its concatenated input, and
-  logits for 5 rows. Qwen 4's hidden state is 4 streams wide, so its `x`
+  logits for 5 rows. Qwen 3.5 and 3.6 add per token the linear attention's
+  projections (q, k, v and z), convolution output, beta/alpha and
+  recurrence output, the full attention's query/gate projection, and for
+  `qwen35moe` the shared expert's output and gate logit. Qwen 4's hidden
+  state is 4 streams wide, so its `x`
   and hand-off buffers are 4× the usual size, and it adds per token the
   stream mixers' normed streams and gates, the linear attention's
   projections, convolution output and recurrence output, the query/gate
@@ -586,14 +603,16 @@ The ring has two consequences:
   and generation, including the context shift, starts again from there);
 * snapshots (below) are off for these models.
 
-## Recurrent state (Nemotron-H, Qwen 4)
+## Recurrent state (Nemotron-H, Qwen 3.5, 3.6 and 4)
 
 Nemotron-H's Mamba2 blocks carry a state from token to token instead of a KV
 cache: the last `d_conv − 1` inputs of the causal convolution and the scan's
-`d_state` values per inner dimension. Qwen 4's Gated DeltaNet layers do the
-same (the convolution's last inputs and a `head_dim × head_dim` matrix per
-value head), and so do its Engram convolution history and the pooled QSA
-block keys (see [Qwen 4](#qwen-4-hyper-connections-gated-deltanet-qsa-engram)).
+`d_state` values per inner dimension. The Gated DeltaNet layers of Qwen 3.5,
+3.6 and 4 do the same (the convolution's last inputs and a `head_dim ×
+head_dim` matrix per value head, see
+[Qwen 3.5 and 3.6](#qwen-35-and-36-gated-deltanet-hybrid)), and so do Qwen
+4's Engram convolution history and pooled QSA block keys (see
+[Qwen 4](#qwen-4-hyper-connections-gated-deltanet-qsa-engram)).
 It has the same size at any context
 length (the pooled keys excepted), but it only moves forward:
 
@@ -603,8 +622,9 @@ length (the pooled keys excepted), but it only moves forward:
   shift) recomputes from position 0 (`Model::truncate` returns 0). Chat turns
   usually diverge where the template drops the earlier turn's reasoning, so
   each turn re-reads the conversation, as with llama.cpp. The one exception
-  is speculative decoding with a
-  [multi-token prediction head](#multi-token-prediction-nemotron-35): its
+  is speculative decoding with a multi-token prediction head
+  ([Nemotron 3.5](#multi-token-prediction-nemotron-35),
+  [Qwen 3.5 and 3.6](#multi-token-prediction-qwen-35-and-36)): its
   verification batches save the state after each row, so rejected drafts
   can be taken back (`Model::uncache`);
 * snapshots (below) are off;
@@ -629,8 +649,10 @@ tag and follow-up requests):
   used goes; each lives in VRAM, else system memory, else isn't kept;
 * models with [ring caches](#ring-kv-caches-gemma-3-and-4) (Gemma 3 and 4)
   keep no snapshots and reuse a prefix only within the ring's reach; models
-  with a [recurrent state](#recurrent-state-nemotron-h-qwen-4) (Nemotron-H, Qwen 4) keep no
+  with a [recurrent state](#recurrent-state-nemotron-h-qwen-35-36-and-4) (Nemotron-H, Qwen 3.5, 3.6 and 4) keep no
   snapshots and reuse a prefix only when the prompt continues the whole cache;
+* with [Qwen 3.5 and 3.6](#qwen-35-and-36-with-images), a prefix counts past
+  an image only if the request has the same image in the same place;
 * with [Llama 3.2 Vision](#llama-32-vision), a prefix counts past the image
   token only if it was computed with the request's image (or, for a request
   without one, the image the cross-attention caches hold); snapshots remember
@@ -859,8 +881,120 @@ heads is attention, an FFN width is an FFN.
   as written, untrimmed); `think: "medium"` appends `\n\n{reasoning effort:
   efficient}` to the last user message; and an earlier assistant turn's
   reasoning is written `<think>\n{reasoning}</think>{content}`.
-* See [recurrent state](#recurrent-state-nemotron-h-qwen-4) for what the Mamba2
+* See [recurrent state](#recurrent-state-nemotron-h-qwen-35-36-and-4) for what the Mamba2
   state means for prompt caching.
+
+### Qwen 3.5 and 3.6 (Gated DeltaNet hybrid)
+
+Architectures `qwen35` (dense: qwen3.5:0.8b to 27b, qwen3.6:27b) and
+`qwen35moe` (mixture of experts: qwen3.5:35b, qwen3.6:35b), the
+models of Ollama's `qwen3.5` and `qwen3.6` tags, written following
+llama.cpp's `src/models/qwen35.cpp` and `qwen35moe.cpp` and checked against
+Transformers' `qwen3_5` and `qwen3_5_moe` modelling code
+(`engine/src/model/qwen35.rs`, with the token mixers it shares with Qwen 4
+in `model/gdn.rs` and `model/gated_attn.rs`). Images go through the vision
+projector Ollama keeps beside the model (see
+[Qwen 3.5 and 3.6 with images](#qwen-35-and-36-with-images)), and the
+multi-token prediction block of qwen3.6:27b and 35b can draft tokens (see
+[multi-token prediction](#multi-token-prediction-qwen-35-and-36)). The
+small tags' bundled draft model is not used.
+
+* **Layers**: a pre-norm residual stack. Each layer RMS-norms its input
+  (`attn_norm`), adds its token mixer's output to the residual, RMS-norms
+  the sum (`post_attention_norm`) and adds its feed-forward output. The
+  norm weights already hold `1 + w` in the GGUF; the gated norm's
+  (`ssm_norm`) is used as it is. The last norm and the vocabulary
+  projection are the usual `output_norm` and `output`.
+* **Gated DeltaNet** (3 layers of 4: layer `l` unless `(l + 1) %
+  full_attention_interval == 0`): the same kernels as
+  [Qwen 4's](#qwen-4-hyper-connections-gated-deltanet-qsa-engram) (`attn_qkv`
+  and `attn_gate`, or merged `attn_qkv_gate`; `ssm_beta` and `ssm_alpha`,
+  or merged `ssm_beta_alpha`; `ssm_conv`, `gdn_prep`, `gdn_scan`), except
+  that `gdn_norm` gates each normed head by `silu(z)` instead of
+  `sigmoid(z)` (its `silu` parameter), as `Qwen3_5RMSNormGated` does. The
+  shapes come from `ssm.conv_kernel` (4), `ssm.group_count` (query/key
+  heads, 16), `ssm.time_step_rank` (value heads: 32 in qwen3.6:35b, 48 in
+  qwen3.6:27b), `ssm.state_size` (head width, 128) and `ssm.inner_size`
+  (the value width, checked). Value head h reads query/key head `h mod
+  n_k`, as llama.cpp's converter lays them out. `ssm_out` adds the output
+  to the residual directly (an accumulating matmul).
+* **Gated attention** (every 4th layer), shared with Qwen 4 (without QSA):
+  `attn_q` gives each head its query and an output gate, q and k get
+  per-head RMS norms and NeoX rotary embedding on their first 64 of 256
+  values (`rope.dimension_count`; the interleaved M-RoPE sections reduce to
+  that for text, and [images](#qwen-35-and-36-with-images) give the tokens
+  after them positions of their own), attention runs with the usual flash prefill, flash
+  decode or chunked scores, and the output is multiplied by the sigmoid of
+  the gate (`attn_gate`) before `attn_output` adds it to the residual.
+* **Feed-forward**: `qwen35` has a SwiGLU MLP. `qwen35moe` routes each
+  token to 8 of 256 SwiGLU experts (softmax over all experts, the best 8
+  renormalised, as llama.cpp always does for this architecture; separate
+  `ffn_gate_exps` and `ffn_up_exps`, or a fused `ffn_gate_up_exps`) and
+  adds a SwiGLU shared expert (`ffn_*_shexp`, `expert_shared_feed_forward_length`
+  wide) whose output `shexp_add` scales per token by
+  `sigmoid(ffn_gate_inp_shexp · x)` while adding it to the residual.
+* The tokenizer is Qwen's 248K vocabulary with the `qwen35` pre-tokenizer
+  (letters with their combining marks). Generation stops at `<|im_end|>`
+  or `<|endoftext|>` (`tokenizer.ggml.eos_token_ids`).
+* Ollama renders the prompt in code: the tags name the `qwen3.5` renderer
+  and parser (the qwen3.5 tags also carry a bare `{{ .Prompt }}` template,
+  the qwen3.6 ones none). vkllm ports the renderer
+  (`engine/src/prompt/qwen35.rs`) and uses it for those tags and for any
+  `qwen35`/`qwen35moe` GGUF without a usable Go template (the GGUF's own
+  Jinja template is not used, as in Ollama). With tools, the first turn is
+  a system turn listing them (one Go-`json.Marshal`-style object per line,
+  `<`, `>` and `&` escaped) with Qwen3-Coder XML tool-call instructions,
+  followed by the leading system message; then one ChatML turn per
+  message, content trimmed. Assistant turns after the last real user query
+  carry `<think>\n{reasoning}\n</think>\n\n` before their content while
+  thinking is on (earlier ones drop their reasoning), tool calls follow as
+  `<tool_call>` XML, and consecutive tool results share one `user` turn of
+  `<tool_response>` blocks. The prompt ends
+  `<|im_start|>assistant\n<think>\n`, or with an empty closed think block
+  for `think: false`; thinking is on by default. `<think>`, `<tool_call>`
+  and their closing tags are ordinary (user-defined) tokens in this
+  vocabulary, so the output is parsed as plain text: reasoning split at
+  `</think>`, tool calls parsed as for Nemotron-H and Qwen 4. The server
+  reports `tools` and `thinking` for the `qwen3.5` parser. A message's
+  images become Ollama's `[img-N]` tags (see
+  [images](#qwen-35-and-36-with-images)). Differences from Ollama:
+  `developer` messages count as `system` ones, and tool-call arguments are
+  listed in key order.
+* The tags' parameters (`temperature` 1, `top_k` 20, `top_p` 0.95,
+  `presence_penalty` 1.5) apply as for any model; with `--temperature 0`
+  the presence penalty still applies, so a CLI run is not plain greedy.
+* **Accuracy**: the kernels match CPU math on random data
+  (`engine/tests/qwen4_kernels.rs`, including the SiLU-gated norm and
+  `shexp_add`). On a 22-token and a 3344-token prompt (`engine/tests/qwen35.rs`
+  against llama.cpp's CPU run on the same Ollama blobs), every model picks
+  llama.cpp's best token, with logits at most 1.9 apart over a range of
+  about 39 (mean 0.13 to 0.28) for qwen3.6:35b, 1.5 over 35 (mean 0.17 to
+  0.21) for qwen3.6:27b and 1.1 over 38 (mean 0.13) for qwen3.5:0.8b.
+  Batches of 16 and single tokens agree with one batch within 0.0011. The
+  32-token greedy continuations equal llama.cpp's on both prompts for
+  qwen3.6:35b and on the long one for qwen3.6:27b. The others part at a
+  near-tie, where llama.cpp's two best tokens are within 0.06 (qwen3.5:0.8b,
+  long prompt, after 4 tokens) or 0.017 (qwen3.6:27b, short prompt, after
+  8 tokens) of each other; `VKLLM_TEST_GREEDY_MIN` lets the test accept
+  that.
+* **Speed** (Tesla P40s, `vkllm bench <model> --gpu 1,2`, which never
+  drafts; in brackets without the
+  [multi-token prediction head](#multi-token-prediction-qwen-35-and-36),
+  `VKLLM_DRAFT=0`, which the 0.8b doesn't have. The 27b and the 0.8b fit on
+  one card, where vkllm's placement keeps them, but the 27b's head and
+  state snapshots spread it over both, which pipelines its prompts):
+
+  | Model | Prompt (pp512) | Generation (tg128) | Load |
+  |---|---|---|---|
+  | qwen3.6:35b (`qwen35moe`, Q4_K_M) | 619 (632) tok/s | 38.4 (39.4) tok/s | 36 s |
+  | qwen3.6:27b (`qwen35`, Q4_K_M) | 237 (187) tok/s | 9.8 (10.0) tok/s | 27 s |
+  | qwen3.5:0.8b (`qwen35`, Q8_0) | 3267 tok/s | 139.6 tok/s | 4 s |
+
+  Generation with drafting, as `run` and `serve` do by default: about 54
+  tok/s (35b) and 15 tok/s (27b) on greedy code, 43 and 9.8 on sampled
+  prose (see the measurements there).
+* See [recurrent state](#recurrent-state-nemotron-h-qwen-35-36-and-4) for what the
+  recurrent layers mean for prompt caching.
 
 ### Qwen 4 (hyper-connections, Gated DeltaNet, QSA, Engram)
 
@@ -957,7 +1091,7 @@ Text only: the image encoder and the multi-token prediction block
 * **Speed** (2× Tesla P40, `vkllm bench qwen4:35b-a3b --gpu 1,2`, layers
   0..20 and 20..40): 565 tokens/s prompt processing (pp512) and 32.8
   tokens/s generation (tg128); loading takes about 45 s.
-* See [recurrent state](#recurrent-state-nemotron-h-qwen-4) for what the
+* See [recurrent state](#recurrent-state-nemotron-h-qwen-35-36-and-4) for what the
   recurrent layers mean for prompt caching.
 
 ### Llama 3.2 Vision
@@ -1013,6 +1147,92 @@ Ollama's file holds both, beside each other.
   message with two images, or a prompt with two image tokens, is refused.
   `/api/generate` takes `images` the same way (the tag goes before the
   prompt). `/api/show` and loaded models report the `vision` capability.
+
+### Qwen 3.5 and 3.6 with images
+
+Ollama's `qwen3.5` and `qwen3.6` tags carry a vision projector beside the
+model: a layer of type `application/vnd.ollama.image.projector`, a GGUF of
+architecture `clip` with `clip.projector_type` `qwen3vl_merger` (Qwen3-VL's
+vision transformer and patch merger). `run` and `serve` load it with the
+model unless `VKLLM_VISION=0` (`LoadOptions::projector`); a `qwen35` or
+`qwen35moe` model loaded without one (a bare GGUF path, a tag without the
+layer, or `VKLLM_VISION=0`) refuses requests with images, and `/api/show`
+reports the `vision` capability only when the projector is there. The code
+is in `engine/src/qwen_vision.rs` (the encoder) and
+`engine/src/model/qwen_images.rs` (where images sit in the prompt), after
+llama.cpp's `tools/mtmd/models/qwen3vl.cpp`, `mtmd-image.cpp` and
+`mtmd.cpp` and Transformers' `Qwen3_5VisionModel`.
+
+* **Preprocessing** (llama.cpp's `mtmd-image.cpp`, after Transformers'
+  `smart_resize`): the image (PNG, JPEG or WebP; transparency dropped, as
+  llama.cpp's decoders do) is resized without padding to sides that are
+  multiples of 32, near its own size and aspect ratio, with between 8 and
+  4096 merged tokens of 32×32 pixels (`clip.vision.image_min_pixels` and
+  `image_max_pixels` in pixels change those). A bigger image is shrunk to
+  fit, so one image takes at most 4096 tokens of context (a 500×375 photo
+  becomes 512×384, 16×12 = 192 tokens). The resize is Pillow's bicubic
+  filter, as llama.cpp ports it. Pixels are normalised with mean and
+  deviation 0.5 and cut into 16×16 patches.
+* **Encoder** (27 layers 1152 wide in qwen3.6:27b and 35b, 12 layers 768
+  wide in qwen3.5:0.8b): each patch through the patch embedding (the file
+  splits its kernel over Qwen-VL's two video frames, which a still image
+  sums), plus the learned 48×48 position embedding resized to the patch
+  grid; then pre-norm layers with attention over all of the image's patches
+  (a 2-D rotary embedding by patch row and column) and a tanh-GELU MLP. The
+  merger LayerNorms the states, puts each 2×2 window's four side by side and
+  maps them through an exact-GELU MLP to the text model's width: one
+  embedding per merged token. Projectors with deepstack layers (Qwen3-VL's
+  own models) are refused.
+* **Prompts**: Ollama's renderer writes each image as a tag, `[img-N]`,
+  numbering the conversation's images from 0: each `[img]` in a message's
+  text takes the next number, and images left over go before the text,
+  followed by a space. vkllm replaces the first `[img-N]` of each image with
+  `<|vision_start|>`, one placeholder per merged token and
+  `<|vision_end|>`; where a placeholder goes into the model, its row of the
+  image's embeddings takes the place of a token embedding. A message may
+  carry any number of images, and so may a conversation; an image without
+  its tag in the rendered prompt (a request's own `template`, or `raw`) is
+  an error. `/api/chat` takes each message's `images`, `/api/generate` its
+  `images`, `/v1/chat/completions` `image_url` parts with `data:` URLs, and
+  `vkllm run` one `--image`, sent with the first message.
+* **Positions** (multi-axis rotary positions, M-RoPE): a text token has the
+  same position on every axis. An image starting at position p gives its
+  token i of a grid nx tokens wide the positions (p, p + i / nx, p + i mod
+  nx) on the time, height and width axes (the `rope.dimension_sections` 11,
+  11 and 10 of the 32 rotated pairs, interleaved), and the text after it
+  goes on at p + max(nx, ny), not p + nx · ny. So past an image a token's
+  position is no longer its cache slot: the gated-attention layers of every
+  batch that holds or follows an image run `qk_rope_store_mrope`, which
+  reads each token's positions from a buffer (other batches run the usual
+  kernel). The cache, the causal mask and the Gated DeltaNet layers go by
+  slot, as in llama.cpp.
+* **Caching**: images are told apart by a hash of their bytes, and an
+  image's embeddings are kept while requests keep sending it, so the images
+  of a chat, sent again with every turn, are encoded once. The prompt cache
+  is reused as for any [recurrent model](#recurrent-state-nemotron-h-qwen-35-36-and-4)
+  (only a prompt that continues the whole cache). A prompt whose images
+  don't fit the context is an error, since cutting it would split an image,
+  and generation stops (`length`) when it fills a context holding an image
+  instead of shifting it, as llama.cpp's server does.
+* **Memory and speed**: the encoder runs on the device with the output
+  matrix, its weights in the projector's 16-bit format (about 0.9 GB for
+  qwen3.6:27b and 35b, 0.2 GB for qwen3.5:0.8b) plus the activations of the
+  largest image, counted when layers are placed. A 500×375 photo takes 61 ms
+  in the encoder on a Tesla P40. `VKLLM_VERBOSE` prints each image's token
+  grid and encoder time.
+* **Accuracy** (`engine/tests/qwen35_vision.rs`, against llama.cpp's `mtmd`
+  run on the CPU with the projector converted to F32: with BF16 weights its
+  CPU backend rounds activations to BF16, which alone moves its embeddings by
+  about 1%): the embeddings of a 500×375 picture (16×12 tokens) are within
+  0.72% (worst row) and 0.11% (mean) of llama.cpp's for qwen3.6:35b and 0.29%
+  and 0.05% for qwen3.6:27b. After a chat prompt holding the picture,
+  every model picks llama.cpp's best token, with logits at most 1.26 apart
+  over a range of 31.7 (mean 0.16) for qwen3.6:35b and 2.66 over 34.0
+  (mean 0.23) for qwen3.6:27b, and the 24-token greedy descriptions equal
+  llama.cpp's for qwen3.6:35b and qwen3.5:0.8b. qwen3.6:27b's follows
+  llama.cpp's for 10 tokens, then writes " moons" where llama.cpp writes
+  " the": three tokens lie within 0.17 of each other there (20.97, 20.85,
+  20.80), well inside the two runs' rounding.
 
 ### Q4_K and Q6_K layouts
 
@@ -1079,7 +1299,9 @@ in `engine/src/model/draft.rs`, after llama.cpp's `gemma4-assistant.cpp` and
   `Sampler::penalize_top` to the top `k` + `repeat_last_n` candidates, which
   is exact). Drafts are kept up to the first one that differs from the
   model's own pick, and that pick is kept too, so the output has exactly the
-  plain distribution (greedy output is identical). The cache is cut back past
+  plain distribution (greedy output is identical, up to rounding: see the
+  accuracy notes under [Multi-token prediction (Qwen 3.5 and
+  3.6)](#multi-token-prediction-qwen-35-and-36)). The cache is cut back past
   the rejected drafts.
 * It's off for JSON output and for penalties that can raise a logit.
 * Verify batches (2 to 8 tokens) use `mul_mat_vec_mt`, a matrix-vector kernel
@@ -1146,8 +1368,9 @@ speculative decoding (code in `engine/src/model/mtp.rs`, after llama.cpp's
   accepted row at the start of the next batch; the head's pairs past that
   row are overwritten. That caps a round at 4 drafts (`MTP_MAX_DRAFT`, the
   snapshots each Mamba2 block keeps).
-* **Opt-in**: `run` and `serve` load the head only when `VKLLM_DRAFT` is 1
-  or more (`LoadOptions::nextn`, from `nextn_from_env`); otherwise the model
+* **Opt-in** (unlike [Qwen 3.5 and 3.6's](#multi-token-prediction-qwen-35-and-36)):
+  `run` and `serve` load the head only when `VKLLM_DRAFT` is 1 or more
+  (`LoadOptions::nextn`, from `nextn_from_env`); otherwise the model
   runs like nemotron-cascade-2 and the head's weights (about 1.1 GB), KV
   cache, scratch and state snapshots aren't allocated. With the head
   loaded, `VKLLM_DRAFT` sets the drafts per round (it wins over the
@@ -1187,6 +1410,113 @@ speculative decoding on gemma4:26b about 6% slower. With the head loaded,
 `bench` (which never drafts) gave pp2000 830 instead of 907 tok/s and
 tg128 45.9 instead of 47.7: the head's catch-up runs one more attention
 and expert block over every token.
+
+### Multi-token prediction (Qwen 3.5 and 3.6)
+
+qwen3.6:27b and qwen3.6:35b store one multi-token prediction ("NextN")
+block after their layers (`blk.64` and `blk.40`, `nextn_predict_layers` 1),
+and their Ollama parameters set `draft_num_predict` to 3 and 2. vkllm loads
+it onto the last device, beside the output matrix, and drafts with it the
+way it does with [Nemotron 3.5's head](#multi-token-prediction-nemotron-35)
+(`engine/src/model/mtp.rs`, after `graph_mtp` in llama.cpp's `qwen35.cpp`
+and `qwen35moe.cpp` and its `draft-mtp` driver in `common/speculative.cpp`):
+
+* From the trunk's final-normed hidden state `h` at position p and the
+  embedding of the token at p + 1, the head predicts the token at p + 2:
+  `x = eh_proj · [rms(embedding) · enorm ; rms(h) · hnorm]`, then a layer
+  like the trunk's full-attention ones (`qwen35::build_nextn`, shaped like
+  the last of them): `attn_norm`, gated attention with its own KV cache, q
+  and k norms and the trunk's rotary embedding, `post_attention_norm` and
+  the trunk's kind of feed-forward (the dense SwiGLU MLP for 27b, 256
+  experts and the shared expert for 35b); then `h' = rms(x) ·
+  shared_head_norm` and the trunk's output matrix. The GGUF's norm weights
+  already hold `1 + w`.
+* Each pair is rotated at the position of its token (p + 1), always
+  through the M-RoPE kernel with explicit positions (`Mtp::write_positions`),
+  so text and images take the same path: a pair whose token is an image
+  placeholder uses its row of the image's embeddings as the token
+  embedding, and the image's own positions.
+* A round drafts n tokens as for Nemotron: the first from the waiting hidden
+  state and the token just sampled, each further one from the head's own
+  `h'` and its previous draft, at the next position, one row per step.
+  (When llama.cpp's head outputs only some rows of a batch, it hands back
+  the batch's first hidden states rather than those rows', so a reference
+  built on its API must run the first draft step on its own too, as its
+  `draft-mtp` driver does.)
+* The Gated DeltaNet layers' states only move forward, so a verification
+  batch saves each layer's convolution window and `head_dim × head_dim`
+  state per value head after every row but the last (`ssm_conv_snap` and
+  `gdn_scan_snap`, variants compiled from the same shaders with their
+  `//!if snap` blocks; other batches run the plain kernels). Rejected drafts
+  are taken back by restoring the states after the last accepted row at
+  the start of the next batch; the head's pairs past that row are
+  overwritten. At most 4 drafts per round (`MTP_MAX_DRAFT`).
+* **On by default**: `run` and `serve` load the head unless `VKLLM_DRAFT`
+  is `0` (`LoadOptions::nextn`: `Nextn::Auto`, from `nextn_from_env`).
+  Drafts per round: `VKLLM_DRAFT`, else the request's `draft_num_predict`
+  (the tags' parameters: 3 for 27b, 2 for 35b, at every temperature), else
+  3 at temperature ≤ 0.5 and none above. Drafting is off for JSON output
+  and for penalties that can raise a logit, as with Gemma 4; the tags'
+  `presence_penalty` 1.5 only lowers logits, so they draft.
+* Memory on the last device: the head's weights (0.29 GB for 27b, 0.55 GB
+  for 35b) count with the output weights when layers are placed; its KV
+  cache takes 4 KiB (27b) or 2 KiB (35b) per position. Every device keeps 4
+  snapshots of its Gated DeltaNet layers' states: about 600 MiB in all for
+  27b (48 layers of 3.1 MiB) and 250 MiB for 35b (30 layers of 2.1 MiB).
+  That's enough to move qwen3.6:27b from one Tesla P40 to two (below).
+* **Accuracy** (`engine/tests/qwen35_mtp.rs`, against llama.cpp's head on
+  the CPU, after a 56-token chat prompt): the trunk's next token and the
+  head's three greedy drafts equal llama.cpp's for both models, with the
+  head's logits at most 1.3 apart over a range of 33 (mean 0.20) for 35b
+  and 0.6 over 31 (mean 0.09) for 27b. Greedy generation gives the same 64
+  tokens with 1, 2 and 4 drafts as without. With a wrong draft at every
+  place in turn, the drafts after the rollbacks equal a fresh run's, with
+  logits within 0.0008 for 27b and 0.33 over 38 for 35b (whose experts
+  round differently in batches of 2 to 5 rows than in one of 16). The
+  vision test also drafts after an image and must give the same greedy
+  text. "Without" means a run that takes the prompt the way drafting does:
+  all but its last token in one batch, then the last token alone, whose row
+  seeds the head. A plain run takes the whole prompt in one batch, and the
+  8-bit matmuls round that last row differently from a single token's float
+  path; that alone can flip a near-tie later on (after the picture, 35b's
+  plain run picked " highlight" over " visually" 25 tokens in, 25.85 against
+  25.80, and the drafting run the other). Verification batches (2 to 5 rows) and
+  single tokens agree within 0.0001, so with the same prompt split drafting
+  repeats the plain run token for token.
+
+Why it's on by default: measured on two Tesla P40s, 256 tokens without
+thinking, the mean of 2 runs (runs of the same setting differ by up to 0.6
+tok/s, sampled ones by up to 3 tok/s, since a different text is accepted
+differently). Code: a Python function at temperature 0 (greedy, but with
+the tags' presence penalty) and at the tags' own temperature 1 (top_k 20,
+top_p 0.95; one run each for the 35b); prose: an essay at temperature 1.
+Bold: the tags' default.
+
+| `VKLLM_DRAFT` | 35b code, temp 0 | code, temp 1 | prose, temp 1 | 27b code, temp 0 | code, temp 1 | prose, temp 1 |
+|---|---|---|---|---|---|---|
+| 0 (no head) | 39.5 tok/s | 39.3 | 39.5 | 10.1 tok/s | 10.0 | 10.1 |
+| 1 | 47.8 (92%) | 47.7 (91%) | 42.7 (72%) | 11.7 (95%) | 11.4 (89%) | 10.3 (72%) |
+| 2 | **54.2** (87%) | **51.4** (81%) | **42.9** (59%) | 13.3 (88%) | 13.3 (86%) | 10.3 (57%) |
+| 3 | 59.6 (88%) | | 39.8 (49%) | **14.9** (89%) | **12.8** (71%) | **9.8** (48%) |
+| 4 | 53.9 (72%) | | 34.3 (37%) | 14.2 (77%) | | 9.0 (40%) |
+
+(Percentages: drafts accepted. Rows 4 are one run.) On the 35b one token
+takes about 25 ms, while drafting 2 tokens takes 6 ms and verifying them
+(3 rows) 44 ms, because the rows of a verification batch read the
+attention, Gated DeltaNet and shared-expert weights once (only the 8
+routed experts are each row's own): 2 accepted drafts give 3 tokens in
+50 ms. The dense 27b gains
+less: one token takes 99 ms, a 2-row verification 159 ms and a 4-row one
+223 ms, since the few-token matrix kernel (`mul_mat_vec_mt`) costs on a
+P40 about 1.6 times a single token's time for 2 tokens of Q4_K weights
+(its inputs, read once per row, not its weights, seem to be the limit).
+On sampled prose the 27b's default 3 drafts lose 3%, where 1 or 2 drafts
+gain 2%. With the head loaded but nothing drafted (JSON
+output, or `bench`), the 35b's pp512 is 619 instead of 632 tok/s and tg128
+38.4 instead of 39.4: the head's catch-up runs one more attention and
+feed-forward block over every token. The 27b moves from one P40 to two
+(above): pp512 237 instead of 187 (pipelined prompts), tg128 9.8 instead
+of 10.0.
 
 ### Sampling on the GPU
 

@@ -29,13 +29,15 @@ const PLAIN: &[&str] = &[
     "group_norm_apply", "conv2d", "softmax_rows", "flash_prefill", "qk_rope_store", "flash_decode",
     "flash_decode_merge", "quantize_q8", "glu_fused", "moe_wscale", "ssm_conv", "ssm_scan", "ssm_scan_r4", "ssm_norm", "moe_sort",
     "moe_route_sigmoid", "nextn_concat", "layer_norm", "hc_norm", "hc_split", "hc_pre", "hc_post", "attn_gate", "gdn_prep",
-    "gdn_scan", "gdn_norm", "ple_gate", "ple_conv", "qsa_pool", "qsa_score", "qsa_select", "qsa_mask",
+    "gdn_scan", "gdn_norm", "ple_gate", "ple_conv", "qsa_pool", "qsa_score", "qsa_select", "qsa_mask", "shexp_add",
 ];
 
 /// Flags for `//!if <flag>` … `//!endif` blocks: a plain shader that has
 /// such a block is also compiled as `<name>_<flag>` with the block kept
-/// (`snap`: Mamba2 kernels that save state snapshots for speculative decoding).
-const FLAGS: &[&str] = &["snap"];
+/// (`snap`: Mamba2 kernels that save state snapshots for speculative decoding;
+/// `mrope`: `qk_rope_store` with per-token M-RoPE positions, for Qwen 3.5/3.6
+/// prompts with images).
+const FLAGS: &[&str] = &["snap", "mrope"];
 
 /// Keeps the lines between `//!if <f>` and `//!endif` only when `f` is
 /// `flag` (blocks don't nest), and drops the marker lines.
@@ -153,12 +155,19 @@ fn main() {
             compile("flash_prefill_d256", &wide, &out_dir);
             names.push("flash_prefill_d256".to_string());
         }
-        // Vision encoders' 80-wide heads (Llama 3.2 Vision): `flash_attn_d80`.
+        // Vision encoders' other head widths: 80 (Llama 3.2 Vision,
+        // `flash_attn_d80`), 64 and 72 (Qwen 3.5/3.6's, `flash_attn_d64` and
+        // `flash_attn_d72`; 72 is no multiple of 16, so it takes the
+        // `ragged` lines, which keep the last output dimensions in bounds).
         if *shader == "flash_attn" {
-            let d80 = src.replace("const D: u32 = 128u;", "const D: u32 = 80u;").replace("const DC: u32 = 32u;", "const DC: u32 = 16u;");
-            assert!(d80.contains("const D: u32 = 80u;") && d80.contains("const DC: u32 = 16u;"), "flash_attn: head size constants not found");
-            compile("flash_attn_d80", &d80, &out_dir);
-            names.push("flash_attn_d80".to_string());
+            for (d, dc, ragged) in [(80, 16, false), (64, 32, false), (72, 8, true)] {
+                let base = if ragged { select(&full, Some("ragged")) } else { src.clone() };
+                let v = base.replace("const D: u32 = 128u;", &format!("const D: u32 = {d}u;")).replace("const DC: u32 = 32u;", &format!("const DC: u32 = {dc}u;"));
+                assert!(v.contains(&format!("const D: u32 = {d}u;")) && v.contains(&format!("const DC: u32 = {dc}u;")), "flash_attn: head size constants not found");
+                let name = format!("flash_attn_d{d}");
+                compile(&name, &v, &out_dir);
+                names.push(name);
+            }
         }
         // Attention variants with 4 query heads per workgroup (heads up to 512 wide): `{shader}_rep4`.
         if src.contains("const REP: u32 = 8u;") {

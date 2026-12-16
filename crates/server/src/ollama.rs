@@ -126,6 +126,18 @@ fn format_params(map: &Map<String, Value>) -> String {
     out
 }
 
+/// Whether `f`, a Qwen 3.5/3.6 model, has a vision projector in the store
+/// that vkllm loads with it (so it takes images), unless `VKLLM_VISION=0`.
+fn qwen_projector(f: &gguf::GgufFile, local: &registry::LocalModel, store: &registry::Store) -> Result<bool, ApiError> {
+    if std::env::var("VKLLM_VISION").as_deref() == Ok("0") || !matches!(f.architecture(), Some("qwen35" | "qwen35moe")) {
+        return Ok(false);
+    }
+    Ok(match local.projector_path(store)? {
+        Some(p) => gguf::GgufFile::open(&p).is_ok_and(|g| engine::qwen_vision::is_projector(&g)),
+        None => false,
+    })
+}
+
 pub fn show(srv: &Server, req: &Value) -> Result<Value, ApiError> {
     let model = model_field(req)?;
     let verbose = req.get("verbose").and_then(Value::as_bool).unwrap_or(false);
@@ -157,7 +169,7 @@ pub fn show(srv: &Server, req: &Value) -> Result<Value, ApiError> {
     let license = local.license(&srv.store)?;
     let tok = engine::tokenizer::Tokenizer::from_gguf(&f).ok();
     let mut caps = capabilities(jinja, template.as_deref(), tok.as_ref(), local.config(&srv.store).parser.as_deref());
-    if engine::vision::has_encoder(&f) {
+    if engine::vision::has_encoder(&f) || qwen_projector(&f, &local, &srv.store)? {
         caps.push("vision");
     }
     let mut modelfile = format!(

@@ -172,12 +172,24 @@ push_struct!(
     /// to `cap * tanh(x / cap)`.
     ScaleParams { n: u32, s: f32, cap: f32 });
 push_struct!(
+    /// `shexp_add`: adds a shared expert's output (`n_tok` rows of `n`) to
+    /// the residual, gated per token by the sigmoid of `G[t * g_stride + g_off]`.
+    ShexpAddParams { n_tok: u32, n: u32, g_stride: u32, g_off: u32 });
+push_struct!(
     /// `qk_rope_store`: optional Q/K RMS norms (`norm`, `eps`), RoPE (as
     /// [`RopeParams`]), an optional weightless RMS norm of the values
     /// (`vnorm`) and the K/V cache write (position p in slot p % `ctx`), for `n_tok` tokens.
     QkRopeParams {
     n_tok: u32, n_head: u32, n_kv: u32, head_dim: u32, n_rot: u32, pos0: u32, mode: u32, mscale: f32, ctx: u32, norm: u32, eps: f32,
     vnorm: u32,
+});
+push_struct!(
+    /// `qk_rope_store_mrope`: [`QkRopeParams`], then the M-RoPE sections (in
+    /// rotated pairs) under which each pair takes one of a token's four
+    /// positions (Qwen3-VL's interleaved layout; see qk_rope_store.wgsl).
+    QkRopeMropeParams {
+    n_tok: u32, n_head: u32, n_kv: u32, head_dim: u32, n_rot: u32, pos0: u32, mode: u32, mscale: f32, ctx: u32, norm: u32, eps: f32,
+    vnorm: u32, sec0: u32, sec1: u32, sec2: u32, sec3: u32,
 });
 push_struct!(
     /// `quantize_q8`: `blocks` blocks of 32 floats.
@@ -238,12 +250,15 @@ push_struct!(
     GdnPrepParams { n_tok: u32, n_k: u32, hd: u32, x_stride: u32, n_v: u32, eps: f32 });
 push_struct!(
     /// `gdn_scan`: the Gated DeltaNet recurrence of `n_v` value heads (query
-    /// and key head `h % n_k`) of `hd`, output scaled by `scale`.
-    GdnScanParams { n_tok: u32, n_v: u32, n_k: u32, hd: u32, x_stride: u32, scale: f32 });
+    /// and key head `h % n_k`) of `hd`, output scaled by `scale`;
+    /// `gdn_scan_snap` also saves the state after each of the first `snap`
+    /// tokens (ignored by `gdn_scan`).
+    GdnScanParams { n_tok: u32, n_v: u32, n_k: u32, hd: u32, x_stride: u32, scale: f32, snap: u32 });
 push_struct!(
     /// `gdn_norm`: RMS norm per head of `hd` times weight, gated by
-    /// `sigmoid(Z[t * z_stride + z_off + ..])`.
-    GdnNormParams { n_tok: u32, n_head: u32, hd: u32, z_stride: u32, z_off: u32, eps: f32 });
+    /// `sigmoid(z)`, or with `silu` (1) by `silu(z)`, of
+    /// `z = Z[t * z_stride + z_off + ..]`.
+    GdnNormParams { n_tok: u32, n_head: u32, hd: u32, z_stride: u32, z_off: u32, eps: f32, silu: u32 });
 push_struct!(
     /// `ple_gate`: Qwen 4's Engram gate over `hc` streams of `n`.
     PleGateParams { n_tok: u32, n: u32, hc: u32, eps: f32 });
@@ -372,7 +387,10 @@ pub struct Kernels {
     pub moe_wscale: Kernel,
     /// Nemotron-H's sigmoid routing with a selection bias.
     pub moe_route_sigmoid: Kernel,
+    /// Qwen 3.5/3.6's sigmoid-gated shared expert, added to the residual ([`ShexpAddParams`]).
+    pub shexp_add: Kernel,
     /// Mamba2's causal convolution (with bias and SiLU) and its state.
+    /// Also Gated DeltaNet's (no bias, SiLU).
     pub ssm_conv: Kernel,
     /// `ssm_conv` that also saves the state after each of the first tokens
     /// (verification batches of speculative decoding).
@@ -442,8 +460,11 @@ pub(crate) fn make(dev: &Device, name: &str, bindings: &[Access], push: usize) -
     dev.create_kernel(&KernelDesc { name, spirv: &words, bindings, push_constant_bytes: push as u32 })
 }
 
-/// The kernels only Qwen 4 (`qwen4exp`) uses, built when one of its shards
-/// loads (see `model/qwen4.rs` and the shaders of the same names).
+/// The kernels of Qwen 4 (`qwen4exp`), built when one of its shards loads
+/// (see `model/qwen4.rs` and the shaders of the same names). Qwen 3.5 and
+/// 3.6 (`model/qwen35.rs`) use the Gated DeltaNet (`gdn_*`) and gated
+/// attention (`attn_gate`) kernels among them, and `swiglu` for fused
+/// expert gate/up rows.
 pub struct Qwen4Kernels {
     /// Per-stream RMS norm of the hyper-connection streams ([`HcNormParams`]).
     pub hc_norm: Kernel,
@@ -459,7 +480,9 @@ pub struct Qwen4Kernels {
     pub gdn_prep: Kernel,
     /// The Gated DeltaNet recurrence ([`GdnScanParams`]).
     pub gdn_scan: Kernel,
-    /// Gated DeltaNet's per-head norm and `sigmoid(z)` gate ([`GdnNormParams`]).
+    /// `gdn_scan` that also saves state snapshots for speculative decoding.
+    pub gdn_scan_snap: Kernel,
+    /// Gated DeltaNet's per-head norm and `sigmoid(z)` or `silu(z)` gate ([`GdnNormParams`]).
     pub gdn_norm: Kernel,
     /// The Engram gate per stream ([`PleGateParams`]).
     pub ple_gate: Kernel,
@@ -475,6 +498,9 @@ pub struct Qwen4Kernels {
     pub qsa_mask: Kernel,
     /// SwiGLU on fused gate/up expert rows ([`SplitGluParams`]).
     pub swiglu: Kernel,
+    /// `qk_rope_store` with each token's M-RoPE positions from a buffer
+    /// ([`QkRopeMropeParams`]): Qwen 3.5/3.6 prompts with images.
+    pub qk_rope_mrope: Kernel,
 }
 
 impl Qwen4Kernels {
@@ -489,6 +515,7 @@ impl Qwen4Kernels {
             attn_gate: make(dev, "attn_gate", &[ReadWrite, Read], size_of::<AttnGateParams>())?,
             gdn_prep: make(dev, "gdn_prep", &[ReadWrite, ReadWrite, Read, Read], size_of::<GdnPrepParams>())?,
             gdn_scan: make(dev, "gdn_scan", &[Read, Read, ReadWrite, Write], size_of::<GdnScanParams>())?,
+            gdn_scan_snap: make(dev, "gdn_scan_snap", &[Read, Read, ReadWrite, Write, Write], size_of::<GdnScanParams>())?,
             gdn_norm: make(dev, "gdn_norm", &[ReadWrite, Read, Read], size_of::<GdnNormParams>())?,
             ple_gate: make(dev, "ple_gate", &[Read, Read, Read, Read, Read, Write], size_of::<PleGateParams>())?,
             ple_conv: make(dev, "ple_conv", &[Read, Read, ReadWrite, Read, ReadWrite], size_of::<PleConvParams>())?,
@@ -497,6 +524,12 @@ impl Qwen4Kernels {
             qsa_select: make(dev, "qsa_select", &[Read, Write], size_of::<QsaSelectParams>())?,
             qsa_mask: make(dev, "qsa_mask", &[ReadWrite, Read, Read], size_of::<QsaMaskParams>())?,
             swiglu: make(dev, "swiglu", &[Read, Write], size_of::<SplitGluParams>())?,
+            qk_rope_mrope: make(
+                dev,
+                "qk_rope_store_mrope",
+                &[ReadWrite, Read, Read, ReadWrite, ReadWrite, Read, Read, Read, Read],
+                size_of::<QkRopeMropeParams>(),
+            )?,
         })
     }
 }
@@ -741,6 +774,7 @@ impl Kernels {
             glu_fused: make(dev, "glu_fused", &[Write, Read], size_of::<GluFusedParams>())?,
             moe_wscale: make(dev, "moe_wscale", &[ReadWrite, Read, Read], size_of::<AddParams>())?,
             moe_route_sigmoid: make(dev, "moe_route_sigmoid", &[Read, Read, Write, Write], size_of::<SigmoidRouteParams>())?,
+            shexp_add: make(dev, "shexp_add", &[ReadWrite, Read, Read], size_of::<ShexpAddParams>())?,
             ssm_conv: make(dev, "ssm_conv", &[Read, Read, Read, ReadWrite, Write], size_of::<SsmConvParams>())?,
             ssm_conv_snap: make(dev, "ssm_conv_snap", &[Read, Read, Read, ReadWrite, Write, Write], size_of::<SsmConvParams>())?,
             ssm_scan: make(dev, "ssm_scan", &[Read, Read, Read, Read, Read, ReadWrite, Write], size_of::<SsmScanParams>())?,

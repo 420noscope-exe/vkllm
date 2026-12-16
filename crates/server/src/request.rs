@@ -78,8 +78,22 @@ fn place_image(input: &mut Input, images: &[String]) -> Result<Option<Vec<u8>>, 
     Ok(Some(bytes))
 }
 
+/// The request's images for models that place them with `[img-N]` tags
+/// (Qwen 3.5/3.6), in the order the tags number them, as Ollama sends them:
+/// every message's images in turn (`/api/chat`), or `/api/generate`'s.
+fn tagged_images(input: &Input, images: &[String]) -> Result<Vec<Vec<u8>>, ApiError> {
+    let list: Vec<&String> = match input {
+        Input::Chat { messages, .. } => messages.iter().flat_map(|m| &m.images).collect(),
+        Input::Prompt { .. } => images.iter().collect(),
+    };
+    list.into_iter()
+        .map(|b| crate::util::decode_base64(b).ok_or_else(|| ApiError::bad("invalid image: expected base64 data")))
+        .collect()
+}
+
 /// Builds prompt text for the request. Returns (text, extra leading tokens).
-fn build_prompt(l: &Loaded, input: &Input, think: Option<&Think>) -> Result<(String, Vec<u32>), ApiError> {
+/// `images` are `/api/generate`'s (base64), for templates that place them.
+fn build_prompt(l: &Loaded, input: &Input, think: Option<&Think>, images: &[String]) -> Result<(String, Vec<u32>), ApiError> {
     match input {
         Input::Chat { messages, tools } => {
             let mut msgs = messages.clone();
@@ -97,7 +111,7 @@ fn build_prompt(l: &Loaded, input: &Input, think: Option<&Think>) -> Result<(Str
             let system = system.clone().or_else(|| l.system.clone()).unwrap_or_default();
             if let Some(t) = template {
                 let f = engine::prompt::PromptFormat::new(Some(t), None, "", "").map_err(bad)?;
-                return Ok((f.generate(&system, prompt, suffix, think).map_err(bad)?, context.clone()));
+                return Ok((f.generate(&system, prompt, suffix, think, images).map_err(bad)?, context.clone()));
             }
             if !suffix.is_empty() && !l.format.supports_suffix() {
                 // No template support: use the vocabulary's fill-in-the-middle tokens.
@@ -106,7 +120,7 @@ fn build_prompt(l: &Loaded, input: &Input, think: Option<&Think>) -> Result<(Str
                 };
                 return Ok((format!("{p}{prompt}{s}{suffix}{m}"), context.clone()));
             }
-            Ok((l.format.generate(&system, prompt, suffix, think).map_err(bad)?, context.clone()))
+            Ok((l.format.generate(&system, prompt, suffix, think, images).map_err(bad)?, context.clone()))
         }
     }
 }
@@ -136,19 +150,30 @@ pub fn run(mgr: &mut Manager, mut req: GenRequest, send: &mut dyn FnMut(Event) -
     }
     let result = (|| -> Result<(), ApiError> {
         let l = mgr.current();
-        let image = place_image(&mut req.input, &req.images)?;
-        if image.is_some() && !l.model.supports_images() {
-            return Err(ApiError::bad(format!("{} does not support images", req.model)));
+        if l.model.image_tags() {
+            // Qwen 3.5/3.6: any number of images, placed by `[img-N]` tags.
+            let images = tagged_images(&req.input, &req.images)?;
+            l.model.set_images(&images.iter().map(Vec::as_slice).collect::<Vec<_>>()).map_err(bad)?;
+        } else {
+            let image = place_image(&mut req.input, &req.images)?;
+            if image.is_some() && !l.model.supports_images() {
+                return Err(ApiError::bad(format!("{} does not support images", req.model)));
+            }
+            l.model.set_image(image.as_deref()).map_err(bad)?;
         }
-        l.model.set_image(image.as_deref()).map_err(bad)?;
         let caps_think = l.capabilities.contains(&"thinking");
         if req.think.as_ref().is_some_and(Think::enabled) && !caps_think {
             return Err(ApiError::bad(format!("\"{}\" does not support thinking", req.model)));
         }
         let think = if caps_think { req.think.clone() } else { None };
-        let (text, mut tokens) = build_prompt(l, &req.input, think.as_ref())?;
+        let gen_images = if l.model.image_tags() { &req.images[..] } else { &[] };
+        let (text, mut tokens) = build_prompt(l, &req.input, think.as_ref(), gen_images)?;
         let raw = matches!(req.input, Input::Prompt { raw: true, .. });
-        let encoded = if tokens.is_empty() { engine::prompt::encode(&l.model, &text) } else { l.model.tokenizer.encode(&text, false, true) };
+        let encoded = if tokens.is_empty() || l.model.image_tags() {
+            engine::prompt::encode_prompt(&l.model, &text).map_err(bad)?
+        } else {
+            l.model.tokenizer.encode(&text, false, true)
+        };
         tokens.extend(encoded);
 
         let mut params = l.defaults.clone();

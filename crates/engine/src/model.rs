@@ -24,11 +24,17 @@ use crate::vision::{MllamaVision, PreparedImage};
 
 mod cross;
 mod draft;
+mod gated_attn;
+mod gdn;
 mod hybrid;
 mod mtp;
+mod qwen35;
 mod qwen4;
+mod qwen_images;
+
+pub use qwen_images::IMAGE_EMBD;
 pub use draft::{MAX_DRAFT, draft_reserve};
-pub use mtp::{MTP_MAX_DRAFT, nextn_from_env};
+pub use mtp::{MTP_MAX_DRAFT, Nextn, nextn_from_env};
 
 /// How to load a model.
 #[derive(Debug, Clone)]
@@ -50,18 +56,36 @@ pub struct LoadOptions {
     pub profile: bool,
     /// Bytes to leave free on the last device (for a draft model loaded after).
     pub reserve_last: u64,
-    /// Load the model's multi-token prediction head for speculative decoding,
-    /// if it has one (Nemotron 3.5 Lightning; see `model/mtp.rs`). It costs
-    /// its weights (~1.1 GB there), a small KV cache and Mamba2 state
-    /// snapshots, and keeping its cache up to date costs time on every batch.
-    /// On by default here; `run` and `serve` set it from [`nextn_from_env`]
-    /// (off unless `$VKLLM_DRAFT` asks for drafts).
-    pub nextn: bool,
+    /// Which multi-token prediction head to load for speculative decoding,
+    /// if the model has one (Nemotron 3.5 Lightning, Qwen 3.6 27b and 35b;
+    /// see `model/mtp.rs`). A head costs its weights (~1.1 GB for Nemotron,
+    /// 0.3 and 0.55 GB for Qwen 3.6 27b and 35b), a small KV cache and
+    /// snapshots of the recurrent (Mamba2 or Gated DeltaNet) states, and
+    /// keeping its cache up to date costs time on every batch.
+    /// [`Nextn::On`] by default here; `run` and `serve` set it from
+    /// [`nextn_from_env`] (Qwen 3.5/3.6's head unless `$VKLLM_DRAFT` is 0,
+    /// Nemotron's only when it asks for drafts).
+    pub nextn: Nextn,
+    /// The model's vision projector (a separate GGUF in Ollama's store, layer
+    /// `application/vnd.ollama.image.projector`): Qwen 3.5/3.6's image
+    /// encoder, loaded onto the last device so the model takes images (see
+    /// [`Model::set_images`]). Ignored for other models and projectors.
+    pub projector: Option<std::path::PathBuf>,
 }
 
 impl Default for LoadOptions {
     fn default() -> Self {
-        LoadOptions { devices: Vec::new(), split: None, n_ctx: 0, n_batch: 512, allow_host_memory: true, profile: false, reserve_last: 0, nextn: true }
+        LoadOptions {
+            devices: Vec::new(),
+            split: None,
+            n_ctx: 0,
+            n_batch: 512,
+            allow_host_memory: true,
+            profile: false,
+            reserve_last: 0,
+            nextn: Nextn::On,
+            projector: None,
+        }
     }
 }
 
@@ -107,6 +131,22 @@ impl Tensor {
     fn whole(&self) -> BufferSlice<'_> {
         self.chunks[0].buf.whole()
     }
+}
+
+/// Takes the uploaded tensor `name` out of `tensors`, if it is there.
+fn take_tensor(tensors: &mut Vec<(String, Tensor)>, name: &str) -> Option<Tensor> {
+    let i = tensors.iter().position(|(n, _)| n == name)?;
+    Some(tensors.swap_remove(i).1)
+}
+
+/// Takes the uploaded tensor `name` out of `tensors`, or fails naming it.
+fn need_tensor(tensors: &mut Vec<(String, Tensor)>, name: &str) -> Result<Tensor> {
+    take_tensor(tensors, name).with_context(|| format!("missing {name}"))
+}
+
+/// Rows of a tensor, over all its chunks.
+fn tensor_rows(t: &Tensor) -> usize {
+    t.chunks.iter().map(|c| c.rows as usize).sum()
 }
 
 struct Layer {
@@ -270,6 +310,8 @@ struct Shard {
     hybrid: Vec<hybrid::Block>,
     /// Qwen 4's layers, final mixer and kernels (then `layers` is empty).
     qwen4: Option<qwen4::Qwen4>,
+    /// Qwen 3.5/3.6's layers (`layers` is empty for them).
+    qwen35: Option<qwen35::Qwen35>,
     output_norm: Option<Tensor>,
     output: Option<Tensor>,
     act: Act,
@@ -373,6 +415,8 @@ pub struct Model {
     verify_len: usize,
     /// Llama 3.2 Vision's image encoder and image state.
     image: Option<ImageState>,
+    /// Qwen 3.5/3.6's image encoder and the images of the prompt.
+    qwen_images: Option<qwen_images::QwenImages>,
     _instance: Arc<Instance>,
 }
 
@@ -668,6 +712,21 @@ impl Model {
             hp.layers.iter_mut().filter(|a| a.window > 0).for_each(|a| a.window = w);
         }
         let tokenizer = Tokenizer::from_gguf(&gguf)?;
+        // Qwen 3.5/3.6's image encoder, if a projector for it was given.
+        let projector = match &opts.projector {
+            Some(p) if hp.arch == Arch::Qwen35 => {
+                let f = GgufFile::open(p).with_context(|| format!("opening the projector {}", p.display()))?;
+                if crate::qwen_vision::is_projector(&f) {
+                    Some(f)
+                } else {
+                    if std::env::var_os("VKLLM_VERBOSE").is_some() {
+                        eprintln!("projector {} is not a Qwen3-VL merger: images not supported", p.display());
+                    }
+                    None
+                }
+            }
+            _ => None,
+        };
 
         let n_batch = opts.n_batch.clamp(1, 4096);
 
@@ -718,11 +777,19 @@ impl Model {
         if hp.qwen4.is_some() {
             qwen4::check_shape(&hp)?;
         }
+        if hp.arch == Arch::Qwen35 {
+            qwen35::check_shape(&hp)?;
+        }
         let layer_weights: Vec<u64> = (0..hp.n_layer).map(|l| bytes_of(&layer_names(l))).collect::<Result<_>>()?;
-        // Nemotron 3.5's multi-token prediction head (on the last device),
-        // and the Mamba2 state snapshots it needs.
-        // (Qwen 4's head is not supported yet: it is left on disk.)
-        let nextn = hp.n_nextn > 0 && opts.nextn && hp.arch == Arch::NemotronH;
+        // Nemotron 3.5's or Qwen 3.5/3.6's multi-token prediction head (on
+        // the last device), and the Mamba2 or Gated DeltaNet state snapshots
+        // it needs. (Qwen 4's head is not supported yet: it is left on disk.)
+        let nextn = hp.n_nextn > 0
+            && match opts.nextn {
+                Nextn::Off => false,
+                Nextn::Auto => hp.arch == Arch::Qwen35,
+                Nextn::On => matches!(hp.arch, Arch::NemotronH | Arch::Qwen35),
+            };
         let snaps = if nextn { MTP_MAX_DRAFT } else { 0 };
         let nextn_weights = if nextn { bytes_of(&mtp::tensor_names(&gguf, hp.n_layer))? } else { 0 };
         // The last device's fixed share: output weights, plus room kept
@@ -734,7 +801,11 @@ impl Model {
         let output_weights = bytes_of(&[&[output_name.to_owned()], &head_names[..]].concat())?
             + opts.reserve_last
             + nextn_weights
-            + crate::vision::gpu_bytes(&gguf)?;
+            + crate::vision::gpu_bytes(&gguf)?
+            + match &projector {
+                Some(p) => crate::qwen_vision::gpu_bytes(p)?,
+                None => 0,
+            };
         let cache_lens_for = |n_ctx: usize| -> Vec<usize> { (0..hp.n_layer).map(|l| cache_len(&hp, l, n_ctx, n_batch)).collect() };
         // Memory needs at a context of `n_ctx`: per layer its weights and KV
         // cache (or a Mamba2 block's fixed-size state), plus the fixed costs.
@@ -746,7 +817,7 @@ impl Model {
                 }
                 LayerKind::Mamba => hp.ssm.as_ref().map_or(0, |s| hybrid::state_bytes(s, snaps)),
                 LayerKind::Ffn => 0,
-                LayerKind::DeltaNet => 0,
+                LayerKind::DeltaNet => hp.delta.as_ref().map_or(0, |d| gdn::state_bytes(d, snaps)),
             } + qwen4::state_bytes(&hp, l, n_ctx);
             Budget {
                 layer_weights: layer_weights.clone(),
@@ -870,6 +941,16 @@ impl Model {
         } else {
             None
         };
+        let qwen_images = match &projector {
+            Some(f) => {
+                let last = shards.last().context("no device holds the model")?;
+                let encoder = crate::qwen_vision::QwenVision::load(&last.dev, f).context("loading the image encoder")?;
+                crate::qwen_vision::check_fits(&encoder.cfg, hp.n_embd)?;
+                let id = |t: &str| tokenizer.token_id(t).with_context(|| format!("the vocabulary has no {t} token"));
+                Some(qwen_images::QwenImages::new(encoder, (id("<|vision_start|>")?, id("<|vision_end|>")?)))
+            }
+            None => None,
+        };
 
         // Upload is done; let the OS drop page-cache copies of GPU-only
         // tensors (not of the tables read on the host).
@@ -912,6 +993,7 @@ impl Model {
             draft: None,
             verify_len: 0,
             image,
+            qwen_images,
             profile_steps: 0,
             _instance: instance.clone(),
         };
@@ -931,7 +1013,7 @@ impl Model {
         let scores = SCORES_BUDGET.min((hp.n_head * n_batch * n_ctx) as u64 * f).max((hp.n_head * hp.n_cross_ctx) as u64 * f);
         // Qwen 4: the residual streams are `hc` rows wide (x, the hand-offs).
         let resid = ((hp.n_resid() - hp.n_embd) * 3 * n_batch) as u64 * f;
-        (per_tok * n_batch) as u64 * f + scores + (hp.n_vocab as u64 * f) * 2 + resid + qwen4::scratch_bytes(hp, n_ctx, n_batch)
+        (per_tok * n_batch) as u64 * f + scores + (hp.n_vocab as u64 * f) * 2 + resid + qwen4::scratch_bytes(hp, n_ctx, n_batch) + qwen35::scratch_bytes(hp, n_batch)
     }
 
     /// Splits layers over devices: by `split` if given, else by free memory.
@@ -1007,6 +1089,9 @@ impl Model {
         if self.cache.is_empty() {
             self.ring_floor = 0;
         }
+        if let Some(q) = &mut self.qwen_images {
+            q.truncate(self.cache.len());
+        }
         if let Some(img) = &mut self.image
             && img.at.is_some_and(|p| p >= self.cache.len())
         {
@@ -1046,7 +1131,9 @@ impl Model {
     ///
     /// With Llama 3.2 Vision, a prefix only counts past the image token if
     /// it was computed with the image at hand (the one given by
-    /// [`Model::set_image`], else the one the cross-attention caches hold).
+    /// [`Model::set_image`], else the one the cross-attention caches hold);
+    /// with Qwen 3.5/3.6, only up to the first cached image that isn't the
+    /// prompt's image at that place (see [`Model::set_images`]).
     pub fn reuse_prefix(&mut self, prompt: &[u32]) -> Result<usize> {
         let (token, want) = match &self.image {
             Some(i) => (Some(i.token), i.pending.as_ref().map(|p| p.0).or(i.loaded.map(|l| l.0))),
@@ -1059,7 +1146,11 @@ impl Model {
                 _ => n,
             }
         };
-        let cur = lcp(&self.cache, self.image.as_ref().and_then(|i| i.at.and(i.loaded.map(|l| l.0))));
+        let mut cur = lcp(&self.cache, self.image.as_ref().and_then(|i| i.at.and(i.loaded.map(|l| l.0))));
+        // Qwen 3.5/3.6: only as far as the cached images are the prompt's.
+        if let Some(q) = &self.qwen_images {
+            cur = q.prefix_cap(cur);
+        }
         // Ring caches can't be saved aside cheaply, and only rewind a little;
         // recurrent states don't rewind at all.
         if self.ring.is_some() || self.recurrent {
@@ -1162,6 +1253,7 @@ impl Model {
     pub fn eval(&mut self, tokens: &[u32]) -> Result<&[f32]> {
         self.check_tokens(tokens)?;
         self.prepare_cross(tokens)?;
+        self.prepare_images(tokens)?;
         for chunk in tokens.chunks(self.n_batch) {
             let pos0 = self.cache.len();
             self.forward_mode(chunk, pos0, false, None, 0)?;
@@ -1178,6 +1270,7 @@ impl Model {
         self.check_tokens(tokens)?;
         ensure!((1..=TOP_K_MAX).contains(&k), "top-k of {k} is out of range (1..={TOP_K_MAX})");
         self.prepare_cross(tokens)?;
+        self.prepare_images(tokens)?;
         let n_pen = pen.counts.len();
         {
             let tb = self.shards.last_mut().unwrap().top.as_mut().unwrap();
@@ -1220,17 +1313,19 @@ impl Model {
             self.n_ctx
         );
         let n_vocab = self.hp.n_vocab as u32;
-        // Llama 3.2 Vision's image token lies past the output vocabulary.
-        let image = self.image.as_ref().map(|i| i.token);
+        // Llama 3.2 Vision's image token lies past the output vocabulary, as
+        // do Qwen 3.5/3.6's image placeholders.
+        let image = self.image.as_ref().map(|i| i.token).or(self.qwen_images.as_ref().map(|_| IMAGE_EMBD));
         if let Some(&bad) = tokens.iter().find(|&&t| t >= n_vocab && Some(t) != image) {
             bail!("token id {bad} is out of range");
         }
         Ok(())
     }
 
-    /// Whether the model takes images (Llama 3.2 Vision with its image encoder).
+    /// Whether the model takes images (Llama 3.2 Vision with its image
+    /// encoder, or Qwen 3.5/3.6 loaded with their projector).
     pub fn supports_images(&self) -> bool {
-        self.image.is_some()
+        self.image.is_some() || self.qwen_images.is_some()
     }
 
     /// The token that marks where the image goes in a prompt (`<|image|>`),
@@ -1244,7 +1339,13 @@ impl Model {
     /// tokens from there on see it. The image is decoded and prepared here;
     /// the encoder runs when the image token is evaluated (or a cached
     /// prefix with that image is restored), and not again for the same image.
+    ///
+    /// For models with [`Model::image_tags`] this is [`Model::set_images`]
+    /// with that one image (or none).
     pub fn set_image(&mut self, bytes: Option<&[u8]>) -> Result<()> {
+        if self.qwen_images.is_some() {
+            return self.set_images(bytes.as_slice());
+        }
         let Some(img) = self.image.as_mut() else {
             ensure!(bytes.is_none(), "{} does not support images", self.info.name);
             return Ok(());
@@ -1360,19 +1461,27 @@ impl Model {
     }
 
     /// Embedding lookup on the host, straight into device 0's input buffer
-    /// (Qwen 4: one copy per residual stream).
-    fn fill_input(&mut self, tokens: &[u32]) -> Result<()> {
+    /// (Qwen 4: one copy per residual stream), for `tokens` at cache slots
+    /// from `pos0`. Image placeholders ([`IMAGE_EMBD`]) take their row of the
+    /// image's embeddings (unscaled).
+    fn fill_input(&mut self, tokens: &[u32], pos0: usize) -> Result<()> {
         let e = self.hp.n_embd;
         let r = self.hp.n_resid();
         let data = self.gguf.tensor_data(&self.embd);
         let rb = self.embd.row_bytes() as usize;
         let input = self.shards[0].io_in.mapped_mut().context("input buffer is not mapped")?;
         for (t, &tok) in tokens.iter().enumerate() {
-            let row = &data[tok as usize * rb..(tok as usize + 1) * rb];
-            gguf::dequant::dequantize(self.embd.ty, row, &mut self.embd_row)?;
-            let sc = self.hp.embd_scale;
+            let (src, sc): (&[f32], f32) = if tok == IMAGE_EMBD {
+                let row = self.qwen_images.as_ref().and_then(|q| q.row(pos0 + t));
+                (row.with_context(|| format!("no image embedding for position {}", pos0 + t))?, 1.0)
+            } else {
+                let row = &data[tok as usize * rb..(tok as usize + 1) * rb];
+                gguf::dequant::dequantize(self.embd.ty, row, &mut self.embd_row)?;
+                (&self.embd_row, self.hp.embd_scale)
+            };
+            ensure!(src.len() == e, "an embedding row of {} values, expected {e}", src.len());
             for dst in input[t * r * 4..(t + 1) * r * 4].chunks_exact_mut(e * 4) {
-                for (d, v) in dst.chunks_exact_mut(4).zip(&self.embd_row) {
+                for (d, v) in dst.chunks_exact_mut(4).zip(src) {
                     d.copy_from_slice(&(v * sc).to_le_bytes());
                 }
             }
@@ -1395,10 +1504,11 @@ impl Model {
             let active: Vec<(usize, usize)> = (0..n_shards).filter_map(|i| wave.checked_sub(i).filter(|&j| j < m).map(|j| (i, j))).collect();
             for &(i, j) in &active {
                 if i == 0 {
-                    self.fill_input(chunks[j])?;
+                    self.fill_input(chunks[j], pos_start + j * micro)?;
                 }
+                self.fill_positions(Some(i), pos_start + j * micro, chunks[j].len())?;
                 if i + 1 == n_shards {
-                    self.fill_nextn(chunks[j])?;
+                    self.fill_nextn(chunks[j], pos_start + j * micro)?;
                 }
                 if self.shards[i].qwen4.as_ref().is_some_and(|q| q.ple_input().is_some()) {
                     self.fill_ple(tokens, pos_start, j * micro, chunks[j].len())?;
@@ -1435,8 +1545,9 @@ impl Model {
     /// Runs one batch (at most `n_batch` tokens) at positions `pos0..`,
     /// ending in hidden states, top-k candidates or (neither) all logits.
     fn forward_mode(&mut self, tokens: &[u32], pos0: usize, hidden: bool, top: Option<TopReq>, snap: usize) -> Result<()> {
-        self.fill_input(tokens)?;
-        self.fill_nextn(tokens)?;
+        self.fill_input(tokens, pos0)?;
+        self.fill_positions(None, pos0, tokens.len())?;
+        self.fill_nextn(tokens, pos0)?;
         self.fill_ple(tokens, pos0, 0, tokens.len())?;
         // Only the batch just verified can have drafts rejected (`uncache`).
         self.verify_len = 0;
@@ -1717,7 +1828,7 @@ impl Shard {
         } else {
             (Vec::new(), 0)
         };
-        for l in layers.clone().filter(|_| !matches!(hp.arch, Arch::NemotronH | Arch::Qwen4)) {
+        for l in layers.clone().filter(|_| !matches!(hp.arch, Arch::NemotronH | Arch::Qwen4 | Arch::Qwen35)) {
             let w = |n: &str| format!("blk.{l}.{n}");
             if hp.is_cross(l) {
                 let layer = cross::build(gguf, hp, l, &mut tensors, rope, &mut caches)?;
@@ -1839,7 +1950,7 @@ impl Shard {
             }
             layer_list.push(layer);
         }
-        let mtp = if nextn { Some(mtp::build(&dev, hp, hp.n_layer, &mut tensors, n_ctx, n_batch).context("loading the multi-token prediction head")?) } else { None };
+        let mtp = if nextn { Some(mtp::build(&dev, hp, hp.n_layer, &mut tensors, rope, n_ctx, n_batch).context("loading the multi-token prediction head")?) } else { None };
         let output_norm = if last { take_t(&mut tensors, "output_norm.weight") } else { None };
         let output = if last { take_t(&mut tensors, "output.weight") } else { None };
         let mut rope_tables = Vec::with_capacity(rope.tables.len());
@@ -1876,6 +1987,12 @@ impl Shard {
         } else {
             (None, 0)
         };
+        let (qwen35, qwen35_state) = if hp.arch == Arch::Qwen35 {
+            let (q, b) = qwen35::build(&dev, hp, layers.clone(), &mut tensors, &mut caches, rope, n_batch, opts.allow_host_memory, snaps)?;
+            (Some(q), b)
+        } else {
+            (None, 0)
+        };
         let n_resid = hp.n_resid() as u64;
         let mut sizes = vec![
             nb * n_resid * f,                                     // x (Qwen 4: hc streams)
@@ -1891,8 +2008,8 @@ impl Shard {
         ];
         let pairs = nb * hp.n_expert_used as u64;
         if hp.n_expert > 0 {
-            // Gemma 4's (and Qwen 4's, if merged) fused gate/up rows produce both halves into `up`.
-            let up_rows = if gemma4_moe || hp.arch == Arch::Qwen4 { 2 } else { 1 };
+            // Gemma 4's (and Qwen 4's and 3.5's, if merged) fused gate/up rows produce both halves into `up`.
+            let up_rows = if gemma4_moe || matches!(hp.arch, Arch::Qwen4 | Arch::Qwen35) { 2 } else { 1 };
             sizes.extend([
                 nb * hp.n_expert as u64 * f,          // router logits
                 pairs * 4,                            // expert ids
@@ -1913,15 +2030,17 @@ impl Shard {
             let exp_k = hp.n_expert_used * hp.n_ff_exp;
             // The multi-token prediction head's input rows are 2·n_embd wide.
             let nextn_k = if nextn { 2 * hp.n_embd } else { 0 };
-            // Qwen 4: the stream mixers read all hc streams; the linear-attention output is value_dim wide.
-            let q4_k = hp.qwen4.as_ref().map_or(0, |q| hp.n_resid().max(q.delta.value_dim()));
-            let max_k = hp.n_embd.max(hp.n_head * hp.head_dim).max(hp.n_ff).max(hp.n_ff_shexp).max(ssm_k).max(exp_k).max(nextn_k).max(q4_k) as u64;
+            // Qwen 4: the stream mixers read all hc streams. Qwen 3.5 and 4:
+            // the linear-attention output is value_dim wide.
+            let q4_k = if hp.qwen4.is_some() { hp.n_resid() } else { 0 };
+            let gdn_k = hp.delta.as_ref().map_or(0, |d| d.value_dim());
+            let max_k = hp.n_embd.max(hp.n_head * hp.head_dim).max(hp.n_ff).max(hp.n_ff_shexp).max(ssm_k).max(exp_k).max(nextn_k).max(q4_k).max(gdn_k) as u64;
             sizes.extend([nb * max_k, nb * max_k / 32 * 8]);
         }
         if let Some(s) = &hp.ssm {
             sizes.extend(hybrid::SsmAct::sizes(s, n_batch));
         }
-        let scratch_bytes: u64 = sizes.iter().sum::<u64>() + qwen4::scratch_bytes(hp, n_ctx, n_batch);
+        let scratch_bytes: u64 = sizes.iter().sum::<u64>() + qwen4::scratch_bytes(hp, n_ctx, n_batch) + qwen35::scratch_bytes(hp, n_batch);
         let mut host_scratch = false;
         let mut scratch = match dev.create_buffers(&sizes, MemoryKind::Device) {
             Ok(b) => b,
@@ -1991,6 +2110,7 @@ impl Shard {
             layers: layer_list,
             hybrid,
             qwen4,
+            qwen35,
             output_norm,
             output,
             act,
@@ -2009,7 +2129,7 @@ impl Shard {
                 layers,
                 output: last,
                 weight_bytes,
-                cache_bytes: kv_sizes.iter().sum::<u64>() + state_bytes + qwen4_state,
+                cache_bytes: kv_sizes.iter().sum::<u64>() + state_bytes + qwen4_state + qwen35_state,
                 scratch_bytes,
                 weights_in_host_memory: host_weights,
                 cache_in_host_memory: host_cache,
@@ -2242,8 +2362,8 @@ impl Shard {
     }
 
     /// Records the forward pass of this device's layers for `n` tokens at
-    /// `pos0..`; Mamba2 blocks save their states after each of the first
-    /// `snap` tokens (speculative decoding). On the last device, a loaded
+    /// `pos0..`; Mamba2 blocks and Gated DeltaNet layers save their states
+    /// after each of the first `snap` tokens (speculative decoding). On the last device, a loaded
     /// multi-token prediction head catches up on the batch (see `mtp`).
     #[allow(clippy::too_many_arguments)]
     fn record(
@@ -2266,7 +2386,7 @@ impl Shard {
         let rope_mscale = self.rope_mscale;
         let (cross_from, cross_len) = (self.cross_from, self.cross_len);
         let Shard {
-            rec, layers, hybrid, qwen4, output_norm, output, act, io_in, io_out, hidden_out, top: top_bufs, mtp, restore, dummy, rope_tables, kernels: k, ..
+            rec, layers, hybrid, qwen4, qwen35, output_norm, output, act, io_in, io_out, hidden_out, top: top_bufs, mtp, restore, dummy, rope_tables, kernels: k, ..
         } = self;
         let q8 = act.q8.as_ref();
         let e = hp.n_embd;
@@ -2276,6 +2396,9 @@ impl Shard {
         // after the last accepted draft, and the head's carried-over state.
         if let Some(t) = restore.take() {
             hybrid::restore_states(rec, hybrid, t)?;
+            if let Some(q) = qwen35.as_ref() {
+                qwen35::restore_states(rec, q, t)?;
+            }
         }
         if let Some(m) = mtp.as_mut() {
             m.record_seed(rec, e)?;
@@ -2312,6 +2435,10 @@ impl Shard {
         if let Some(q4) = qwen4.as_ref() {
             let ctx = hybrid::Ctx { k, act, dummy, sg, q_chunk, split_len, ml_off, submit_flops };
             Self::record_qwen4(rec, &ctx, hp, q4, rope_tables, n, pos0, n_ctx)?;
+        }
+        if let Some(q35) = qwen35.as_ref() {
+            let ctx = hybrid::Ctx { k, act, dummy, sg, q_chunk, split_len, ml_off, submit_flops };
+            Self::record_qwen35(rec, &ctx, hp, q35, rope_tables, n, pos0, n_ctx, snap)?;
         }
 
         for (li, layer) in layers.iter().enumerate() {
@@ -2658,7 +2785,8 @@ impl Shard {
         }
         if let Some(m) = mtp.as_ref() {
             let ctx = hybrid::Ctx { k, act, dummy, sg, q_chunk, split_len, ml_off, submit_flops };
-            m.record_catch_up(rec, &ctx, hp, n, pos0, n_ctx)?;
+            let trunk = mtp::Trunk { q35: qwen35.as_ref(), rope_tables };
+            m.record_catch_up(rec, &ctx, hp, &trunk, n, pos0, n_ctx)?;
         }
         Ok(())
     }

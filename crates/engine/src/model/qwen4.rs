@@ -18,8 +18,9 @@
 //! attention in three layers of four (a causal convolution over q, k and v,
 //! L2-normed q and k, then a fixed-size state per value head updated by the
 //! delta rule with a learned decay, and an RMS norm gated by the sigmoid of
-//! z), or **gated full attention** in the fourth (q and a per-head output
-//! gate from one projection, per-head q/k RMS norms, partial NeoX RoPE).
+//! z; see [`super::gdn`], shared with Qwen 3.5), or **gated full attention**
+//! in the fourth (q and a per-head output gate from one projection,
+//! per-head q/k RMS norms, partial NeoX RoPE; see [`super::gated_attn`]).
 //! Full attention is **QSA**: an indexer scores blocks of `block` (4)
 //! positions by one pooled key each and every query attends only to its
 //! `top_k / block` best blocks plus its own incomplete block. While a query
@@ -48,8 +49,10 @@ use anyhow::{Context, Result, bail, ensure};
 use gguf::{GgmlType, GgufFile};
 use gpu::{Buffer, Device, MemoryKind, Recorder};
 
+use super::gated_attn::{self, Attention};
+use super::gdn::{self, DeltaNet, OutGate};
 use super::hybrid::Ctx;
-use super::{RopeTables, Shard, Tensor, rows_threads};
+use super::{RopeTables, Shard, Tensor, need_tensor as need, rows_threads, take_tensor as take, tensor_rows as rows};
 use crate::arch::{HParams, LayerKind, Qwen4Shape};
 use crate::kernels::*;
 
@@ -57,11 +60,6 @@ use crate::kernels::*;
 const PLE_MAX_HIST: usize = 32;
 /// Most Engram convolution taps (MAXK in the shader).
 const PLE_MAX_TAPS: usize = 8;
-/// Widest Gated DeltaNet head `gdn_scan` keeps in registers: 16 values per
-/// lane, with subgroups of at least 8 lanes.
-const GDN_MAX_HEAD: usize = 128;
-/// Widest Gated DeltaNet convolution `ssm_conv` handles.
-const GDN_MAX_CONV: usize = 8;
 /// Widest indexer key `qsa_pool` handles (MAXD in the shader).
 const QSA_MAX_DIM: usize = 512;
 /// Most indexer query values per token `qsa_score` holds (MAXQ in the shader).
@@ -78,28 +76,6 @@ pub(super) struct Mix {
     up: Tensor,
 }
 
-/// A Gated DeltaNet token mixer and its recurrent state.
-struct DeltaNet {
-    /// `attn_qkv_gate` (q, k, v, then z rows), or `attn_qkv` with `z` apart.
-    qkvz: Tensor,
-    z: Option<Tensor>,
-    /// `ssm_beta_alpha` (beta, then alpha rows), or `ssm_beta` with `alpha` apart.
-    ba: Tensor,
-    alpha: Option<Tensor>,
-    /// `ssm_conv1d`: `d_conv` taps per q/k/v channel (F32).
-    conv_w: Tensor,
-    /// Per value head: the decay's bias and `A = -exp(A_log)` (F32).
-    dt_bias: Tensor,
-    a: Tensor,
-    /// The gated norm's weight, one head wide (F32).
-    norm: Tensor,
-    out: Tensor,
-    /// The last `d_conv - 1` inputs per channel, `[channel][tap]` f32.
-    conv_state: Buffer,
-    /// `[value head][value dim][key dim]` f32.
-    state: Buffer,
-}
-
 /// The QSA indexer of a full-attention layer and its caches.
 struct Indexer {
     q_proj: Tensor,
@@ -112,27 +88,10 @@ struct Indexer {
     ring: Buffer,
 }
 
-/// A gated full-attention token mixer.
-struct Attention {
-    /// Per head the query, then the output gate (`2 · head_dim` rows).
-    wq: Tensor,
-    wk: Tensor,
-    wv: Tensor,
-    wo: Tensor,
-    q_norm: Tensor,
-    k_norm: Tensor,
-    ix: Option<Indexer>,
-    /// Rotary size and the layer's table in `Shard::rope_tables`.
-    n_rot: usize,
-    rope: usize,
-    /// f16 caches, `[kv_head][position][dim]`.
-    k_cache: Buffer,
-    v_cache: Buffer,
-}
-
 enum Mixer {
     DeltaNet(DeltaNet),
-    Attention(Attention),
+    /// Gated full attention, with its QSA indexer if the model has one.
+    Attention(Attention, Option<Indexer>),
 }
 
 /// The Engram block of layer `Ple::layer`.
@@ -229,9 +188,10 @@ fn shape(hp: &HParams) -> Result<&Qwen4Shape> {
     hp.qwen4.as_ref().context("not a Qwen 4 model")
 }
 
-/// Bytes of state layer `l` keeps besides its weights and KV cache at a
-/// context of `n_ctx`: the pooled QSA keys of full attention or the
-/// linear-attention state, plus the Engram history on its layer.
+/// Bytes of state layer `l` keeps besides its weights and KV cache (or, in
+/// a linear-attention layer, its state: see `gdn::state_bytes`) at a
+/// context of `n_ctx`: the pooled QSA keys of full attention, plus the
+/// Engram history on its layer.
 pub(super) fn state_bytes(hp: &HParams, l: usize, n_ctx: usize) -> u64 {
     let Some(q) = hp.qwen4.as_ref() else { return 0 };
     let f = 4u64;
@@ -240,7 +200,7 @@ pub(super) fn state_bytes(hp: &HParams, l: usize, n_ctx: usize) -> u64 {
         _ => 0,
     };
     let own = match hp.kinds[l] {
-        LayerKind::DeltaNet => (q.delta.conv_state_len() + q.delta.state_len()) as u64 * f,
+        LayerKind::DeltaNet => 0,
         _ => q.indexer.map_or(0, |ix| ((n_ctx / ix.block + 1) * ix.head_dim + ix.block * ix.head_dim) as u64 * f),
     };
     own + ple
@@ -258,8 +218,7 @@ pub(super) fn scratch_bytes(hp: &HParams, n_ctx: usize, n_batch: usize) -> u64 {
 fn scratch_sizes(hp: &HParams, q: &Qwen4Shape, n_ctx: usize, n_batch: usize, q_chunk: usize) -> Vec<u64> {
     let (nb, f, e) = (n_batch as u64, 4u64, hp.n_embd as u64);
     let hcd = q.hc as u64 * e;
-    let d = &q.delta;
-    let qkvz = (d.conv_channels() + d.value_dim()) as u64;
+    let [qkvz, conv, ba, y] = hp.delta.as_ref().map_or([16; 4], |d| gdn::scratch_sizes(d, n_batch));
     let (iq, ik, blocks) = match q.indexer {
         Some(ix) => ((ix.n_head * ix.head_dim) as u64, ix.head_dim as u64, (n_ctx / ix.block).max(1) as u64),
         None => (4, 4, 1),
@@ -274,10 +233,10 @@ fn scratch_sizes(hp: &HParams, q: &Qwen4Shape, n_ctx: usize, n_batch: usize, q_c
         nb * e * f,                                      // shx
         nb * f,                                          // sg
         nb * (2 * hp.n_head * hp.head_dim) as u64 * f,   // qg
-        nb * qkvz * f,                                   // qkvz
-        nb * d.conv_channels() as u64 * f,               // conv
-        nb * 2 * d.n_v_head as u64 * f,                  // ba
-        nb * d.value_dim() as u64 * f,                   // y
+        qkvz,                                            // qkvz
+        conv,                                            // conv
+        ba,                                              // ba
+        y,                                               // y
         nb * iq * f,                                     // iq
         nb * iq * f,                                     // iqn
         nb * ik * f,                                     // ik
@@ -291,9 +250,7 @@ fn scratch_sizes(hp: &HParams, q: &Qwen4Shape, n_ctx: usize, n_batch: usize, q_c
 /// Checks that the kernels handle the model's shapes.
 pub(super) fn check_shape(hp: &HParams) -> Result<()> {
     let q = shape(hp)?;
-    let d = &q.delta;
-    ensure!(d.head_dim <= GDN_MAX_HEAD, "Gated DeltaNet heads of {} are not supported (at most {GDN_MAX_HEAD})", d.head_dim);
-    ensure!(d.d_conv <= GDN_MAX_CONV, "Gated DeltaNet convolution of width {} is not supported (at most {GDN_MAX_CONV})", d.d_conv);
+    gdn::check_shape(hp.delta.as_ref().context("Qwen 4 without linear-attention shapes")?)?;
     if let Some(ix) = q.indexer {
         ensure!(ix.head_dim <= QSA_MAX_DIM && ix.n_head * ix.head_dim <= QSA_MAX_Q, "unsupported QSA indexer {ix:?}");
         ensure!(ix.top_blocks() > 0, "QSA picks no blocks");
@@ -304,19 +261,6 @@ pub(super) fn check_shape(hp: &HParams) -> Result<()> {
     }
     ensure!(hp.n_expert > 0 && hp.n_ff_shexp > 0, "Qwen 4 without experts or a shared expert is not supported");
     Ok(())
-}
-
-fn take(tensors: &mut Vec<(String, Tensor)>, name: &str) -> Option<Tensor> {
-    let i = tensors.iter().position(|(n, _)| n == name)?;
-    Some(tensors.swap_remove(i).1)
-}
-
-fn need(tensors: &mut Vec<(String, Tensor)>, name: &str) -> Result<Tensor> {
-    take(tensors, name).with_context(|| format!("missing {name}"))
-}
-
-fn rows(t: &Tensor) -> usize {
-    t.chunks.iter().map(|c| c.rows as usize).sum()
 }
 
 /// Tensors of the output head on the last device (no `output_norm`: the
@@ -375,7 +319,7 @@ pub(super) fn build(
     let q = shape(hp)?;
     check_shape(hp)?;
     let (e, hc) = (hp.n_embd, q.hc);
-    let d = &q.delta;
+    let d = hp.delta.as_ref().context("Qwen 4 without linear-attention shapes")?;
     let f = 4u64;
     let mut state_bytes = 0;
     let mut blocks = Vec::with_capacity(layers.len());
@@ -386,45 +330,11 @@ pub(super) fn build(
         let ffn_mix = mix(tensors, hp, &w("hc_ffn"), true)?;
         let mixer = match hp.kinds[l] {
             LayerKind::DeltaNet => {
-                let sizes = [d.conv_state_len() as u64 * f, d.state_len() as u64 * f];
-                let mut st = alloc(dev, &sizes, allow_host_memory)?;
-                state_bytes += sizes.iter().sum::<u64>();
-                let state = st.pop().unwrap();
-                let conv_state = st.pop().unwrap();
-                let (qkvz, z) = match take(tensors, &w("attn_qkv_gate.weight")) {
-                    Some(t) => (t, None),
-                    None => (need(tensors, &w("attn_qkv.weight"))?, Some(need(tensors, &w("attn_gate.weight"))?)),
-                };
-                let (ba, alpha) = match take(tensors, &w("ssm_beta_alpha.weight")) {
-                    Some(t) => (t, None),
-                    None => (need(tensors, &w("ssm_beta.weight"))?, Some(need(tensors, &w("ssm_alpha.weight"))?)),
-                };
-                let m = DeltaNet {
-                    qkvz,
-                    z,
-                    ba,
-                    alpha,
-                    conv_w: need(tensors, &w("ssm_conv1d.weight"))?,
-                    dt_bias: need(tensors, &w("ssm_dt.bias"))?,
-                    a: need(tensors, &w("ssm_a"))?,
-                    norm: need(tensors, &w("ssm_norm.weight"))?,
-                    out: need(tensors, &w("ssm_out.weight"))?,
-                    conv_state,
-                    state,
-                };
-                for t in [&m.conv_w, &m.dt_bias, &m.a, &m.norm] {
-                    ensure!(t.ty == GgmlType::F32, "layer {l}: linear-attention convolution, decay and norm tensors must be F32");
-                }
-                let qkvz_rows = rows(&m.qkvz) + m.z.as_ref().map_or(0, rows);
-                ensure!(qkvz_rows == d.conv_channels() + d.value_dim(), "layer {l}: q/k/v/z projections have {qkvz_rows} rows");
-                let ba_rows = rows(&m.ba) + m.alpha.as_ref().map_or(0, rows);
-                ensure!(ba_rows == 2 * d.n_v_head, "layer {l}: beta/alpha projections have {ba_rows} rows");
-                ensure!(m.conv_w.k as usize == d.d_conv && rows(&m.conv_w) == d.conv_channels(), "layer {l}: ssm_conv1d is {}x{}", rows(&m.conv_w), m.conv_w.k);
-                ensure!(m.norm.k as usize == d.head_dim, "layer {l}: ssm_norm should be one head wide");
+                let (m, bytes) = gdn::build(dev, d, l, tensors, allow_host_memory, 0)?;
+                state_bytes += bytes;
                 Mixer::DeltaNet(m)
             }
             LayerKind::Transformer => {
-                let a = hp.attn(l);
                 let ix = match q.indexer {
                     Some(ixs) => {
                         let sizes = [((n_ctx / ixs.block + 1) * ixs.head_dim) as u64 * f, (ixs.block * ixs.head_dim) as u64 * f];
@@ -446,22 +356,7 @@ pub(super) fn build(
                     }
                     None => None,
                 };
-                let m = Attention {
-                    wq: need(tensors, &w("attn_q.weight"))?,
-                    wk: need(tensors, &w("attn_k.weight"))?,
-                    wv: need(tensors, &w("attn_v.weight"))?,
-                    wo: need(tensors, &w("attn_output.weight"))?,
-                    q_norm: need(tensors, &w("attn_q_norm.weight"))?,
-                    k_norm: need(tensors, &w("attn_k_norm.weight"))?,
-                    ix,
-                    n_rot: a.n_rot,
-                    rope: rope.of_layer[l],
-                    k_cache,
-                    v_cache,
-                };
-                ensure!(rows(&m.wq) == 2 * hp.n_head * a.head_dim, "layer {l}: attn_q has {} rows, expected query and gate", rows(&m.wq));
-                ensure!(m.q_norm.ty == GgmlType::F32 && m.k_norm.ty == GgmlType::F32, "layer {l}: q/k norms must be F32");
-                Mixer::Attention(m)
+                Mixer::Attention(gated_attn::build(hp, l, tensors, rope, k_cache, v_cache)?, ix)
             }
             k => bail!("layer {l}: {k:?} is not a Qwen 4 layer"),
         };
@@ -583,8 +478,8 @@ fn block_params(hp: &HParams, b: &Block) -> u64 {
     let po = |t: &Option<Tensor>| t.as_ref().map_or(0, p);
     let mixp = |m: &Mix| p(&m.down) + po(&m.inject) + p(&m.up);
     let mixer = match &b.mixer {
-        Mixer::DeltaNet(d) => p(&d.qkvz) + po(&d.z) + p(&d.ba) + po(&d.alpha) + p(&d.out),
-        Mixer::Attention(a) => p(&a.wq) + p(&a.wk) + p(&a.wv) + p(&a.wo) + a.ix.as_ref().map_or(0, |ix| p(&ix.q_proj) + p(&ix.k_proj)),
+        Mixer::DeltaNet(d) => gdn::params(d),
+        Mixer::Attention(a, ix) => gated_attn::params(a) + ix.as_ref().map_or(0, |ix| p(&ix.q_proj) + p(&ix.k_proj)),
     };
     let m = &b.moe;
     let experts = (po(&m.gate_up) + po(&m.gate) + po(&m.up) + p(&m.down)) / hp.n_expert.max(1) as u64 * hp.n_expert_used as u64;
@@ -602,7 +497,7 @@ impl Shard {
         let mut pending = 0u64;
         for (bi, b) in q4.blocks.iter().enumerate() {
             let attn_flops = match &b.mixer {
-                Mixer::Attention(_) => 4 * (n * (pos0 + n) * hp.n_head * hp.head_dim) as u64,
+                Mixer::Attention(..) => 4 * (n * (pos0 + n) * hp.n_head * hp.head_dim) as u64,
                 Mixer::DeltaNet(_) => 0,
             };
             let flops = 2 * n as u64 * block_params(hp, b) + attn_flops;
@@ -617,7 +512,7 @@ impl Shard {
             Self::q4_mix(rec, c, hp, q4, &b.attn_mix, 0, n)?;
             match &b.mixer {
                 Mixer::DeltaNet(d) => Self::q4_delta_net(rec, c, hp, q4, d, n, pos0)?,
-                Mixer::Attention(a) => Self::q4_attention(rec, c, hp, q4, a, rope_tables, n, pos0, n_ctx)?,
+                Mixer::Attention(a, ix) => Self::q4_attention(rec, c, hp, q4, a, ix.as_ref(), rope_tables, n, pos0, n_ctx)?,
             }
             Self::q4_combine(rec, c, hp, q4, n, false)?;
             Self::q4_mix(rec, c, hp, q4, &b.ffn_mix, 0, n)?;
@@ -712,46 +607,10 @@ impl Shard {
 
     /// Gated DeltaNet over the mixed input `act.cur`, into `s.blk`.
     fn q4_delta_net(rec: &mut Recorder, c: &Ctx, hp: &HParams, q4: &Qwen4, m: &DeltaNet, n: usize, pos0: usize) -> Result<()> {
-        let (k, act, dummy, sg) = (c.k, c.act, c.dummy, c.sg);
-        let (k4, s) = (&q4.k, &q4.s);
-        let q8 = act.q8.as_ref();
-        let d = shape(hp)?.delta;
-        let e = hp.n_embd;
-        let ch = d.conv_channels();
-        let stride = ch + d.value_dim();
-        let nv = d.n_v_head;
-        if pos0 == 0 {
-            rec.fill(m.conv_state.whole(), 0)?;
-            rec.fill(m.state.whole(), 0)?;
-        }
-        Self::matmul_at(rec, k, dummy, q8, sg, &m.qkvz, &act.cur, &s.qkvz, n, stride, 0, None, false)?;
-        if let Some(z) = &m.z {
-            Self::matmul_at(rec, k, dummy, q8, sg, z, &act.cur, &s.qkvz, n, stride, ch, None, false)?;
-        }
-        Self::matmul_at(rec, k, dummy, q8, sg, &m.ba, &act.cur, &s.ba, n, 2 * nv, 0, None, false)?;
-        if let Some(alpha) = &m.alpha {
-            Self::matmul_at(rec, k, dummy, q8, sg, alpha, &act.cur, &s.ba, n, 2 * nv, nv, None, false)?;
-        }
-        let cp = SsmConvParams { n_tok: n as u32, ch: ch as u32, d_conv: d.d_conv as u32, in_stride: stride as u32, in_off: 0, has_bias: 0, snap: 0 };
-        rec.dispatch(&k.ssm_conv, &[s.qkvz.whole(), m.conv_w.whole(), dummy.whole(), m.conv_state.whole(), s.conv.whole()], cp.bytes(), groups_1d(ch as u64, 256))?;
-        let pp = GdnPrepParams { n_tok: n as u32, n_k: d.n_k_head as u32, hd: d.head_dim as u32, x_stride: ch as u32, n_v: nv as u32, eps: hp.rms_eps };
-        rec.dispatch(&k4.gdn_prep, &[s.conv.whole(), s.ba.whole(), m.dt_bias.whole(), m.a.whole()], pp.bytes(), [2 * d.n_k_head as u32 + 1, n as u32, 1])?;
-        let sp = GdnScanParams {
-            n_tok: n as u32,
-            n_v: nv as u32,
-            n_k: d.n_k_head as u32,
-            hd: d.head_dim as u32,
-            x_stride: ch as u32,
-            scale: 1.0 / (d.head_dim as f32).sqrt(),
-        };
-        // One state row per subgroup; the kernel strides over rows, so fewer
-        // workgroups than rows (or another subgroup size) still cover them.
-        let rows_per_wg = (128 / sg.max(1) as usize).max(1);
-        let groups = [d.value_dim().div_ceil(rows_per_wg).min(65535) as u32, 1, 1];
-        rec.dispatch(&k4.gdn_scan, &[s.conv.whole(), s.ba.whole(), m.state.whole(), s.y.whole()], sp.bytes(), groups)?;
-        let np = GdnNormParams { n_tok: n as u32, n_head: nv as u32, hd: d.head_dim as u32, z_stride: stride as u32, z_off: ch as u32, eps: hp.rms_eps };
-        rec.dispatch(&k4.gdn_norm, &[s.y.whole(), s.qkvz.whole(), m.norm.whole()], np.bytes(), [nv as u32, n as u32, 1])?;
-        Self::matmul(rec, k, dummy, q8, sg, &m.out, &s.y, &s.blk, n, e, None, false)
+        let s = &q4.s;
+        let d = hp.delta.as_ref().context("Qwen 4 without linear-attention shapes")?;
+        let bufs = gdn::Bufs { qkvz: &s.qkvz, conv: &s.conv, ba: &s.ba, y: &s.y };
+        Self::record_delta_net(rec, c, &q4.k, d, hp.rms_eps, &bufs, m, OutGate::Sigmoid, n, pos0, &s.blk, false, 0)
     }
 
     /// Gated full attention (QSA) over the mixed input `act.cur`, into
@@ -760,51 +619,29 @@ impl Shard {
     /// otherwise the scores of the unpicked blocks are masked before the
     /// softmax.
     #[allow(clippy::too_many_arguments)]
-    fn q4_attention(rec: &mut Recorder, c: &Ctx, hp: &HParams, q4: &Qwen4, a: &Attention, rope_tables: &[Buffer], n: usize, pos0: usize, n_ctx: usize) -> Result<()> {
+    fn q4_attention(
+        rec: &mut Recorder,
+        c: &Ctx,
+        hp: &HParams,
+        q4: &Qwen4,
+        a: &Attention,
+        ix: Option<&Indexer>,
+        rope_tables: &[Buffer],
+        n: usize,
+        pos0: usize,
+        n_ctx: usize,
+    ) -> Result<()> {
         let (k, act, dummy, sg) = (c.k, c.act, c.dummy, c.sg);
         let (k4, s) = (&q4.k, &q4.s);
         let q8 = act.q8.as_ref();
-        let e = hp.n_embd;
         let f = 4u64;
-        let hd = hp.head_dim;
-        let n_kv = hp.n_head_kv;
-        let qd = hp.n_head * hd;
-        let kd = n_kv * hd;
-        let n_rep = (hp.n_head / n_kv) as u32;
-        let rep = attn_rep(hd);
-        let rep_groups = n_rep.div_ceil(rep);
-        let scale = 1.0 / (hd as f32).sqrt();
         let table = &rope_tables[a.rope];
-        Self::matmul(rec, k, dummy, q8, sg, &a.wq, &act.cur, &s.qg, n, 2 * qd, None, false)?;
-        Self::matmul(rec, k, dummy, q8, sg, &a.wk, &act.cur, &act.k, n, kd, None, false)?;
-        Self::matmul(rec, k, dummy, q8, sg, &a.wv, &act.cur, &act.v, n, kd, None, false)?;
-        let gp = AttnGateParams { n_tok: n as u32, n_head: hp.n_head as u32, hd: hd as u32, mode: 0 };
-        rec.dispatch(&k4.attn_gate, &[act.q.whole(), s.qg.whole()], gp.bytes(), groups_1d((n * qd) as u64, 256))?;
-        let qp = QkRopeParams {
-            n_tok: n as u32,
-            n_head: hp.n_head as u32,
-            n_kv: n_kv as u32,
-            head_dim: hd as u32,
-            n_rot: a.n_rot as u32,
-            pos0: pos0 as u32,
-            mode: hp.rope_mode,
-            mscale: 1.0,
-            ctx: n_ctx as u32,
-            norm: 1,
-            eps: hp.rms_eps,
-            vnorm: 0,
-        };
-        rec.dispatch(
-            &k.qk_rope_store,
-            &[act.q.whole(), act.k.whole(), act.v.whole(), a.k_cache.whole(), a.v_cache.whole(), table.whole(), a.q_norm.whole(), a.k_norm.whole()],
-            qp.bytes(),
-            rows_threads((n * (hp.n_head + n_kv)) as u64),
-        )?;
+        Self::record_gated_qkv(rec, c, k4, hp, a, &s.qg, rope_tables, None, n, pos0, n_ctx)?;
 
         // QSA: pool the blocks this batch completes, keep the last raw keys,
         // and see whether any query sees more blocks than it may pick.
         let mut sparse = None;
-        if let (Some(ix), Some(ixs)) = (&a.ix, shape(hp)?.indexer) {
+        if let (Some(ix), Some(ixs)) = (ix, shape(hp)?.indexer) {
             let (dim, block) = (ixs.head_dim, ixs.block);
             Self::matmul(rec, k, dummy, q8, sg, &ix.k_proj, &act.cur, &s.ik, n, dim, None, false)?;
             let (b0, b1) = (pos0 / block, (pos0 + n) / block);
@@ -835,133 +672,42 @@ impl Shard {
             }
         }
 
-        let flash = if n > 1 && sparse.is_none() { k.flash_prefill_for(hd) } else { None };
-        if let Some(kern) = flash {
-            let p = FlashPrefillParams {
-                n_tok: n as u32,
-                n_head: hp.n_head as u32,
-                n_kv: n_kv as u32,
-                pos0: pos0 as u32,
-                ctx: n_ctx as u32,
-                window: 0,
-                has_sink: 0,
-                scale,
-                ring: 0,
-                kv_len: 0,
-            };
-            rec.dispatch(
-                kern,
-                &[act.q.slice(0, (n * qd) as u64 * f), a.k_cache.whole(), a.v_cache.whole(), act.att.slice(0, (n * qd) as u64 * f), dummy.whole()],
-                p.bytes(),
-                [(n as u32).div_ceil(64), hp.n_head as u32, 1],
-            )?;
-        }
-        let decode = match (&k.flash_decode, &k.flash_decode_rep4) {
-            _ if sparse.is_some() || n != 1 || hd % 8 != 0 => None,
-            (Some((kern, merge)), _) if rep == ATTN_REP => Some((kern, merge)),
-            (Some((_, merge)), Some(kern)) if hd <= crate::arch::MAX_HEAD_DIM => Some((kern, merge)),
-            _ => None,
-        };
-        if let Some((kern, merge)) = decode {
-            let vis = pos0 + 1;
-            let wgs = n_kv * rep_groups as usize;
-            let max_splits = n_ctx.div_ceil(c.split_len);
-            let len = vis.div_ceil(64usize.div_ceil(wgs)).max(64).div_ceil(64) * 64;
-            let len = len.max(vis.div_ceil(max_splits));
-            let splits = vis.div_ceil(len);
-            let p = FlashDecodeParams {
-                n_head: hp.n_head as u32,
-                n_kv: n_kv as u32,
-                head_dim: hd as u32,
-                ctx: n_ctx as u32,
-                rep_groups,
-                p_start: 0,
-                p_end: vis as u32,
-                split_len: len as u32,
-                splits: splits as u32,
-                has_sink: 0,
-                scale,
-            };
-            let att = act.att.slice(0, qd as u64 * f);
-            let part = act.part.slice(0, (splits * qd) as u64 * f);
-            let ml = act.part.slice(c.ml_off, (splits * hp.n_head * 2) as u64 * f);
-            let out = if splits == 1 { att } else { part };
-            rec.dispatch(kern, &[act.q.slice(0, qd as u64 * f), a.k_cache.whole(), a.v_cache.whole(), out, ml, dummy.whole()], p.bytes(), [
-                splits as u32,
-                n_kv as u32 * rep_groups,
-                1,
-            ])?;
-            if splits > 1 {
-                let mp = FlashDecodeMergeParams { n_head: hp.n_head as u32, head_dim: hd as u32, splits: splits as u32, has_sink: 0 };
-                rec.dispatch(merge, &[part, ml, dummy.whole(), att], mp.bytes(), [hp.n_head as u32, 1, 1])?;
-            }
-        }
-        // Scores, (QSA mask,) softmax and values, a chunk of queries at a time.
-        let mut t0 = if flash.is_some() || decode.is_some() { n } else { 0 };
-        while t0 < n {
-            let nt = c.q_chunk.min(n - t0);
-            let p0 = pos0 + t0;
-            let kv_len = p0 + nt;
-            let q = act.q.slice((t0 * qd) as u64 * f, (nt * qd) as u64 * f);
-            let att = act.att.slice((t0 * qd) as u64 * f, (nt * qd) as u64 * f);
-            let mut ap = AttnParams {
-                n_tok: nt as u32,
-                n_head: hp.n_head as u32,
-                n_kv: n_kv as u32,
-                head_dim: hd as u32,
-                pos0: p0 as u32,
-                kv_len: kv_len as u32,
-                ctx: n_ctx as u32,
-                rep_groups,
-                extra: scale.to_bits(),
-                window: 0,
-            };
-            let (scores_k, values_k) = if rep == ATTN_REP { (&k.attn_scores, &k.attn_values) } else { (&k.attn_scores_rep4, &k.attn_values_rep4) };
-            rec.dispatch(scores_k, &[q, a.k_cache.whole(), act.scores.whole()], ap.bytes(), [kv_len.div_ceil(64) as u32, n_kv as u32 * rep_groups, nt as u32])?;
-            if let Some((ix, ixs)) = sparse {
-                let (dim, block, ih) = (ixs.head_dim, ixs.block, ixs.n_head);
-                let n_blocks = kv_len / block;
-                let iq = s.iqn.slice((t0 * ih * dim) as u64 * f, (nt * ih * dim) as u64 * f);
-                let sp = QsaScoreParams {
-                    n_tok: nt as u32,
-                    pos0: p0 as u32,
-                    n_head: ih as u32,
-                    dim: dim as u32,
-                    n_blocks: n_blocks as u32,
-                    block: block as u32,
-                    scale: 1.0 / (dim as f32).sqrt(),
+        match sparse {
+            Some((ix, ixs)) => {
+                // Mask the scores of the blocks each query of the chunk doesn't pick.
+                let mask = |rec: &mut Recorder, t0: usize, nt: usize| -> Result<()> {
+                    let (dim, block, ih) = (ixs.head_dim, ixs.block, ixs.n_head);
+                    let p0 = pos0 + t0;
+                    let kv_len = p0 + nt;
+                    let n_blocks = kv_len / block;
+                    let iq = s.iqn.slice((t0 * ih * dim) as u64 * f, (nt * ih * dim) as u64 * f);
+                    let sp = QsaScoreParams {
+                        n_tok: nt as u32,
+                        pos0: p0 as u32,
+                        n_head: ih as u32,
+                        dim: dim as u32,
+                        n_blocks: n_blocks as u32,
+                        block: block as u32,
+                        scale: 1.0 / (dim as f32).sqrt(),
+                    };
+                    rec.dispatch(&k4.qsa_score, &[iq, ix.pool.whole(), s.isc.whole()], sp.bytes(), [n_blocks.div_ceil(64).max(1) as u32, nt as u32, 1])?;
+                    let tp = QsaSelectParams { n_tok: nt as u32, pos0: p0 as u32, n_blocks: n_blocks as u32, block: block as u32, top: ixs.top_blocks() as u32 };
+                    rec.dispatch(&k4.qsa_select, &[s.isc.whole(), s.ith.whole()], tp.bytes(), [nt as u32, 1, 1])?;
+                    let mp = QsaMaskParams {
+                        n_tok: nt as u32,
+                        n_head: hp.n_head as u32,
+                        pos0: p0 as u32,
+                        kv_len: kv_len as u32,
+                        n_blocks: n_blocks as u32,
+                        block: block as u32,
+                    };
+                    rec.dispatch(&k4.qsa_mask, &[act.scores.whole(), s.isc.whole(), s.ith.whole()], mp.bytes(), [kv_len.div_ceil(256) as u32, nt as u32, 1])
                 };
-                rec.dispatch(&k4.qsa_score, &[iq, ix.pool.whole(), s.isc.whole()], sp.bytes(), [n_blocks.div_ceil(64).max(1) as u32, nt as u32, 1])?;
-                let tp = QsaSelectParams { n_tok: nt as u32, pos0: p0 as u32, n_blocks: n_blocks as u32, block: block as u32, top: ixs.top_blocks() as u32 };
-                rec.dispatch(&k4.qsa_select, &[s.isc.whole(), s.ith.whole()], tp.bytes(), [nt as u32, 1, 1])?;
-                let mp = QsaMaskParams {
-                    n_tok: nt as u32,
-                    n_head: hp.n_head as u32,
-                    pos0: p0 as u32,
-                    kv_len: kv_len as u32,
-                    n_blocks: n_blocks as u32,
-                    block: block as u32,
-                };
-                rec.dispatch(&k4.qsa_mask, &[act.scores.whole(), s.isc.whole(), s.ith.whole()], mp.bytes(), [kv_len.div_ceil(256) as u32, nt as u32, 1])?;
+                Self::record_attend(rec, c, hp, a, n, pos0, n_ctx, Some(&mask))?;
             }
-            let sp = SoftmaxParams { n_head: hp.n_head as u32, pos0: p0 as u32, kv_len: kv_len as u32, window: 0, has_sink: 0 };
-            rec.dispatch(&k.softmax, &[act.scores.whole(), dummy.whole()], sp.bytes(), [hp.n_head as u32, nt as u32, 1])?;
-            let splits = if nt == 1 { kv_len.div_ceil(c.split_len) } else { 1 };
-            let groups = [splits as u32, n_kv as u32 * rep_groups, nt as u32];
-            if splits > 1 {
-                ap.extra = c.split_len as u32;
-                rec.dispatch(values_k, &[act.scores.whole(), a.v_cache.whole(), act.part.whole()], ap.bytes(), groups)?;
-                let mp = MergeParams { n: qd as u32, splits: splits as u32 };
-                rec.dispatch(&k.attn_merge, &[act.part.whole(), att], mp.bytes(), groups_1d(qd as u64, 256))?;
-            } else {
-                ap.extra = kv_len as u32;
-                rec.dispatch(values_k, &[act.scores.whole(), a.v_cache.whole(), att], ap.bytes(), groups)?;
-            }
-            t0 += nt;
+            None => Self::record_attend(rec, c, hp, a, n, pos0, n_ctx, None)?,
         }
-        let gp = AttnGateParams { n_tok: n as u32, n_head: hp.n_head as u32, hd: hd as u32, mode: 1 };
-        rec.dispatch(&k4.attn_gate, &[act.att.whole(), s.qg.whole()], gp.bytes(), groups_1d((n * qd) as u64, 256))?;
-        Self::matmul(rec, k, dummy, q8, sg, &a.wo, &act.att, &s.blk, n, e, None, false)
+        Self::record_gated_out(rec, c, k4, hp, a, &s.qg, n, &s.blk, false)
     }
 
     /// The routed experts into `s.blk`, and the shared expert's output and

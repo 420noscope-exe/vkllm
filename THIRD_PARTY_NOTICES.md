@@ -26,9 +26,24 @@ https://github.com/ggml-org/llama.cpp
   Gemma 4 multi-token-prediction draft model, Nemotron-H / Mamba2 and
   Nemotron 3.5's multi-token prediction head, Qwen 4's `qwen4exp` graph in
   `crates/engine/src/model/qwen4.rs` and its kernels: hyper-connections,
-  Gated DeltaNet, QSA block selection and the Engram n-gram hash, MoE
-  routing, sampler order), the GGUF file format and the ggml quantization
-  block layouts.
+  Gated DeltaNet, QSA block selection and the Engram n-gram hash; Qwen 3.5
+  and 3.6's `qwen35` and `qwen35moe` graphs in
+  `crates/engine/src/model/qwen35.rs`, from `src/models/qwen35.cpp`,
+  `qwen35moe.cpp` and `delta-net-base.cpp`, with the Gated DeltaNet and
+  gated attention they share with Qwen 4 in `model/gdn.rs` and
+  `model/gated_attn.rs`, and their multi-token prediction head in
+  `model/mtp.rs`, from `graph_mtp` in `qwen35.cpp` and `qwen35moe.cpp` and
+  the `draft-mtp` driver in `common/speculative.cpp`; MoE routing, sampler
+  order), the GGUF file format and the ggml quantization block layouts.
+- Qwen 3.5 and 3.6's image encoder in `crates/engine/src/qwen_vision.rs`,
+  from `tools/mtmd/models/qwen3vl.cpp`, with the image preprocessing of
+  `tools/mtmd/mtmd-image.cpp` (`calc_size_preserved_ratio` and
+  `resize_pillow`, llama.cpp's port of Pillow's bicubic filter); the image
+  tokens' multi-axis rotary positions in
+  `crates/engine/src/model/qwen_images.rs`, from `tools/mtmd/mtmd.cpp` and
+  `mtmd-helper.cpp`; ggml's interleaved M-RoPE (`GGML_ROPE_TYPE_IMROPE`)
+  in `crates/engine/shaders/qk_rope_store.wgsl` and its vision rotary
+  embedding (`GGML_ROPE_TYPE_VISION`) in the encoder.
 
 ```
 MIT License
@@ -63,9 +78,17 @@ https://github.com/ollama/ollama
   `nemotron-3.5-nano` variants).
 - `crates/engine/src/prompt/qwen4.rs`: a port of Ollama's
   `model/renderers/qwen4.go` (the `qwen4` renderer).
+- `crates/engine/src/prompt/qwen35.rs`: a port of Ollama's
+  `model/renderers/qwen35.go` (the `qwen3.5` renderer, used by the Qwen 3.5
+  and 3.6 tags), with Go's `json.Marshal` escaping and `%v` number format
+  from `model/renderers/json.go` and `qwen3coder.go`.
 - Speculative decoding with Nemotron 3.5's multi-token prediction head
   (`crates/engine/src/model/mtp.rs`) pairs hidden states and tokens the way
   Ollama's runner does.
+- Qwen 3.5 and 3.6 images: the `[img-N]` tags of the `qwen3.5` renderer
+  (`RenderImgTags`) in `crates/engine/src/prompt/qwen35.rs`, which vkllm
+  then swaps for the images as Ollama's runner does, and the model's vision
+  projector layer in the store.
 - The gpt-oss "harmony" fallback template in `crates/engine/src/prompt.rs`.
 - Behaviour reproduced for compatibility: the Go `text/template` functions
   and data Ollama gives templates (`crates/engine/src/gotmpl.rs`), message
@@ -108,6 +131,15 @@ https://github.com/huggingface/transformers, Copyright 2018- The Hugging Face te
 - Chat template rendering settings in `crates/engine/src/chat.rs`.
 - Qwen 4 (`crates/engine/src/model/qwen4.rs` and its kernels): the forward
   pass was checked against Transformers' `qwen4_exp` modelling code.
+- Qwen 3.5 and 3.6 (`crates/engine/src/model/qwen35.rs`, `gdn.rs`,
+  `gated_attn.rs`): the forward pass was checked against Transformers'
+  `qwen3_5` and `qwen3_5_moe` modelling code (`Qwen3_5GatedDeltaNet`, whose
+  gated norm uses SiLU, `Qwen3_5Attention`, the sparse MoE block with its
+  sigmoid-gated shared expert).
+- Qwen 3.5 and 3.6's image encoder (`crates/engine/src/qwen_vision.rs`) and
+  image positions (`crates/engine/src/model/qwen_images.rs`): checked
+  against Transformers' `Qwen3_5VisionModel`, `smart_resize` and
+  `get_rope_index`.
 
 No Transformers source file is included; the credit covers the Rust
 re-implementation. License text: see "Apache License 2.0" below.

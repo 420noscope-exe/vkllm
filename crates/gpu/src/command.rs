@@ -21,16 +21,29 @@ use crate::device::{Device, DeviceShared};
 use crate::kernel::Kernel;
 use crate::memory::BufferSlice;
 
-pub(crate) const MAX_BINDINGS: usize = 8;
+/// Most buffers a kernel binds (Qwen 3.5's M-RoPE rope-and-store kernel binds 9).
+pub(crate) const MAX_BINDINGS: usize = 9;
 const SETS_PER_POOL: u32 = 1024;
 /// Cached descriptor sets kept before the cache is emptied.
 const CACHE_LIMIT: usize = 16 * SETS_PER_POOL as usize;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct SetKey {
     layout: vk::DescriptorSetLayout,
     n: u8,
-    bindings: [(u64, u64, u64); MAX_BINDINGS], // (buffer id, offset, size)
+    bindings: [(u64, u64, u64); MAX_BINDINGS], // (buffer id, offset, size); unused ones zero
+}
+
+/// Hashes only the `n` bindings in use (most kernels bind 2 to 5 buffers):
+/// the lookup runs for every dispatch. Hashing all `MAX_BINDINGS` slots made
+/// single-token generation 0.3–0.9% slower on two Tesla P40s once the limit
+/// went from 8 to 9; hashing the used ones is 0.3–1% faster than all 8 were.
+impl std::hash::Hash for SetKey {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        self.layout.hash(h);
+        self.n.hash(h);
+        self.bindings[..self.n as usize].hash(h);
+    }
 }
 
 #[derive(PartialEq, Eq)]

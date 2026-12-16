@@ -100,7 +100,9 @@ pub struct Manager {
 /// `nemotron-3-nano`, `nemotron-3.5-nano`, `qwen3.5` and `qwen4` read reasoning and tool calls).
 pub fn capabilities(jinja: Option<&str>, go: Option<&str>, tok: Option<&engine::tokenizer::Tokenizer>, parser: Option<&str>) -> Vec<&'static str> {
     // Like Ollama: the template in use decides (Ollama's, else the GGUF's).
-    let t = go.filter(|g| !g.trim().is_empty()).or(jinja).unwrap_or("");
+    // A bare `{{ .Prompt }}` (Gemma 4's tags, which Ollama renders in code)
+    // leaves it to the GGUF's, as `PromptFormat::for_model` does.
+    let t = go.filter(|g| !g.trim().is_empty() && g.trim() != "{{ .Prompt }}").or(jinja).unwrap_or("");
     let mut caps = vec!["completion"];
     let parsed = matches!(parser, Some("nemotron-3-nano" | "nemotron-3.5-nano" | "qwen3.5" | "qwen4"));
     if t.contains("tools") || t.contains(".Tools") || parsed {
@@ -247,6 +249,9 @@ impl Manager {
         }
         if model.supports_images() {
             caps.push("vision");
+        }
+        if model.supports_audio() {
+            caps.push("audio");
         }
         let (size, size_vram) = model.shards().iter().fold((0, 0), |(all, vram), s| {
             let parts = [(s.weight_bytes, s.weights_in_host_memory), (s.cache_bytes, s.cache_in_host_memory), (s.scratch_bytes, s.scratch_in_host_memory)];

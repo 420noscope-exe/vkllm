@@ -72,9 +72,10 @@ pub struct RunArgs {
     pub output: Option<std::path::PathBuf>,
     /// Llama 3.2 Vision, and Qwen 3.5/3.6, Qwen 4, Gemma 3 and 4 and LLaVA
     /// with the projector the model store holds for them: an image (PNG, JPEG
-    /// or WebP) to ask about. It goes with the first message (and the first
-    /// after `/clear`).
-    #[arg(long, short = 'i')]
+    /// or WebP) to ask about; for Gemma 4 E2B and E4B also a sound file (WAV,
+    /// MP3 or FLAC). It goes with the first message (and the first after
+    /// `/clear`).
+    #[arg(long, short = 'i', visible_alias = "audio")]
     pub image: Option<std::path::PathBuf>,
 }
 

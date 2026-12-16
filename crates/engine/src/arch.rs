@@ -566,6 +566,15 @@ pub struct HParams {
     /// Text has the same position in every component, which is plain
     /// RoPE; image tokens differ (see `qk_rope_store_mrope`).
     pub rope_sections: [u32; 4],
+    /// Width of each layer's per-layer embedding (Gemma 4 E2B/E4B,
+    /// `embedding_length_per_layer_input`; 0: none). A token's input to
+    /// layer l mixes row l of its `per_layer_token_embd` entry with a
+    /// projection of its embedding (see `model/ple.rs`).
+    pub n_embd_per_layer: usize,
+    /// Layers from this one on have no KV cache of their own and attend over
+    /// an earlier layer's (Gemma 4 E2B/E4B, `attention.shared_kv_layers`; see
+    /// [`HParams::kv_source`]); `n_layer` when every layer has its own.
+    pub n_layer_kv: usize,
 }
 
 impl HParams {
@@ -785,6 +794,7 @@ impl HParams {
             })
             .collect();
         let gemma4 = arch == Arch::Gemma4;
+        let shared_kv = if gemma4 { f.get_u64(&key("attention.shared_kv_layers")).unwrap_or(0) as usize } else { 0 };
         let gemma = matches!(arch, Arch::Gemma3 | Arch::Gemma4);
         let mut hp = HParams {
             arch,
@@ -869,6 +879,8 @@ impl HParams {
                 None => [0; 4],
             },
             arch_name: arch_name.clone(),
+            n_embd_per_layer: if gemma4 { f.get_u64(&key("embedding_length_per_layer_input")).unwrap_or(0) as usize } else { 0 },
+            n_layer_kv: n_layer - shared_kv.min(n_layer),
         };
         if hp.n_expert > 0 {
             if hp.n_expert_used == 0 || hp.n_expert_used > hp.n_expert || hp.n_expert_used > 16 {
@@ -892,9 +904,21 @@ impl HParams {
             ensure!(f.get_u64(&key("moe_latent_size")).unwrap_or(0) == 0, "Nemotron-H latent MoE (Nemotron 3 Super) is not supported yet");
             ensure!(hp.n_expert == 0 || hp.n_ff_shexp > 0, "Nemotron-H MoE without a shared expert is not supported yet");
         }
-        if hp.arch == Arch::Gemma4 {
-            ensure!(f.get_u64(&key("embedding_length_per_layer_input")).unwrap_or(0) == 0, "Gemma 4 per-layer embeddings (E2B/E4B) are not supported yet");
-            ensure!(f.get_u64(&key("attention.shared_kv_layers")).unwrap_or(0) == 0, "Gemma 4 shared KV layers (E2B/E4B) are not supported yet");
+        if hp.n_layer_kv < hp.n_layer {
+            // As llama.cpp: shared layers read the last layer with its own
+            // cache of their kind, n_layer_kv - 2 (sliding-window) or - 1 (global).
+            ensure!(hp.n_layer_kv >= 2, "{} shared KV layers leave fewer than two with a cache", hp.n_layer - hp.n_layer_kv);
+            for l in hp.n_layer_kv..hp.n_layer {
+                let (a, s) = (&hp.layers[l], &hp.layers[hp.kv_source(l)]);
+                ensure!(
+                    a.window == s.window && a.head_dim == s.head_dim && a.n_head_kv == s.n_head_kv && a.n_rot == s.n_rot,
+                    "layer {l} shares the KV cache of layer {}, which has another shape",
+                    hp.kv_source(l)
+                );
+            }
+        }
+        if hp.n_embd_per_layer > 0 {
+            ensure!(hp.n_embd_per_layer % 32 == 0, "per-layer embeddings of {} values are not supported", hp.n_embd_per_layer);
         }
         if hp.n_nextn > 0 && hp.n_head % hp.nextn_head_kv != 0 {
             bail!("multi-token prediction block: head_count ({}) is not a multiple of head_count_kv ({})", hp.n_head, hp.nextn_head_kv);
@@ -996,6 +1020,18 @@ impl HParams {
     /// devices): `n_embd`, or Qwen 4's `hc` streams of it.
     pub fn n_resid(&self) -> usize {
         self.n_embd * self.qwen4.as_ref().map_or(1, |q| q.hc)
+    }
+
+    /// The layer whose KV cache layer `l` attends over: `l` itself, or for
+    /// Gemma 4's shared layers (from [`HParams::n_layer_kv`] on) the last
+    /// layer with its own cache of the same kind, as llama.cpp picks it.
+    pub fn kv_source(&self, l: usize) -> usize {
+        if l < self.n_layer_kv { l } else { self.n_layer_kv - if self.layers[l].window > 0 { 2 } else { 1 } }
+    }
+
+    /// Whether layer `l` reads another layer's KV cache instead of its own.
+    pub fn shares_kv(&self, l: usize) -> bool {
+        l >= self.n_layer_kv
     }
 
     /// Query heads per KV head (the GQA group size) of layer `l`.

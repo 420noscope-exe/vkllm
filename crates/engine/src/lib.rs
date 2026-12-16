@@ -9,6 +9,7 @@ pub mod json;
 pub mod kernels;
 pub mod chat;
 pub mod clip_vision;
+pub mod gemma_audio;
 pub mod gemma_vision;
 pub mod model;
 pub mod output;

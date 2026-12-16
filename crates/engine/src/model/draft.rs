@@ -3,17 +3,19 @@
 //! `image.draft` layer), following llama.cpp's `gemma4-assistant.cpp` and the
 //! `draft_mtp` path of `common/speculative.cpp`.
 //!
-//! The draft model is small (4 layers, 1024 wide, ~470M parameters) and has
-//! no key/value projections: its sliding-window layers attend over the main
-//! model's last sliding-window layer's cache, its global layer over the main
-//! model's last global layer's cache, so it lives on the main model's last
+//! The draft model is small (4 layers, 1024 wide and ~470M parameters for
+//! 26B and 31B, 256 wide for E4B) and has no key/value projections: its
+//! sliding-window layers attend over the main model's last sliding-window
+//! layer's cache, its global layer over the main model's last global
+//! layer's cache (for E2B/E4B, whose last layers reuse earlier layers'
+//! caches, the layers that hold those), so it lives on the main model's last
 //! device. One draft step takes the main model's token embedding of the
 //! previous token (× √n_embd of the main model) concatenated with a hidden
 //! state (the main model's final-normed hidden state for the first step, the
-//! draft's own projected state `h_next` after that), projects it to 1024,
-//! runs the 4 layers with queries rotated at one fixed position (the
-//! position the first drafted token will take; every draft step reuses it),
-//! and picks the next token from its own tied 1024-wide embedding (no
+//! draft's own projected state `h_next` after that), projects it to the
+//! draft's width, runs the 4 layers with queries rotated at one fixed
+//! position (the position the first drafted token will take; every draft
+//! step reuses it), and picks the next token from its own tied embedding (no
 //! softcap). `h_next = post_projection(output_norm(x))`.
 //!
 //! The main model then runs the previous token plus the drafts in one batch;
@@ -112,6 +114,13 @@ fn load_tensors(dev: &Device, gguf: &GgufFile, names: &[String]) -> Result<Vec<(
     Ok(out)
 }
 
+impl Draft {
+    /// The logits of the last draft step.
+    pub(super) fn logits(&self) -> &Buffer {
+        &self.logits
+    }
+}
+
 impl Model {
     /// Whether a draft model (Gemma 4's) or a multi-token prediction head
     /// (Nemotron 3.5's, see `mtp`) is loaded for speculative decoding.
@@ -146,10 +155,13 @@ impl Model {
         };
         ensure!(swa.len() == n_layer, "bad draft sliding_window_pattern");
 
-        // The main model's last sliding-window and last global layers, on the last device.
+        // The main model's last sliding-window and last global layers, on the
+        // last device; for E2B/E4B, whose last layers reuse earlier layers'
+        // caches, the layers that hold those caches (as llama.cpp maps them).
         let main_n = self.hp.n_layer;
         let last_swa = (0..main_n).rev().find(|&l| self.hp.attn(l).window > 0).context("main model has no sliding-window layer")?;
         let last_global = (0..main_n).rev().find(|&l| self.hp.attn(l).window == 0).context("main model has no global layer")?;
+        let (last_swa, last_global) = (self.hp.kv_source(last_swa), self.hp.kv_source(last_global));
         let shard = self.shards.last_mut().unwrap();
         let first = shard.info.layers.start;
         ensure!(
@@ -185,7 +197,7 @@ impl Model {
             let wq = take(&w("attn_q.weight"))?;
             let q_rows: u32 = wq.chunks.iter().map(|c| c.rows).sum();
             ensure!(q_rows as usize == n_head * a.head_dim, "draft layer {l}: {q_rows} query rows, expected {} heads of {}", n_head, a.head_dim);
-            ensure!(n_head == self.hp.n_head, "draft has {n_head} heads, the main model {}", self.hp.n_head);
+            ensure!(n_head % a.n_head_kv == 0, "draft has {n_head} query heads, not a multiple of the {} key/value heads it reads", a.n_head_kv);
             max_q = max_q.max(q_rows as usize);
             let out_scale = match gguf.tensor(&w("layer_output_scale.weight")) {
                 Some(ti) => {
@@ -398,8 +410,10 @@ impl Model {
                 (Some((_, merge)), Some(kern)) => (kern, merge),
                 _ => bail!("the draft model needs the flash decode kernels"),
             };
+            // A query at `pos` sees keys less than a window behind it
+            // (`pos − p < window`), as in the main model.
             let p_end = pos;
-            let p_start = if ml.window > 0 { p_end.saturating_sub(ml.window as usize) } else { 0 };
+            let p_start = if ml.window > 0 { (pos + 1).saturating_sub(ml.window as usize) } else { 0 };
             let vis = (p_end - p_start).max(1);
             let wgs = n_kv * rep_groups as usize;
             let max_splits = self.n_ctx.div_ceil(d.split_len);

@@ -32,7 +32,11 @@
 //! output projection, RMS norm, residual; norm, a GELU-gated MLP (tanh form),
 //! RMS norm, residual. Then 3×3 average pooling times √width, the optional
 //! `v.std_bias`/`v.std_scale` standardization, an RMS norm (no weight) and
-//! `mm.input_projection`. Here each head's query and key rows are stored
+//! `mm.input_projection`. The E2B/E4B encoder's linears are "clippable":
+//! scalars `<name>.input_min/max` and `.output_min/max` beside a weight clamp
+//! its input and its product (llama.cpp's `Gemma4ClippableLinear`); linears
+//! that share an input (q, k and v; the MLP's gate and up) share its clamp,
+//! which here is applied once in place. Here each head's query and key rows are stored
 //! permuted so the NeoX pairs sit side by side, which leaves q·k as it is and
 //! lets the adjacent-pair table rotation (`rope_tab`) do it.
 //!
@@ -270,6 +274,64 @@ pub fn prepare_rgb(rgb: &[u8], w: usize, h: usize, cfg: &GemmaVisionConfig) -> G
     GemmaImage { patches: vision_prep::patches(&px, tw, th, p, &norm), ph: th / p, pw: tw / p, merge: cfg.merge }
 }
 
+/// The clamps of a clippable linear (see the module docs): `[lo, hi]` of its
+/// input and of its product, where the file has them.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct Clip {
+    pub inp: Option<(f32, f32)>,
+    pub out: Option<(f32, f32)>,
+}
+
+impl Clip {
+    /// The clamps stored beside `<name>.weight` in `f`.
+    pub(crate) fn read(f: &GgufFile, name: &str) -> Result<Clip> {
+        let scalar = |suffix: &str| -> Result<Option<f32>> {
+            let n = format!("{name}.{suffix}");
+            if f.tensor(&n).is_none() {
+                return Ok(None);
+            }
+            let v = floats(f, &n)?;
+            ensure!(v.len() == 1, "{n} should hold one value");
+            Ok(Some(v[0]))
+        };
+        let pair = |lo: &str, hi: &str| -> Result<Option<(f32, f32)>> {
+            Ok(match (scalar(lo)?, scalar(hi)?) {
+                (None, None) => None,
+                (lo, hi) => Some((lo.unwrap_or(f32::MIN), hi.unwrap_or(f32::MAX))),
+            })
+        };
+        Ok(Clip { inp: pair("input_min", "input_max")?, out: pair("output_min", "output_max")? })
+    }
+
+    /// Clamps `n` floats of `x` to the input range.
+    pub(crate) fn input(&self, ops: &Ops, rec: &mut Recorder, x: gpu::BufferSlice, n: usize) -> Result<()> {
+        match self.inp {
+            Some((lo, hi)) => ops.clamp(rec, x, n, lo, hi),
+            None => Ok(()),
+        }
+    }
+
+    /// Clamps `n` floats of `y` to the output range.
+    pub(crate) fn output(&self, ops: &Ops, rec: &mut Recorder, y: gpu::BufferSlice, n: usize) -> Result<()> {
+        match self.out {
+            Some((lo, hi)) => ops.clamp(rec, y, n, lo, hi),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Clamps of one encoder layer's linears.
+#[derive(Default)]
+struct Clips {
+    q: Clip,
+    k: Clip,
+    v: Clip,
+    out: Clip,
+    gate: Clip,
+    up: Clip,
+    down: Clip,
+}
+
 /// One encoder layer.
 struct Block {
     /// Gemma 3: LayerNorms as `[weight − 1 | bias]` (see `Ops::ln_mod_eps`);
@@ -290,6 +352,7 @@ struct Block {
     gate: Option<Mat>,
     up: Mat,
     down: Mat,
+    clips: Clips,
 }
 
 /// Activations, sized for the largest image.
@@ -404,9 +467,11 @@ impl GemmaVision {
             ensure!(v.len() == m, "{b} should hold {m} values");
             Ok(Some(v))
         };
-        // Gemma 4's clippable linears: clamps around a product are not supported.
-        if let Some(t) = f.tensors.iter().find(|t| t.name.ends_with(".input_max") || t.name.ends_with(".output_max")) {
-            bail!("projectors with clamped products ({}) are not supported", t.name);
+        // Gemma 4's clippable linears (see `Clip`): only in its layers. (The
+        // audio encoder's, `a.*`, are its own.)
+        let clamp = |t: &&TensorInfo| t.name.ends_with("_min") || t.name.ends_with("_max");
+        if let Some(t) = f.tensors.iter().filter(|t| !t.name.starts_with("a.")).find(clamp) {
+            ensure!(!gemma3 && t.name.starts_with("v.blk."), "clamped products outside the encoder's layers ({}) are not supported", t.name);
         }
         let mat = |ops: &mut Ops, rec: &mut Recorder, name: &str, m: usize, k: usize, permute: bool| -> Result<Mat> {
             let t = tensor(f, &format!("{name}.weight"))?;
@@ -453,6 +518,17 @@ impl GemmaVision {
             let norm = |ops: &mut Ops, rec: &mut Recorder, name: &str| -> Result<Buffer> {
                 if gemma3 { ln(ops, rec, name, w) } else { rms(ops, rec, name, w, false) }
             };
+            let clips = Clips {
+                q: Clip::read(f, &format!("{p}.attn_q"))?,
+                k: Clip::read(f, &format!("{p}.attn_k"))?,
+                v: Clip::read(f, &format!("{p}.attn_v"))?,
+                out: Clip::read(f, &format!("{p}.attn_out"))?,
+                gate: Clip::read(f, &format!("{p}.ffn_gate"))?,
+                up: Clip::read(f, &up_name)?,
+                down: Clip::read(f, &down_name)?,
+            };
+            ensure!(clips.q.inp == clips.k.inp && clips.q.inp == clips.v.inp, "{p}: q, k and v clamp their shared input differently");
+            ensure!(clips.gate.inp == clips.up.inp, "{p}: the MLP's gate and up clamp their shared input differently");
             blocks.push(Block {
                 ln1: norm(&mut ops, &mut rec, &format!("{p}.ln1"))?,
                 ln2: norm(&mut ops, &mut rec, &format!("{p}.ln2"))?,
@@ -467,6 +543,7 @@ impl GemmaVision {
                 gate: if rope { Some(mat(&mut ops, &mut rec, &format!("{p}.ffn_gate"), cfg.n_ff, w, false)?) } else { None },
                 up: mat(&mut ops, &mut rec, &up_name, cfg.n_ff, w, false)?,
                 down: mat(&mut ops, &mut rec, &down_name, w, cfg.n_ff, false)?,
+                clips,
             });
         }
         // The patch embedding as an f32 matrix (`[width][channel][y][x]`).
@@ -720,10 +797,15 @@ fn run_block(ops: &Ops, rec: &mut Recorder, c: &GemmaVisionConfig, b: &Block, ac
             ops.ln_mod_eps(rec, fs(x, 0, nw), wt.whole(), fs(y, 0, nw), n, w, 0, w, c.eps)
         }
     };
+    let cl = &b.clips;
     norm(rec, &act.x, &b.ln1, &act.s)?;
+    cl.q.input(ops, rec, fs(&act.s, 0, nw), nw)?;
     ops.matmul(rec, &b.q, fs(&act.s, 0, nw), fs(&act.q, 0, nw), n, w, 0, false)?;
     ops.matmul(rec, &b.k, fs(&act.s, 0, nw), fs(&act.k, 0, nw), n, w, 0, false)?;
     ops.matmul(rec, &b.v, fs(&act.s, 0, nw), fs(&act.v, 0, nw), n, w, 0, false)?;
+    cl.q.output(ops, rec, fs(&act.q, 0, nw), nw)?;
+    cl.k.output(ops, rec, fs(&act.k, 0, nw), nw)?;
+    cl.v.output(ops, rec, fs(&act.v, 0, nw), nw)?;
     let (q, k, v, scale) = if let (Some(qn), Some(kn)) = (&b.q_norm, &b.k_norm) {
         // Per-head norms of q and k (weighted) and v (not), then the 2-D rotary embedding.
         let rows = n * c.n_head;
@@ -757,7 +839,9 @@ fn run_block(ops: &Ops, rec: &mut Recorder, c: &GemmaVisionConfig, b: &Block, ac
     ops.attention(rec, fs(q, 0, nw), fs(k, 0, nw), fs(v, 0, nw), fs(o, 0, nw), p, hd)?;
     match &b.post_attn {
         Some(pn) => {
+            cl.out.input(ops, rec, fs(o, 0, nw), nw)?;
             ops.matmul(rec, &b.out, fs(o, 0, nw), fs(&act.k, 0, nw), n, w, 0, false)?;
+            cl.out.output(ops, rec, fs(&act.k, 0, nw), nw)?;
             ops.rms_norm_add(rec, fs(&act.k, 0, nw), pn.whole(), fs(&act.x, 0, nw), n, w, c.eps)?;
         }
         None => ops.matmul(rec, &b.out, fs(o, 0, nw), fs(&act.x, 0, nw), n, w, 0, true)?,
@@ -769,11 +853,16 @@ fn run_block(ops: &Ops, rec: &mut Recorder, c: &GemmaVisionConfig, b: &Block, ac
         let s = fs(&act.s, t0 * w, nt * w);
         match (&b.gate, &b.post_ffn) {
             (Some(gate), Some(pn)) => {
+                cl.up.input(ops, rec, fs(&act.s, t0 * w, nt * w), nt * w)?;
                 ops.matmul(rec, gate, s, hid, nt, ff, 0, false)?;
                 ops.matmul(rec, &b.up, fs(&act.s, t0 * w, nt * w), fs(&act.hidden2, 0, nt * ff), nt, ff, 0, false)?;
+                cl.gate.output(ops, rec, fs(&act.hidden, 0, nt * ff), nt * ff)?;
+                cl.up.output(ops, rec, fs(&act.hidden2, 0, nt * ff), nt * ff)?;
                 let gp = GluParams { n: (nt * ff) as u32, mode: 1, alpha: 0.0, limit: 0.0 };
                 rec.dispatch(&ops.k.glu, &[fs(&act.hidden, 0, nt * ff), fs(&act.hidden2, 0, nt * ff)], gp.bytes(), groups_1d((nt * ff) as u64, 256))?;
+                cl.down.input(ops, rec, fs(&act.hidden, 0, nt * ff), nt * ff)?;
                 ops.matmul(rec, &b.down, fs(&act.hidden, 0, nt * ff), fs(&act.att, t0 * w, nt * w), nt, w, 0, false)?;
+                cl.down.output(ops, rec, fs(&act.att, t0 * w, nt * w), nt * w)?;
                 ops.rms_norm_add(rec, fs(&act.att, t0 * w, nt * w), pn.whole(), fs(&act.x, t0 * w, nt * w), nt, w, c.eps)?;
             }
             _ => {

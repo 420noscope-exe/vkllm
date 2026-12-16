@@ -116,7 +116,7 @@ fn strip(s: &str) -> &str {
 /// A tool as Ollama's `api.Tool` serialises it: `type` then `function`
 /// (`name`, `description` if any, `parameters` with `type`, `$defs`,
 /// `items`, `required`, `properties` first), as an ordered list of pairs.
-fn tool_value(t: &Value) -> Ordered {
+pub(super) fn tool_value(t: &Value) -> Ordered {
     let f = t.get("function").unwrap_or(t);
     let mut func = vec![("name".to_owned(), Ordered::Plain(f.get("name").cloned().unwrap_or(Value::String(String::new()))))];
     if let Some(d) = f.get("description").filter(|d| d.as_str().is_some_and(|s| !s.is_empty())) {
@@ -169,7 +169,7 @@ fn property(p: &Value, keys: &[&str]) -> Ordered {
 }
 
 /// JSON whose object keys keep a chosen order.
-enum Ordered {
+pub(super) enum Ordered {
     Plain(Value),
     Object(Vec<(String, Ordered)>),
 }
@@ -180,7 +180,7 @@ fn python_json(v: &Value) -> String {
 }
 
 /// [`python_json`] with chosen key orders.
-fn ordered_json(v: &Ordered) -> String {
+pub(super) fn ordered_json(v: &Ordered) -> String {
     let mut out = String::new();
     write_json(v, &mut out);
     out

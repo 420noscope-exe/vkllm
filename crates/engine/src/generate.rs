@@ -137,6 +137,13 @@ pub fn generate(model: &mut Model, prompt: &[u32], params: &GenerateParams, on_t
     // Too long for the context: keep the first `num_keep` tokens and the end.
     let limit = model.n_ctx.saturating_sub(params.num_predict.unwrap_or(0).min(model.n_ctx / 4)).max(2) - 1;
     if prompt.len() > limit {
+        // Cutting through an image's placeholders would leave half an image.
+        anyhow::ensure!(
+            !prompt.contains(&crate::model::IMAGE_EMBD),
+            "the prompt with its images ({} tokens) doesn't fit the context ({} tokens)",
+            prompt.len(),
+            model.n_ctx
+        );
         let keep = params.num_keep.min(limit / 2);
         let tail = limit - keep;
         let mut p = prompt[..keep].to_vec();
@@ -215,7 +222,8 @@ pub fn generate(model: &mut Model, prompt: &[u32], params: &GenerateParams, on_t
             // stays, since its positions change).
             let keep = params.num_keep.min(context.len() / 2);
             let drop = (context.len() - keep) / 2;
-            if drop == 0 {
+            // As llama.cpp's server: no shifting a context that holds images.
+            if drop == 0 || context.contains(&crate::model::IMAGE_EMBD) {
                 reason = DoneReason::Length;
                 break;
             }
@@ -247,8 +255,9 @@ pub fn generate(model: &mut Model, prompt: &[u32], params: &GenerateParams, on_t
 /// output, and penalties that `Sampler::penalize_top` applies exactly (rows
 /// are verified without penalties, which are then applied on the host to `k`
 /// plus the penalty window's worth of candidates). `$VKLLM_DRAFT=<n>` sets
-/// the count, else the `draft_num_predict` option (nemotron-3.5-lightning's
-/// params set 2); `0` turns drafting off; at most [`Model::max_draft`].
+/// the count, else the `draft_num_predict` option (the Ollama params of
+/// nemotron-3.5-lightning and qwen3.6:35b set 2, qwen3.6:27b's 3); `0` turns
+/// drafting off; at most [`Model::max_draft`].
 /// Without either, it drafts 3 only at temperature ≤ 0.5: on gemma4:31b that
 /// made greedy code 26% faster, while at temperature 1 too few drafts were
 /// accepted to pay for verifying them.

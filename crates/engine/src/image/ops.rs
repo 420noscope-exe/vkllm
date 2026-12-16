@@ -67,6 +67,9 @@ const GN_CHUNK: u32 = 4096;
 /// integrated GPU does ~0.3 TFLOP/s.
 pub const SUBMIT_FLOPS: f64 = 1e11;
 
+/// Head widths [`Ops::attention`] has kernels for.
+pub const ATTENTION_HEADS: [usize; 4] = [128, 80, 72, 64];
+
 /// The diffusion kernels and helpers on one device, plus the LLM
 /// [`Kernels`] for matmuls, RMS norm and adds. Splits recorded work into
 /// submissions of at most [`SUBMIT_FLOPS`] (see [`Ops::spend`]).
@@ -77,6 +80,8 @@ pub struct Ops {
     pub k: Kernels,
     flash: Kernel,
     flash_d80: Kernel,
+    flash_d72: Kernel,
+    flash_d64: Kernel,
     ln_mod: Kernel,
     gate_add: Kernel,
     rope_tab: Kernel,
@@ -146,6 +151,8 @@ impl Ops {
             k: Kernels::new(dev)?,
             flash: make(dev, "flash_attn", &[Read, Read, Read, Write], size_of::<FlashParams>())?,
             flash_d80: make(dev, "flash_attn_d80", &[Read, Read, Read, Write], size_of::<FlashParams>())?,
+            flash_d72: make(dev, "flash_attn_d72", &[Read, Read, Read, Write], size_of::<FlashParams>())?,
+            flash_d64: make(dev, "flash_attn_d64", &[Read, Read, Read, Write], size_of::<FlashParams>())?,
             ln_mod: make(dev, "ln_mod", &[Read, Read, Write], size_of::<LnModParams>())?,
             gate_add: make(dev, "gate_add", &[ReadWrite, Read, Read], size_of::<GateAddParams>())?,
             rope_tab: make(dev, "rope_tab", &[ReadWrite, Read], size_of::<RopeTabParams>())?,
@@ -376,12 +383,15 @@ impl Ops {
         Ok(())
     }
 
-    /// Attention over `[token][head][dim]` layouts with 128- or 80-wide heads (see flash_attn.wgsl).
+    /// Attention over `[token][head][dim]` layouts with heads 128, 80, 72 or
+    /// 64 wide ([`ATTENTION_HEADS`]; see flash_attn.wgsl).
     #[allow(clippy::too_many_arguments)]
     pub fn attention(&self, rec: &mut Recorder, q: BufferSlice, k: BufferSlice, v: BufferSlice, o: BufferSlice, p: FlashParams, head_dim: usize) -> Result<()> {
         let kern = match head_dim {
             128 => &self.flash,
             80 => &self.flash_d80,
+            72 => &self.flash_d72,
+            64 => &self.flash_d64,
             _ => anyhow::bail!("no attention kernel for head size {head_dim}"),
         };
         let qb = 64u32;
@@ -467,6 +477,12 @@ impl Ops {
     /// In-place GELU (exact, erf form) of `n` floats.
     pub fn gelu(&self, rec: &mut Recorder, x: BufferSlice, n: usize) -> Result<()> {
         let p = EwParams { n: n as u32, mode: 4, a: 0.0, b: 0.0 };
+        rec.dispatch(&self.ew, &[x, self.dummy.whole()], p.bytes(), groups_1d(n as u64, 256))
+    }
+
+    /// In-place GELU, tanh approximation (`gelu_pytorch_tanh`), of `n` floats.
+    pub fn gelu_tanh(&self, rec: &mut Recorder, x: BufferSlice, n: usize) -> Result<()> {
+        let p = EwParams { n: n as u32, mode: 5, a: 0.0, b: 0.0 };
         rec.dispatch(&self.ew, &[x, self.dummy.whole()], p.bytes(), groups_1d(n as u64, 256))
     }
 

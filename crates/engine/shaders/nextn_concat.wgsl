@@ -1,4 +1,4 @@
-// Input of Nemotron-H's multi-token prediction ("NextN") head: for each of
+// Input of a multi-token prediction ("NextN") head (Nemotron-H, Qwen 3.5/3.6): for each of
 // `rows` rows r,
 //   CAT[r] = [ rms(E[e_off + r]) * WE ; rms(h(r)) * WH ]   (2 * n floats)
 // where E holds token embeddings and h(r) is a hidden state of the main

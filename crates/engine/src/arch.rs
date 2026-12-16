@@ -45,12 +45,19 @@ pub enum Arch {
     /// layer, and an n-gram hash embedding table (Engram) read on the host
     /// (see `model/qwen4.rs`).
     Qwen4,
+    /// Qwen 3.5 and 3.6 (`qwen35`, dense, e.g. qwen3.6:27b; `qwen35moe`, e.g.
+    /// qwen3.6:35b): Gated DeltaNet linear attention in three layers of four
+    /// and gated full attention in the fourth, each layer with a pre-norm
+    /// and plain residuals, then a SwiGLU FFN or a mixture of experts with a
+    /// sigmoid-gated shared expert (see `model/qwen35.rs`).
+    Qwen35,
 }
 
 impl Arch {
     /// The family for a GGUF architecture name (`llama`, `mistral`, `qwen2`,
     /// `qwen3`, `qwen3moe`, `gpt-oss`, `gptoss`, `gemma3`, `gemma4`,
-    /// `nemotron_h`, `nemotron_h_moe`, `mllama`, `qwen4exp`), or `None` if unsupported.
+    /// `nemotron_h`, `nemotron_h_moe`, `mllama`, `qwen4exp`, `qwen35`,
+    /// `qwen35moe`), or `None` if unsupported.
     pub fn from_name(name: &str) -> Option<Self> {
         Some(match name {
             "llama" | "mistral" => Arch::Llama,
@@ -63,6 +70,7 @@ impl Arch {
             "nemotron_h" | "nemotron_h_moe" => Arch::NemotronH,
             "mllama" => Arch::Mllama,
             "qwen4exp" => Arch::Qwen4,
+            "qwen35" | "qwen35moe" => Arch::Qwen35,
             _ => return None,
         })
     }
@@ -112,8 +120,9 @@ pub enum LayerKind {
     /// no RoPE), then a gated feed-forward network. Tokens before the image
     /// (and every token when there is no image) pass through unchanged.
     CrossAttention,
-    /// Qwen 4: Gated DeltaNet linear attention (no KV cache: a fixed-size
-    /// state per value head), then the feed-forward network.
+    /// Qwen 3.5, 3.6 and 4: Gated DeltaNet linear attention (no KV cache: a
+    /// fixed-size state per value head, see [`DeltaNet`]), then the
+    /// feed-forward network.
     DeltaNet,
 }
 
@@ -159,8 +168,8 @@ impl Ssm {
     }
 }
 
-/// Qwen 4's Gated DeltaNet shapes (GGUF `ssm.*`, as llama.cpp reads them
-/// for `qwen4exp`).
+/// Gated DeltaNet shapes of Qwen 3.5, 3.6 and 4 (GGUF `ssm.*`, as
+/// llama.cpp reads them for `qwen35`, `qwen35moe` and `qwen4exp`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeltaNet {
     /// Width of the causal convolution over q, k and v (`ssm.conv_kernel`).
@@ -176,6 +185,28 @@ pub struct DeltaNet {
 }
 
 impl DeltaNet {
+    /// Reads `{arch}.ssm.conv_kernel`, `ssm.group_count`, `ssm.time_step_rank`
+    /// and `ssm.state_size`, and checks `ssm.inner_size` (the value width)
+    /// when the file has it.
+    fn from_gguf(f: &GgufFile, arch: &str) -> Result<Self> {
+        let key = |k: &str| format!("{arch}.{k}");
+        let req = |k: &str| f.get_u64(&key(k)).map(|v| v as usize).with_context(|| format!("missing {}", key(k)));
+        let delta = DeltaNet {
+            d_conv: req("ssm.conv_kernel")?,
+            n_k_head: req("ssm.group_count")?,
+            n_v_head: req("ssm.time_step_rank")?,
+            head_dim: req("ssm.state_size")?,
+        };
+        ensure!(
+            delta.d_conv >= 2 && delta.n_k_head > 0 && delta.head_dim > 0 && delta.n_v_head % delta.n_k_head == 0,
+            "unsupported linear attention shape {delta:?}"
+        );
+        if let Some(inner) = f.get_u64(&key("ssm.inner_size")) {
+            ensure!(inner as usize == delta.value_dim(), "{} ({inner}) is not the value width {}", key("ssm.inner_size"), delta.value_dim());
+        }
+        Ok(delta)
+    }
+
     /// Query (or key) channels: `n_k_head * head_dim`.
     pub fn key_dim(&self) -> usize {
         self.n_k_head * self.head_dim
@@ -314,8 +345,6 @@ pub struct Qwen4Shape {
     pub hc: usize,
     /// Width of the low-rank gate of each stream mixer (`hyper_connection.low_rank`).
     pub hc_rank: usize,
-    /// Linear-attention shapes.
-    pub delta: DeltaNet,
     /// The QSA indexer of the full-attention layers (`None`: dense attention).
     pub indexer: Option<Indexer>,
     /// The Engram table, if the model has one.
@@ -323,9 +352,10 @@ pub struct Qwen4Shape {
 }
 
 impl Qwen4Shape {
-    /// Reads the `{arch}.hyper_connection.*`, `ssm.*`, `attention.indexer.*`,
+    /// Reads the `{arch}.hyper_connection.*`, `attention.indexer.*`,
     /// `attention.compress_ratios` and `ple.*` keys (as llama.cpp's
-    /// `qwen4exp` loader does), for a trunk of `n_layer` layers.
+    /// `qwen4exp` loader does), for a trunk of `n_layer` layers. (The
+    /// linear-attention shapes are [`HParams::delta`].)
     fn from_gguf(f: &GgufFile, arch: &str, n_layer: usize) -> Result<Self> {
         let key = |k: &str| format!("{arch}.{k}");
         let req = |k: &str| f.get_u64(&key(k)).map(|v| v as usize).with_context(|| format!("missing {}", key(k)));
@@ -333,19 +363,6 @@ impl Qwen4Shape {
         let hc = req("hyper_connection.count")?;
         let hc_rank = req("hyper_connection.low_rank")?;
         ensure!(hc > 1 && hc_rank > 0, "bad hyper-connection shape ({hc} streams, rank {hc_rank})");
-        let delta = DeltaNet {
-            d_conv: req("ssm.conv_kernel")?,
-            n_k_head: req("ssm.group_count")?,
-            n_v_head: req("ssm.time_step_rank")?,
-            head_dim: req("ssm.state_size")?,
-        };
-        ensure!(
-            delta.d_conv >= 2 && delta.n_k_head > 0 && delta.head_dim > 0 && delta.n_v_head % delta.n_k_head == 0,
-            "unsupported linear attention shape {delta:?}"
-        );
-        if let Some(inner) = f.get_u64(&key("ssm.inner_size")) {
-            ensure!(inner as usize == delta.value_dim(), "{} ({inner}) is not the value width {}", key("ssm.inner_size"), delta.value_dim());
-        }
         // One block size for every QSA layer; 0 marks a layer without one.
         let ratios: Vec<usize> = match ints("attention.compress_ratios") {
             Some(v) => v.iter().map(|&r| r.max(0) as usize).collect(),
@@ -396,7 +413,7 @@ impl Qwen4Shape {
             }
             _ => None,
         };
-        Ok(Qwen4Shape { hc, hc_rank, delta, indexer, ple })
+        Ok(Qwen4Shape { hc, hc_rank, indexer, ple })
     }
 
     /// The table rows the Engram layer reads, `max(offset + vocab size)`.
@@ -531,8 +548,17 @@ pub struct HParams {
     /// LayerNorm epsilon (`attention.layer_norm_epsilon`): the Nemotron-H
     /// multi-token prediction head ends in a mean-centred LayerNorm.
     pub norm_eps: f32,
-    /// Qwen 4's hyper-connections, linear attention, QSA and Engram shapes.
+    /// Qwen 4's hyper-connections, QSA and Engram shapes.
     pub qwen4: Option<Qwen4Shape>,
+    /// Gated DeltaNet shapes, for models with [`LayerKind::DeltaNet`]
+    /// layers (Qwen 3.5, 3.6 and 4).
+    pub delta: Option<DeltaNet>,
+    /// M-RoPE sections (`rope.dimension_sections`, rotated pairs per
+    /// position component: temporal, height, width, extra); all 0 without
+    /// them. Qwen 3.5/3.6: `[11, 11, 10, 0]`, interleaved as in Qwen3-VL.
+    /// Text has the same position in every component, which is plain
+    /// RoPE; image tokens differ (see `qk_rope_store_mrope`).
+    pub rope_sections: [u32; 4],
 }
 
 impl HParams {
@@ -541,7 +567,7 @@ impl HParams {
     pub fn from_gguf(f: &GgufFile) -> Result<Self> {
         let arch_name = f.architecture().context("GGUF has no general.architecture")?.to_owned();
         let Some(arch) = Arch::from_name(&arch_name) else {
-            bail!("architecture {arch_name:?} is not supported yet (supported: llama, mistral, qwen2, qwen3, qwen3moe, gpt-oss, gemma3, gemma4, nemotron_h, nemotron_h_moe, mllama, qwen4exp)");
+            bail!("architecture {arch_name:?} is not supported yet (supported: llama, mistral, qwen2, qwen3, qwen3moe, gpt-oss, gemma3, gemma4, nemotron_h, nemotron_h_moe, mllama, qwen4exp, qwen35, qwen35moe)");
         };
         let key = |k: &str| format!("{arch_name}.{k}");
         let req = |k: &str| f.get_u64(&key(k)).map(|v| v as usize).with_context(|| format!("missing {}", key(k)));
@@ -550,11 +576,14 @@ impl HParams {
         // Nemotron-H: no KV heads marks a block without attention.
         let hybrid = arch == Arch::NemotronH;
         let qwen4 = arch == Arch::Qwen4;
+        let qwen35 = arch == Arch::Qwen35;
+        // Both have Gated DeltaNet layers between their attention layers.
+        let gdn = qwen4 || qwen35;
         // `block_count` includes the multi-token prediction blocks that
-        // Nemotron 3.5 Lightning and Qwen 4 append after their trunk (as
-        // llama.cpp does); the per-layer arrays below cover them too.
+        // Nemotron 3.5 Lightning, Qwen 3.5/3.6 and Qwen 4 append after their
+        // trunk (as llama.cpp does); the per-layer arrays below cover them too.
         let n_layer_all = req("block_count")?;
-        let n_nextn = if hybrid || qwen4 { f.get_u64(&key("nextn_predict_layers")).unwrap_or(0) as usize } else { 0 };
+        let n_nextn = if hybrid || gdn { f.get_u64(&key("nextn_predict_layers")).unwrap_or(0) as usize } else { 0 };
         ensure!(n_nextn <= 1, "{arch_name} with {n_nextn} multi-token prediction blocks is not supported yet (only 1)");
         ensure!(n_nextn < n_layer_all, "bad {}", key("nextn_predict_layers"));
         let n_layer = n_layer_all - n_nextn;
@@ -576,8 +605,11 @@ impl HParams {
                 ensure!(v.len() == n_layer_all && v.iter().all(|&n| n >= 0), "bad per-layer {}", key("feed_forward_length"));
                 v.into_iter().map(|n| n as usize).collect()
             }
-            // Qwen 4 has no dense layers, and may not say how wide they would be.
-            None if qwen4 => vec![f.get_u64(&key("feed_forward_length")).or_else(|| f.get_u64(&key("expert_feed_forward_length"))).unwrap_or(0) as usize; n_layer_all],
+            // Qwen 4 and Qwen 3.5's mixtures of experts have no dense layers,
+            // and may not say how wide they would be.
+            None if qwen4 || arch_name == "qwen35moe" => {
+                vec![f.get_u64(&key("feed_forward_length")).or_else(|| f.get_u64(&key("expert_feed_forward_length"))).unwrap_or(0) as usize; n_layer_all]
+            }
             None => vec![req("feed_forward_length")?; n_layer_all],
         };
         ff_lens.truncate(n_layer);
@@ -592,9 +624,10 @@ impl HParams {
         } else {
             Vec::new()
         };
-        // Qwen 4: linear attention except in every `full_attention_interval`-th
-        // layer, unless `attention.recurrent_layers` lists them (as llama.cpp reads it).
-        let recurrent: Vec<bool> = if qwen4 {
+        // Qwen 3.5/3.6 and 4: linear attention except in every
+        // `full_attention_interval`-th layer, unless `attention.recurrent_layers`
+        // lists them (as llama.cpp reads it).
+        let recurrent: Vec<bool> = if gdn {
             match f.get_array(&key("attention.recurrent_layers")).and_then(|a| a.as_i64_vec()) {
                 Some(v) => {
                     ensure!(v.len() >= n_layer, "bad {}", key("attention.recurrent_layers"));
@@ -612,7 +645,7 @@ impl HParams {
         let kinds: Vec<LayerKind> = (0..n_layer)
             .map(|l| match (hybrid, kv_heads[l] > 0, ff_lens[l] > 0) {
                 _ if cross.contains(&l) => LayerKind::CrossAttention,
-                _ if qwen4 && recurrent[l] => LayerKind::DeltaNet,
+                _ if gdn && recurrent[l] => LayerKind::DeltaNet,
                 (false, _, _) => LayerKind::Transformer,
                 (true, true, _) => LayerKind::Attention,
                 (true, false, true) => LayerKind::Ffn,
@@ -758,11 +791,19 @@ impl HParams {
             n_rot: layers.iter().map(|a| a.n_rot).max().unwrap_or(n_rot),
             rope_base,
             rope_freq_scale,
-            // Qwen 4's interleaved M-RoPE is plain NeoX RoPE for text, whose
-            // position is the same in every section.
+            // Qwen 3.5's and 4's interleaved M-RoPE is plain NeoX RoPE for
+            // text, whose position is the same in every section.
             rope_mode: match arch {
                 Arch::Llama | Arch::Mllama => 0,
-                Arch::Qwen2 | Arch::Qwen3 | Arch::Qwen3Moe | Arch::GptOss | Arch::Gemma3 | Arch::Gemma4 | Arch::NemotronH | Arch::Qwen4 => 1,
+                Arch::Qwen2
+                | Arch::Qwen3
+                | Arch::Qwen3Moe
+                | Arch::GptOss
+                | Arch::Gemma3
+                | Arch::Gemma4
+                | Arch::NemotronH
+                | Arch::Qwen4
+                | Arch::Qwen35 => 1,
             },
             rope_scaling,
             rms_eps: f.get_f32(&key("attention.layer_norm_rms_epsilon")).unwrap_or(1e-5),
@@ -775,8 +816,8 @@ impl HParams {
                     norm: f.get_bool(&key("expert_weights_norm")).unwrap_or(false),
                     scale: f.get_f32(&key("expert_weights_scale")).filter(|&s| s > 0.0).unwrap_or(1.0),
                 },
-                // Qwen 4 always renormalises (llama.cpp passes norm_w = true).
-                Arch::Qwen4 => Gating::SoftmaxTopK { norm: true },
+                // Qwen 3.5 and 4 always renormalise (llama.cpp passes norm_w = true).
+                Arch::Qwen4 | Arch::Qwen35 => Gating::SoftmaxTopK { norm: true },
                 _ => Gating::SoftmaxTopK { norm: f.get_bool(&key("expert_weights_norm")).unwrap_or(matches!(arch, Arch::Qwen3Moe | Arch::Gemma4)) },
             },
             activation: match arch {
@@ -802,12 +843,24 @@ impl HParams {
             logit_softcap: if gemma { f.get_f32(&key("final_logit_softcapping")).unwrap_or(0.0).max(0.0) } else { 0.0 },
             kinds,
             ssm,
-            n_ff_shexp: if hybrid || qwen4 { f.get_u64(&key("expert_shared_feed_forward_length")).unwrap_or(0) as usize } else { 0 },
+            n_ff_shexp: if hybrid || gdn { f.get_u64(&key("expert_shared_feed_forward_length")).unwrap_or(0) as usize } else { 0 },
             n_cross_ctx,
             n_nextn,
             nextn_head_kv,
             norm_eps: f.get_f32(&key("attention.layer_norm_epsilon")).unwrap_or(1e-5),
             qwen4: if qwen4 { Some(Qwen4Shape::from_gguf(f, &arch_name, n_layer)?) } else { None },
+            delta: if gdn { Some(DeltaNet::from_gguf(f, &arch_name)?) } else { None },
+            rope_sections: match f.get_array(&key("rope.dimension_sections")).and_then(|a| a.as_i64_vec()) {
+                Some(v) => {
+                    ensure!(v.len() <= 4 && v.iter().all(|&s| (0..=4096).contains(&s)), "bad {}", key("rope.dimension_sections"));
+                    let mut s = [0u32; 4];
+                    for (d, &x) in s.iter_mut().zip(&v) {
+                        *d = x as u32;
+                    }
+                    s
+                }
+                None => [0; 4],
+            },
             arch_name: arch_name.clone(),
         };
         if hp.n_expert > 0 {
@@ -818,8 +871,11 @@ impl HParams {
                 hp.n_ff_exp = hp.n_ff;
             }
         }
-        if matches!(hp.arch, Arch::Qwen3Moe | Arch::GptOss) && hp.n_expert == 0 {
+        if (matches!(hp.arch, Arch::Qwen3Moe | Arch::GptOss) || hp.arch_name == "qwen35moe") && hp.n_expert == 0 {
             bail!("{} model has no experts", hp.arch_name);
+        }
+        if hp.arch_name == "qwen35" {
+            ensure!(hp.n_expert == 0 && hp.n_ff > 0, "qwen35 model without a dense feed-forward network");
         }
         if hp.arch == Arch::NemotronH {
             ensure!(
@@ -922,11 +978,11 @@ impl HParams {
         self.kinds[l] == LayerKind::CrossAttention
     }
 
-    /// Whether the model keeps a recurrent state (Mamba2 blocks, Qwen 4's
-    /// linear attention and Engram convolution), which can only move
+    /// Whether the model keeps a recurrent state (Mamba2 blocks, Gated
+    /// DeltaNet layers, Qwen 4's Engram convolution), which can only move
     /// forward: such caches can't be rewound or saved aside.
     pub fn is_recurrent(&self) -> bool {
-        self.ssm.is_some() || self.qwen4.is_some()
+        self.ssm.is_some() || self.delta.is_some() || self.qwen4.is_some()
     }
 
     /// Floats of hidden state per token between layers (and between

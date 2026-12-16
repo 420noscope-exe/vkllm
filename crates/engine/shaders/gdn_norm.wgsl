@@ -1,7 +1,7 @@
-// Qwen 4's gated output norm of the Gated DeltaNet, in place on Y
-// ([t][h][hd]): an RMS norm per head times W, gated by the sigmoid of Z
-// (Qwen 3.5 used silu here):
-//   Y[t][h][j] = Y[t][h][j] / sqrt(mean_j Y^2 + eps) * W[j] * sigmoid(Z[t * z_stride + z_off + h * hd + j])
+// The gated output norm of the Gated DeltaNet, in place on Y ([t][h][hd]):
+// an RMS norm per head times W, gated by sigmoid(z) (Qwen 4) or, with
+// `silu`, by silu(z) = z * sigmoid(z) (Qwen 3.5 and 3.6):
+//   Y[t][h][j] = Y[t][h][j] / sqrt(mean_j Y^2 + eps) * W[j] * gate(Z[t * z_stride + z_off + h * hd + j])
 // One workgroup per (head, token).
 struct Params {
     n_tok: u32,
@@ -10,6 +10,7 @@ struct Params {
     z_stride: u32,
     z_off: u32,
     eps: f32,
+    silu: u32,
 }
 var<immediate> P: Params;
 
@@ -43,6 +44,10 @@ fn main(
     let zb = t * P.z_stride + P.z_off + h * P.hd;
     for (var i = li; i < P.hd; i += 128u) {
         let z = Z[zb + i];
-        Y[base + i] = Y[base + i] * scale * W[i] / (1.0 + exp(-z));
+        var g = 1.0 / (1.0 + exp(-z));
+        if (P.silu != 0u) {
+            g *= z;
+        }
+        Y[base + i] = Y[base + i] * scale * W[i] * g;
     }
 }

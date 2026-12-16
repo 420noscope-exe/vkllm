@@ -70,7 +70,8 @@ pub struct RunArgs {
     /// Image models: where to save the PNG (default: a name from the prompt).
     #[arg(long, short)]
     pub output: Option<std::path::PathBuf>,
-    /// Llama 3.2 Vision: an image (PNG, JPEG or WebP) to ask about. It goes
+    /// Llama 3.2 Vision, Qwen 3.5/3.6 (with the projector the model store
+    /// holds for them): an image (PNG, JPEG or WebP) to ask about. It goes
     /// with the first message (and the first after `/clear`).
     #[arg(long, short = 'i')]
     pub image: Option<std::path::PathBuf>,
@@ -162,9 +163,16 @@ pub fn load(
         local.as_ref().map(|l| l.draft_path(store)).transpose()?.flatten()
     };
     let reserve_last = engine::model::draft_reserve(draft.as_deref());
-    // Nemotron 3.5's multi-token prediction head: only when $VKLLM_DRAFT asks for drafts.
+    // Multi-token prediction heads: Qwen 3.5/3.6's unless $VKLLM_DRAFT is 0,
+    // Nemotron 3.5's only when it asks for drafts.
     let nextn = engine::model::nextn_from_env();
-    let opts = LoadOptions { devices, split, n_ctx: ctx, n_batch: batch, profile, reserve_last, nextn, ..Default::default() };
+    // Qwen 3.5/3.6's image encoder ($VKLLM_VISION=0: don't load it).
+    let projector = if std::env::var("VKLLM_VISION").as_deref() == Ok("0") {
+        None
+    } else {
+        local.as_ref().map(|l| l.projector_path(store)).transpose()?.flatten()
+    };
+    let opts = LoadOptions { devices, split, n_ctx: ctx, n_batch: batch, profile, reserve_last, nextn, projector, ..Default::default() };
     let t = std::time::Instant::now();
     let mut m = Model::load(&instance, &path, &opts)?;
     eprintln!("loaded {} in {:.1}s", model, t.elapsed().as_secs_f64());
@@ -231,11 +239,16 @@ pub fn cmd_run(store: &Store, a: RunArgs) -> Result<()> {
         let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
         model.set_image(Some(&bytes)).with_context(|| format!("reading {}", path.display()))?;
     }
-    // The next message carries the image (`<|image|>` marks its place).
+    // The next message carries the image: Llama 3.2 Vision's `<|image|>`
+    // marks its place; Qwen's renderer puts an `[img-0]` tag before the text.
     let mut with_image = a.image.is_some();
-    fn tagged(with_image: &mut bool, text: &str) -> String {
-        if std::mem::take(with_image) { format!("<|image|>{text}") } else { text.to_owned() }
-    }
+    let image_tags = model.image_tags();
+    let tagged = |with_image: &mut bool, text: &str| -> (String, bool) {
+        match std::mem::take(with_image) {
+            true if !image_tags => (format!("<|image|>{text}"), false),
+            image => (text.to_owned(), image),
+        }
+    };
     let mut params = params_from_layer(local.as_ref(), store);
     if let Some(t) = a.temperature {
         params.sampler.temperature = t;
@@ -261,16 +274,21 @@ pub fn cmd_run(store: &Store, a: RunArgs) -> Result<()> {
     let mut messages: Vec<Message> = system.iter().map(|s| Message::new("system", s)).collect();
     params.special = special_format && !a.raw;
 
-    let respond = |model: &mut Model, messages: &mut Vec<Message>, user: &str| -> Result<()> {
+    let respond = |model: &mut Model, messages: &mut Vec<Message>, (user, image): (String, bool)| -> Result<()> {
         let (tokens, text) = if a.raw {
-            (engine::prompt::encode(model, user), String::new())
+            (engine::prompt::encode_prompt(model, &user)?, String::new())
         } else {
-            messages.push(Message::new("user", user));
+            let mut m = Message::new("user", &user);
+            if image {
+                // Only counted (as the image given to `set_images`).
+                m.images.push(String::new());
+            }
+            messages.push(m);
             let text = format.chat(messages, None, if thinking_model { think.as_ref() } else { None })?;
             if std::env::var_os("VKLLM_DEBUG_PROMPT").is_some() {
                 eprintln!("----- prompt ({}) -----\n{text}\n-----", format.kind());
             }
-            (engine::prompt::encode(model, &text), text)
+            (engine::prompt::encode_prompt(model, &text)?, text)
         };
         let mut out = std::io::stdout().lock();
         // Reasoning is shown dimmed (on a terminal); the answer normally.
@@ -362,7 +380,7 @@ pub fn cmd_run(store: &Store, a: RunArgs) -> Result<()> {
     };
 
     if let Some(p) = &a.prompt {
-        return respond(&mut model, &mut messages, &tagged(&mut with_image, p));
+        return respond(&mut model, &mut messages, tagged(&mut with_image, p));
     }
     eprintln!("Type a message (/bye to quit, /clear to reset, \"\"\" for multi-line).");
     let stdin = std::io::stdin();
@@ -396,7 +414,7 @@ pub fn cmd_run(store: &Store, a: RunArgs) -> Result<()> {
             }
             _ => {}
         }
-        respond(&mut model, &mut messages, &tagged(&mut with_image, &line))?;
+        respond(&mut model, &mut messages, tagged(&mut with_image, &line))?;
     }
     Ok(())
 }

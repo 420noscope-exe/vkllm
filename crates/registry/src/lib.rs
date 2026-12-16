@@ -35,7 +35,8 @@ pub const MEDIA_PARAMS: &str = "application/vnd.ollama.image.params";
 pub const MEDIA_SYSTEM: &str = "application/vnd.ollama.image.system";
 /// Layer media type: license text.
 pub const MEDIA_LICENSE: &str = "application/vnd.ollama.image.license";
-/// Layer media type: vision projector (not supported yet).
+/// Layer media type: vision projector (an image encoder; vkllm runs Qwen
+/// 3.5/3.6's, see `LocalModel::projector_path`).
 pub const MEDIA_PROJECTOR: &str = "application/vnd.ollama.image.projector";
 /// Layer media type: a draft model for speculative decoding (Gemma 4's
 /// multi-token-prediction "assistant", GGUF arch `gemma4-assistant`).

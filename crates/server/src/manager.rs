@@ -97,12 +97,12 @@ pub struct Manager {
 
 /// What a model can do, from its templates and vocabulary (Ollama's
 /// `capabilities`), plus what its Ollama output parser handles (`parser`:
-/// `nemotron-3-nano`, `nemotron-3.5-nano` and `qwen4` read reasoning and tool calls).
+/// `nemotron-3-nano`, `nemotron-3.5-nano`, `qwen3.5` and `qwen4` read reasoning and tool calls).
 pub fn capabilities(jinja: Option<&str>, go: Option<&str>, tok: Option<&engine::tokenizer::Tokenizer>, parser: Option<&str>) -> Vec<&'static str> {
     // Like Ollama: the template in use decides (Ollama's, else the GGUF's).
     let t = go.filter(|g| !g.trim().is_empty()).or(jinja).unwrap_or("");
     let mut caps = vec!["completion"];
-    let parsed = matches!(parser, Some("nemotron-3-nano" | "nemotron-3.5-nano" | "qwen4"));
+    let parsed = matches!(parser, Some("nemotron-3-nano" | "nemotron-3.5-nano" | "qwen3.5" | "qwen4"));
     if t.contains("tools") || t.contains(".Tools") || parsed {
         caps.push("tools");
     }
@@ -185,8 +185,11 @@ impl Manager {
             allow_host_memory: self.cfg.allow_host_memory,
             profile: false,
             reserve_last: engine::model::draft_reserve(draft.as_deref()),
-            // Nemotron 3.5's multi-token prediction head: only when $VKLLM_DRAFT asks for drafts.
+            // Multi-token prediction heads: Qwen 3.5/3.6's unless $VKLLM_DRAFT is 0,
+            // Nemotron 3.5's only when it asks for drafts.
             nextn: engine::model::nextn_from_env(),
+            // Qwen 3.5/3.6's image encoder ($VKLLM_VISION=0: don't load it).
+            projector: if std::env::var("VKLLM_VISION").as_deref() == Ok("0") { None } else { local.projector_path(&self.store)? },
         };
         let mut model = Model::load(&self.instance, &path, &opts).map_err(|e| ApiError::internal(format!("loading {model}: {e:#}")))?;
         if let Some(dp) = &draft {

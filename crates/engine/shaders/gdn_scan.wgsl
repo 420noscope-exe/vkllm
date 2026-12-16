@@ -10,6 +10,11 @@
 // subgroup size) in registers, and subgroupAdd sums the products, so tokens
 // need no barriers. Workgroups stride over the rows, so any number of them
 // covers n_v * hd whatever the subgroup size.
+//!if snap
+// The `_snap` variant (speculative decoding) also writes the state after each
+// of the first `snap` tokens, [snap][n_v * hd][hd] like S, so the state can
+// be stepped back to any of them when drafts are rejected.
+//!endif
 struct Params {
     n_tok: u32,
     n_v: u32,
@@ -17,6 +22,9 @@ struct Params {
     hd: u32,
     x_stride: u32,
     scale: f32,
+//!if snap
+    snap: u32,
+//!endif
 }
 var<immediate> P: Params;
 
@@ -24,6 +32,9 @@ var<immediate> P: Params;
 @group(0) @binding(1) var<storage, read> BA: array<f32>;
 @group(0) @binding(2) var<storage, read_write> S: array<f32>;
 @group(0) @binding(3) var<storage, read_write> Y: array<f32>;
+//!if snap
+@group(0) @binding(4) var<storage, read_write> SNAP: array<f32>;
+//!endif
 
 const PER: u32 = 16u;
 
@@ -81,6 +92,16 @@ fn main(
             if (lane == 0u) {
                 Y[t * n_rows + r] = y * P.scale;
             }
+//!if snap
+            if (t < P.snap) {
+                for (var m = 0u; m < PER; m++) {
+                    let i = m * sgs + lane;
+                    if (i < hd) {
+                        SNAP[(t * n_rows + r) * hd + i] = st[m];
+                    }
+                }
+            }
+//!endif
         }
         for (var m = 0u; m < PER; m++) {
             let i = m * sgs + lane;

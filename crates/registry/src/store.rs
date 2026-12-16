@@ -518,6 +518,15 @@ impl LocalModel {
         store.blob_path(&layer.digest)?.with_context(|| format!("model blob {} is missing", layer.digest))
     }
 
+    /// Path to the vision projector's GGUF (an image encoder kept beside the
+    /// model's weights), if the manifest has one and it was downloaded.
+    pub fn projector_path(&self, store: &Store) -> Result<Option<PathBuf>> {
+        match self.manifest.layer(crate::MEDIA_PROJECTOR) {
+            Some(layer) => store.blob_path(&layer.digest),
+            None => Ok(None),
+        }
+    }
+
     /// Path to the draft model's GGUF, if the manifest has one and it was downloaded.
     pub fn draft_path(&self, store: &Store) -> Result<Option<PathBuf>> {
         match self.manifest.layer(crate::MEDIA_DRAFT) {

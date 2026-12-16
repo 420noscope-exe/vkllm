@@ -1,6 +1,7 @@
 // Elementwise ops on X (n elements). mode 0: X = silu(X); 1: X += a * Y;
 // 2: X = a * X + b; 3: X += Y (Y offset by b elements, as bits); 4: X =
-// gelu(X), exact (erf) form.
+// gelu(X), exact (erf) form; 5: X = gelu(X), tanh approximation (PyTorch's
+// `gelu_pytorch_tanh`).
 struct Params {
     n: u32,
     mode: u32,
@@ -39,6 +40,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
         }
         case 4u: {
             X[i] = 0.5 * x * (1.0 + erf(x * 0.7071067811865476));
+        }
+        case 5u: {
+            // tanh saturates long before |u| = 10; clamping keeps exp in range.
+            let u = clamp(0.7978845608028654 * (x + 0.044715 * x * x * x), -10.0, 10.0);
+            X[i] = 0.5 * x * (1.0 + tanh(u));
         }
         default: {
             X[i] = x + Y[i + bitcast<u32>(P.b)];

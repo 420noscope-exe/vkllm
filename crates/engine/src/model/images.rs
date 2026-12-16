@@ -1,7 +1,12 @@
 //! Images in prompts for the families that take them through a projector
 //! (Qwen 3.5/3.6 and Qwen 4, Gemma 3 and 4, LLaVA): the image encoder beside
 //! the text model, and where each image sits in the token sequence. (Llama
-//! 3.2 Vision's cross-attention images are `cross.rs`.)
+//! 3.2 Vision's cross-attention images are `cross.rs`.) Gemma 4 E2B/E4B's
+//! projector also holds an audio encoder ([`crate::gemma_audio`]): sound
+//! files go in the same list as images (as Ollama sends them, told apart by
+//! their first bytes), each a run of placeholders like an image's, between
+//! `<|audio>` and `<audio|>`, its 30-second segments one after another;
+//! audio tokens are causal.
 //!
 //! A prompt holds an image as a run of [`IMAGE_EMBD`] placeholders, one per
 //! image token, between the family's wrap tokens, as llama.cpp's `mtmd` lays
@@ -53,6 +58,7 @@ use gpu::Device;
 use super::Model;
 use crate::arch::HParams;
 use crate::clip_vision::{ClipImage, ClipVision};
+use crate::gemma_audio::{GemmaAudio, GemmaAudioClip};
 use crate::gemma_vision::{GemmaImage, GemmaKind, GemmaVision};
 use crate::qwen_vision::{QwenImage, QwenVision};
 use crate::tokenizer::Tokenizer;
@@ -72,11 +78,13 @@ pub(super) enum Encoder {
     Clip(ClipVision),
 }
 
-/// An image decoded and resized for its encoder.
+/// An image decoded and resized for its encoder (or a sound file decoded
+/// for the audio encoder).
 enum Prepared {
     Qwen(QwenImage),
     Gemma(GemmaImage),
     Clip(ClipImage),
+    Audio(GemmaAudioClip),
 }
 
 /// Which encoder a projector file holds, if one this crate runs.
@@ -98,14 +106,17 @@ pub fn projector_kind(f: &GgufFile) -> Option<ProjectorKind> {
     }
 }
 
-/// Device memory for the encoder in `f` (see [`projector_kind`]).
+/// Device memory for the encoders in `f` (see [`projector_kind`]; and the
+/// audio encoder, if it holds one).
 pub fn gpu_bytes(f: &GgufFile) -> Result<u64> {
-    match projector_kind(f) {
-        Some(ProjectorKind::Qwen) => crate::qwen_vision::gpu_bytes(f),
-        Some(ProjectorKind::Gemma(_)) => crate::gemma_vision::gpu_bytes(f),
-        Some(ProjectorKind::Clip) => crate::clip_vision::gpu_bytes(f),
-        None => Ok(0),
-    }
+    let audio = if crate::gemma_audio::is_projector(f) { crate::gemma_audio::gpu_bytes(f)? } else { 0 };
+    Ok(audio
+        + match projector_kind(f) {
+            Some(ProjectorKind::Qwen) => crate::qwen_vision::gpu_bytes(f)?,
+            Some(ProjectorKind::Gemma(_)) => crate::gemma_vision::gpu_bytes(f)?,
+            Some(ProjectorKind::Clip) => crate::clip_vision::gpu_bytes(f)?,
+            None => 0,
+        })
 }
 
 impl Encoder {
@@ -143,9 +154,11 @@ impl Encoder {
 
 /// An image of the list: its token grid, and either the prepared pixels or,
 /// once encoded, the embeddings (`n_embd` floats per token, row by row).
+/// Sound files are entries too, one row of tokens.
 struct Entry {
     nx: usize,
     ny: usize,
+    audio: bool,
     prepared: Option<Prepared>,
     embd: Option<Vec<f32>>,
 }
@@ -171,6 +184,9 @@ impl Span {
 /// in the cache.
 pub(super) struct Images {
     encoder: Encoder,
+    /// Gemma 4 E2B/E4B's audio encoder, and the tokens around a sound file's
+    /// placeholders.
+    audio: Option<(GemmaAudio, (u32, u32))>,
     /// The tokens before and after an image's placeholders, if any.
     wrap: Option<(u32, u32)>,
     /// Image tokens take M-RoPE positions (Qwen).
@@ -213,7 +229,17 @@ impl Images {
                 (Encoder::Clip(e), None, false, false)
             }
         };
-        Ok(Images { encoder, wrap, mrope, bidir, order: Vec::new(), entries: HashMap::new(), spans: Vec::new() })
+        let audio = if crate::gemma_audio::is_projector(f) {
+            let a = GemmaAudio::load(dev, f).context("loading the audio encoder")?;
+            crate::gemma_audio::check_fits(&a.cfg, hp.n_embd)?;
+            // Audio tokens are causal; images that attend both ways would need
+            // runs of either kind told apart.
+            ensure!(!bidir, "audio beside images that attend both ways is not supported");
+            Some((a, (id("<|audio>")?, id("<audio|>")?)))
+        } else {
+            None
+        };
+        Ok(Images { encoder, audio, wrap, mrope, bidir, order: Vec::new(), entries: HashMap::new(), spans: Vec::new() })
     }
 
     /// Forgets image runs at or after slot `n`.
@@ -326,14 +352,26 @@ impl Model {
     /// `<|image|>` token instead (see `cross.rs` for which tokens see which
     /// images).
     pub fn set_images(&mut self, images: &[&[u8]]) -> Result<()> {
+        if !self.supports_audio() && images.iter().any(|b| crate::gemma_audio::is_audio(b)) {
+            bail!("this model does not take audio");
+        }
         let Some(q) = self.images.as_mut() else {
             return self.set_cross_images(images);
         };
         let keys: Vec<u64> = images.iter().map(|b| image_key(b)).collect();
         for (bytes, &key) in images.iter().zip(&keys) {
             if !q.entries.contains_key(&key) {
-                let (img, nx, ny) = q.encoder.prepare(bytes)?;
-                q.entries.insert(key, Entry { nx, ny, prepared: Some(img), embd: None });
+                let entry = match q.audio.as_ref() {
+                    Some((a, _)) if crate::gemma_audio::is_audio(bytes) => {
+                        let clip = crate::gemma_audio::preprocess(bytes, a.cfg.n_mel).context("reading the audio")?;
+                        Entry { nx: clip.n_tokens(), ny: 1, audio: true, prepared: Some(Prepared::Audio(clip)), embd: None }
+                    }
+                    _ => {
+                        let (img, nx, ny) = q.encoder.prepare(bytes)?;
+                        Entry { nx, ny, audio: false, prepared: Some(img), embd: None }
+                    }
+                };
+                q.entries.insert(key, entry);
             }
         }
         q.entries.retain(|k, _| keys.contains(k));
@@ -352,6 +390,23 @@ impl Model {
     /// docs), for models with [`Model::image_tags`] whose images have them.
     pub fn image_wrap(&self) -> Option<(u32, u32)> {
         self.images.as_ref().and_then(|q| q.wrap)
+    }
+
+    /// The tokens around the placeholders of entry `i` of
+    /// [`Model::set_images`]: [`Model::image_wrap`] for an image,
+    /// `<|audio>` and `<audio|>` for a sound file.
+    pub fn media_wrap(&self, i: usize) -> Option<(u32, u32)> {
+        let q = self.images.as_ref()?;
+        match q.order.get(i).and_then(|k| q.entries.get(k)) {
+            Some(e) if e.audio => q.audio.as_ref().map(|a| a.1),
+            _ => q.wrap,
+        }
+    }
+
+    /// Whether the model takes sound files among its images (Gemma 4 E2B
+    /// and E4B with their projector; see [`crate::gemma_audio`]).
+    pub fn supports_audio(&self) -> bool {
+        self.images.as_ref().is_some_and(|q| q.audio.is_some())
     }
 
     /// Before evaluating `tokens` after the cache: matches their runs of
@@ -392,10 +447,14 @@ impl Model {
                     if e.embd.is_none() {
                         let img = e.prepared.take().context("image vanished")?;
                         let t0 = Instant::now();
-                        let embd = q.encoder.encode(&img)?;
-                        ensure!(embd.len() == len * n_embd, "the image encoder returned {} values, expected {}", embd.len(), len * n_embd);
+                        let embd = match &img {
+                            Prepared::Audio(clip) => q.audio.as_mut().context("no audio encoder")?.0.encode(clip)?,
+                            _ => q.encoder.encode(&img)?,
+                        };
+                        ensure!(embd.len() == len * n_embd, "the encoder returned {} values, expected {}", embd.len(), len * n_embd);
                         if std::env::var_os("VKLLM_VERBOSE").is_some() {
-                            eprintln!("image {k}: {}x{} tokens, encoder {:.2}s", e.nx, e.ny, t0.elapsed().as_secs_f64());
+                            let what = if e.audio { "audio" } else { "image" };
+                            eprintln!("{what} {k}: {}x{} tokens, encoder {:.2}s", e.nx, e.ny, t0.elapsed().as_secs_f64());
                         }
                         e.embd = Some(embd);
                     }

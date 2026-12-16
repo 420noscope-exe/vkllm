@@ -92,6 +92,19 @@ push_struct!(
     /// `attn_merge`: sums `splits` partial outputs of `n` floats.
     MergeParams { n: u32, splits: u32 });
 push_struct!(
+    /// `ple_mul` (Gemma 4 per-layer inputs): `G[t][j] = gelu(G[t][j]) *
+    /// IN[off + t * stride + j]` for `n_tok` rows of `w`.
+    PleMulParams { n_tok: u32, w: u32, stride: u32, off: u32 });
+push_struct!(
+    /// `audio_attn` (Gemma 4's audio encoder): each of `n` tokens attends
+    /// to itself and the `ctx - 1` before it, with relative position terms
+    /// and a soft cap (see the shader).
+    AudioAttnParams { n: u32, n_head: u32, hd: u32, width: u32, ctx: u32, k_scale: f32, cap: f32 });
+push_struct!(
+    /// `glu_dwconv` (Gemma 4's audio encoder): sigmoid GLU of rows of `2c`,
+    /// then a causal depthwise convolution `k` wide over `n` rows.
+    GluDwconvParams { n: u32, c: u32, k: u32 });
+push_struct!(
     /// `glu` over `n` values; `mode` 0 SwiGLU, 1 GELU (tanh) GLU, 2 gpt-oss
     /// (`alpha`, clamp `limit`), 3 ungated relu² (Nemotron-H).
     GluParams { n: u32, mode: u32, alpha: f32, limit: f32 });
@@ -446,6 +459,8 @@ pub struct Kernels {
     /// SwiGLU (or GELU GLU, or gpt-oss's clamped variant) of gate and up, in
     /// place; mode 3 is Nemotron-H's ungated relu².
     pub glu: Kernel,
+    /// Gemma 4's per-layer input gate ([`PleMulParams`]).
+    pub ple_mul: Kernel,
     /// Element-wise add.
     pub add: Kernel,
     /// Element-wise scale or softcap.
@@ -817,6 +832,7 @@ impl Kernels {
             attn_values_rep4: make(dev, "attn_values_rep4", &[Read, Read, Write], size_of::<AttnParams>())?,
             attn_merge: make(dev, "attn_merge", &[Read, Write], size_of::<MergeParams>())?,
             glu: make(dev, "glu", &[ReadWrite, Read], size_of::<GluParams>())?,
+            ple_mul: make(dev, "ple_mul", &[ReadWrite, Read], size_of::<PleMulParams>())?,
             add: make(dev, "add", &[ReadWrite, Read], size_of::<AddParams>())?,
             scale: make(dev, "scale", &[ReadWrite], size_of::<ScaleParams>())?,
             penalize: make(dev, "penalize", &[ReadWrite, Read], size_of::<PenaltyParams>())?,

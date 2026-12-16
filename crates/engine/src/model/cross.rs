@@ -97,7 +97,7 @@ pub(super) fn build(
     let layer = Layer {
         attn_norm: need(tensors, &w("attn_norm.weight"))?,
         wq: need(tensors, &w("cross_attn_q_proj.weight"))?,
-        wk: need(tensors, &w("cross_attn_k_proj.weight"))?,
+        wk: Some(need(tensors, &w("cross_attn_k_proj.weight"))?),
         wv: Some(need(tensors, &w("cross_attn_v_proj.weight"))?),
         wo: need(tensors, &w("cross_attn_o_proj.weight"))?,
         bq: None,
@@ -117,6 +117,8 @@ pub(super) fn build(
         post_ffn_norm: None,
         out_scale: 1.0,
         cross: Some(gates),
+        kv_src: None,
+        ple: None,
         k_cache: caches.next().context("no cache for a cross-attention layer")?,
         v_cache: caches.next().context("no cache for a cross-attention layer")?,
     };
@@ -164,7 +166,8 @@ impl Shard {
                 let (hd, n_kv) = (layer.attn.head_dim, layer.attn.n_head_kv);
                 let kd = n_kv * hd;
                 let wv = layer.wv.as_ref().context("cross-attention layer without values")?;
-                Self::matmul(rec, k, dummy, q8, sg, &layer.wk, &act.cur, &act.k, n, kd, None, false)?;
+                let wk = layer.wk.as_ref().context("cross-attention layer without keys")?;
+                Self::matmul(rec, k, dummy, q8, sg, wk, &act.cur, &act.k, n, kd, None, false)?;
                 Self::matmul(rec, k, dummy, q8, sg, wv, &act.cur, &act.v, n, kd, None, false)?;
                 // Key norms and the cache write (no queries, no rotation).
                 let kn = layer.k_norm.as_ref().context("cross-attention layer without key norms")?.whole();

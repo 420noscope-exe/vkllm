@@ -82,7 +82,7 @@ is in [docs/reference.md](docs/reference.md).
 | `devices [-v]` | list Vulkan devices |
 | `pull <model>` | download (`qwen2.5:0.5b`, `user/model:tag`, `hf.co/org/repo:Q4_K_M`); resumes and verifies sha256 |
 | `list` | downloaded models, with their architecture (`*` marks ones not supported yet) |
-| `run <model> [prompt]` | chat (or one prompt); `--system`, `--raw`, `--think true\|false\|low\|medium\|high`, `--temperature`, `--seed`, `-n`, `--ctx`, `-v` timings, `--profile` per-kernel GPU time (`VKLLM_DEBUG_PROMPT=1` prints the rendered prompt), `--image photo.jpg` (models that [take images](#asking-about-images)). Image models: `--width`, `--height`, `--steps`, `--seed`, `-o file.png` (`VKLLM_IMAGE_SYNC=1` waits for each piece of GPU work, prints the slowest per stage and names the stage that fails) |
+| `run <model> [prompt]` | chat (or one prompt); `--system`, `--raw`, `--think true\|false\|low\|medium\|high`, `--temperature`, `--seed`, `-n`, `--ctx`, `-v` timings, `--profile` per-kernel GPU time (`VKLLM_DEBUG_PROMPT=1` prints the rendered prompt), `--image photo.jpg` (models that [take images](#asking-about-images); `--audio speech.wav` for those that [take audio](#asking-about-audio)). Image models: `--width`, `--height`, `--steps`, `--seed`, `-o file.png` (`VKLLM_IMAGE_SYNC=1` waits for each piece of GPU work, prints the slowest per stage and names the stage that fails) |
 | `serve` | Ollama-compatible server (`--host`, `--ctx`, `--batch`, `--keep-alive`, `--gpu`, `--split`, `--no-host-memory`) |
 | `bench <model>` | prompt-processing and generation speed (best/median of `-r` runs) |
 | `inspect <model\|file.gguf> [--tensors]` | GGUF metadata and tensor types |
@@ -148,7 +148,7 @@ These models answer questions about pictures (PNG, JPEG or WebP):
 |---|---|---|
 | Qwen 3.5 and 3.6 | `qwen3.5:*`, `qwen3.6:27b`, `qwen3.6:35b` | projector beside the model |
 | Qwen 4 | `qwen4:35b-a3b` | projector beside the model |
-| Gemma 4 | `gemma4:12b`, `gemma4:26b`, `gemma4:31b` | projector beside the model |
+| Gemma 4 | `gemma4:e4b`, `gemma4:12b`, `gemma4:26b`, `gemma4:31b` | projector beside the model |
 | Gemma 3 | `gemma3:4b` | projector beside the model |
 | LLaVA | `llava:13b` | projector beside the model |
 | Llama 3.2 Vision | `llama3.2-vision:11b` | in the model file |
@@ -181,6 +181,28 @@ encoded once and its result stays cached while the chat keeps sending it.
   row are seen together, as one unordered set (`VKLLM_CROSS_IMAGES`, 2 by
   default, sets how many fit in a row). Its encoder takes about 10 s per image on a GTX 1660
   SUPER. Details: [docs/reference.md](docs/reference.md#llama-32-vision).
+
+### Asking about audio
+
+Gemma 4 E4B (`gemma4:e4b`; E2B, not tried, has the same kind of projector)
+also listens: its projector holds an audio encoder beside the image encoder, and
+`/api/show` lists the `audio` capability. Ask it to transcribe, translate or
+answer questions about speech in WAV, MP3 or FLAC files (any sample rate,
+mono or stereo):
+
+```bash
+vkllm run gemma4:e4b "Transcribe this audio." --audio speech.wav
+curl http://localhost:11434/api/chat -d '{"model": "gemma4:e4b", "messages": [{"role": "user", "content": "Transcribe this audio.", "images": ["<base64 WAV>"]}]}'
+```
+
+As in Ollama, sound files go in the same `images` field as pictures (told
+apart by their first bytes, so one message can carry both); the
+OpenAI-compatible API takes `input_audio` parts. Audio is decoded to 16 kHz
+mono as llama.cpp does, cut into 30-second segments, and each second becomes
+25 tokens (a 30-second clip: 750). vkllm's decoding gives llama.cpp's
+samples, and its encoder and transcripts match llama.cpp's. The encoder takes
+0.2 s per 30 seconds of audio on a Tesla P40. Details:
+[docs/reference.md](docs/reference.md#gemma-4-audio).
 
 ### Model storage
 
@@ -224,16 +246,16 @@ Ollama version 0.12.6.
 | endpoint | status |
 |---|---|
 | `GET /`, `GET /api/version` | ✓ (`/api/version` also has `vkllm`, its own version, `license` and `source`, the source code URL) |
-| `POST /api/generate` | ✓ streaming and not, `system`, `raw`, `context`, `suffix` (fill-in-the-middle for models with FIM tokens), `template` (classic Go templates: `.System` `.Prompt` `.Response` `.Suffix`, `if/else`), `options`, `keep_alive`, `think`, `format`, `images` ([models with vision](#asking-about-images)) |
-| `POST /api/chat` | ✓ streaming and not, `tools` → `tool_calls`, `think` → `message.thinking`, `format`, `options`, `keep_alive`, `message.images` ([models with vision](#asking-about-images)) |
+| `POST /api/generate` | ✓ streaming and not, `system`, `raw`, `context`, `suffix` (fill-in-the-middle for models with FIM tokens), `template` (classic Go templates: `.System` `.Prompt` `.Response` `.Suffix`, `if/else`), `options`, `keep_alive`, `think`, `format`, `images` ([models with vision](#asking-about-images), and sound files for [models with audio](#asking-about-audio)) |
+| `POST /api/chat` | ✓ streaming and not, `tools` → `tool_calls`, `think` → `message.thinking`, `format`, `options`, `keep_alive`, `message.images` ([models with vision](#asking-about-images), and sound files for [models with audio](#asking-about-audio)) |
 | `POST /api/embed`, `POST /api/embeddings` | ✓ mean pooling of the final hidden states (`embed` L2-normalises like Ollama; `truncate`, `dimensions`) |
-| `GET /api/tags`, `POST /api/show`, `GET /api/ps` | ✓ with details, `model_info` from GGUF, capabilities (`completion`, `tools`, `thinking`, `insert`, `vision`), parameters, modelfile |
+| `GET /api/tags`, `POST /api/show`, `GET /api/ps` | ✓ with details, `model_info` from GGUF, capabilities (`completion`, `tools`, `thinking`, `insert`, `vision`, `audio`), parameters, modelfile |
 | `POST /api/pull` | ✓ streamed progress |
 | `POST /api/create` | ✓ from an existing model (`from`) or uploaded GGUF (`files`), with `template`, `system`, `parameters`, `messages`, `license` |
 | `POST /api/copy`, `DELETE /api/delete` | ✓ |
 | `HEAD/POST /api/blobs/:digest` | ✓ (uploads stream to disk and are sha256-checked) |
 | `POST /api/push` | ✗ returns 501 |
-| `POST /v1/chat/completions` | ✓ streaming (SSE, `stream_options.include_usage`), tools, `response_format`, `reasoning_effort`, `image_url` parts as `data:` URLs ([models with vision](#asking-about-images)) |
+| `POST /v1/chat/completions` | ✓ streaming (SSE, `stream_options.include_usage`), tools, `response_format`, `reasoning_effort`, `image_url` parts as `data:` URLs ([models with vision](#asking-about-images)), `input_audio` parts ([models with audio](#asking-about-audio)) |
 | `POST /v1/completions`, `POST /v1/embeddings`, `GET /v1/models[/:id]` | ✓ |
 
 Prompts are built the way Ollama builds them: the model's Ollama template (Go
@@ -259,9 +281,12 @@ of the rest is dropped and generation continues (Ollama's context shift).
 Known gaps:
 
 * **Images**: the models in [Asking about images](#asking-about-images)
-  take them; others with vision in Ollama (Gemma 4's E2B and E4B, MiniCPM-V,
-  Qwen3-VL) answer requests with images with an error, and remote image URLs
-  (OpenAI `image_url` that isn't a `data:` URL) are refused.
+  take them; others with vision in Ollama (MiniCPM-V, Qwen3-VL) answer
+  requests with images with an error, and remote image URLs (OpenAI
+  `image_url` that isn't a `data:` URL) are refused.
+* **Audio**: only Gemma 4 E2B and E4B take it (gemma4:12b's encoder-free
+  audio input is not supported yet), and `/v1/audio/transcriptions` is not
+  served yet: ask for a transcript in a chat instead.
 * **`format` with a JSON schema** is constrained to valid JSON only; the schema
   itself is not yet enforced (`"json"` is exact).
 * `options` that only make sense for llama.cpp (`num_gpu`, `num_thread`,
@@ -284,8 +309,9 @@ the keys; post-attention/FFN norms, GELU, logit softcap, thinking and tool-call
 channels; the 26B mixture of experts, with a dense MLP beside 128 experts;
 speculative decoding with the bundled draft model, see the
 [reference](docs/reference.md#speculative-decoding-with-gemma-4s-draft-model);
-images through the vision projector beside the model; the E2B/E4B per-layer
-embeddings and vision are not supported yet), **gemma3**
+images through the vision projector beside the model; E2B and E4B: per-layer
+embeddings, last layers that reuse earlier layers' key/value caches, images
+and audio through the projector beside the model), **gemma3**
 (270M to 27B: five 512- or 1024-token sliding-window layers per
 global one, each kind with its own RoPE base, linear rope scaling on the
 global layers only, q/k norms, post-attention/FFN norms, GELU; images on 4B

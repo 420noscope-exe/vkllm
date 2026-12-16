@@ -19,6 +19,8 @@ serde_json.workspace = true
 memmap2.workspace = true
 flate2 = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+nanomp3 = "0.2"
+claxon = "0.4"
 
 [dev-dependencies]
 half.workspace = true

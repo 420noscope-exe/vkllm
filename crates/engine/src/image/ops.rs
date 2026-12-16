@@ -496,6 +496,18 @@ impl Ops {
         rec.dispatch(&self.ew, &[x, self.dummy.whole()], p.bytes(), groups_1d(n as u64, 256))
     }
 
+    /// In-place clamp of `n` floats to `[lo, hi]`.
+    pub fn clamp(&self, rec: &mut Recorder, x: BufferSlice, n: usize, lo: f32, hi: f32) -> Result<()> {
+        let p = EwParams { n: n as u32, mode: 7, a: lo, b: hi };
+        rec.dispatch(&self.ew, &[x, self.dummy.whole()], p.bytes(), groups_1d(n as u64, 256))
+    }
+
+    /// In-place ReLU of `n` floats.
+    pub fn relu(&self, rec: &mut Recorder, x: BufferSlice, n: usize) -> Result<()> {
+        let p = EwParams { n: n as u32, mode: 8, a: 0.0, b: 0.0 };
+        rec.dispatch(&self.ew, &[x, self.dummy.whole()], p.bytes(), groups_1d(n as u64, 256))
+    }
+
     /// X += a * Y.
     pub fn axpy(&self, rec: &mut Recorder, x: BufferSlice, y: BufferSlice, n: usize, a: f32) -> Result<()> {
         let p = EwParams { n: n as u32, mode: 1, a, b: 0.0 };

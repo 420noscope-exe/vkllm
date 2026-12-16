@@ -1,7 +1,8 @@
 // Elementwise ops on X (n elements). mode 0: X = silu(X); 1: X += a * Y;
 // 2: X = a * X + b; 3: X += Y (Y offset by b elements, as bits); 4: X =
 // gelu(X), exact (erf) form; 5: X = gelu(X), tanh approximation (PyTorch's
-// `gelu_pytorch_tanh`); 6: X = quick GELU, x·σ(1.702x) (CLIP's `quick_gelu`).
+// `gelu_pytorch_tanh`); 6: X = quick GELU, x·σ(1.702x) (CLIP's `quick_gelu`);
+// 7: X = clamp(X, a, b); 8: X = max(X, 0) (ReLU).
 struct Params {
     n: u32,
     mode: u32,
@@ -48,6 +49,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
         }
         case 6u: {
             X[i] = x / (1.0 + exp(-1.702 * x));
+        }
+        case 7u: {
+            X[i] = clamp(x, P.a, P.b);
+        }
+        case 8u: {
+            X[i] = max(x, 0.0);
         }
         default: {
             X[i] = x + Y[i + bitcast<u32>(P.b)];

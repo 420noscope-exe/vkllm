@@ -31,6 +31,7 @@ mod mtp;
 mod qwen35;
 mod qwen4;
 mod images;
+mod ple;
 
 pub use images::{IMAGE_EMBD, ProjectorKind, projector_kind};
 pub use draft::{MAX_DRAFT, draft_reserve};
@@ -154,7 +155,8 @@ fn tensor_rows(t: &Tensor) -> usize {
 struct Layer {
     attn_norm: Tensor,
     wq: Tensor,
-    wk: Tensor,
+    /// None for layers that reuse another layer's KV cache (see `kv_src`).
+    wk: Option<Tensor>,
     /// None when values are the key projection (Gemma 4 global layers).
     wv: Option<Tensor>,
     wo: Tensor,
@@ -185,6 +187,11 @@ struct Layer {
     /// Cross-attention layers (Llama 3.2 Vision): tanh of the attention and
     /// feed-forward gates. Their caches hold the image's keys and values.
     cross: Option<(f32, f32)>,
+    /// Gemma 4 E2B/E4B: the local index of the layer whose KV cache this one
+    /// attends over (it computes queries only and has a placeholder cache).
+    kv_src: Option<usize>,
+    /// Gemma 4 E2B/E4B: the layer's per-layer input weights (see `ple.rs`).
+    ple: Option<ple::LayerPle>,
     k_cache: Buffer,
     v_cache: Buffer,
 }
@@ -314,6 +321,8 @@ struct Shard {
     qwen4: Option<qwen4::Qwen4>,
     /// Qwen 3.5/3.6's layers (`layers` is empty for them).
     qwen35: Option<qwen35::Qwen35>,
+    /// Gemma 4 E2B/E4B: the per-layer inputs of this device's layers.
+    ple: Option<ple::PerLayer>,
     output_norm: Option<Tensor>,
     output: Option<Tensor>,
     act: Act,
@@ -639,6 +648,47 @@ fn shrink_ctx(wanted: usize, mut fits: impl FnMut(usize) -> Result<bool>) -> Res
     Ok(best)
 }
 
+/// The input rows of `tokens` at cache slots from `pos0` into `out`, `r`
+/// floats per token (Qwen 4: one copy of the embedding per residual
+/// stream): token embeddings times `scale`, and for image placeholders
+/// ([`IMAGE_EMBD`]) their row of the image's embeddings (unscaled).
+fn embed_rows(gguf: &GgufFile, embd: &TensorInfo, images: Option<&images::Images>, scale: f32, tokens: &[u32], pos0: usize, out: &mut [u8], r: usize) -> Result<()> {
+    let e = embd.row_len() as usize;
+    let data = gguf.tensor_data(embd);
+    let rb = embd.row_bytes() as usize;
+    let mut row = vec![0f32; e];
+    for (t, &tok) in tokens.iter().enumerate() {
+        let (src, sc): (&[f32], f32) = if tok == IMAGE_EMBD {
+            let row = images.and_then(|q| q.row(pos0 + t));
+            (row.with_context(|| format!("no image embedding for position {}", pos0 + t))?, 1.0)
+        } else {
+            gguf::dequant::dequantize(embd.ty, &data[tok as usize * rb..(tok as usize + 1) * rb], &mut row)?;
+            (&row, scale)
+        };
+        ensure!(src.len() == e, "an embedding row of {} values, expected {e}", src.len());
+        for dst in out[t * r * 4..(t + 1) * r * 4].chunks_exact_mut(e * 4) {
+            for (d, v) in dst.chunks_exact_mut(4).zip(src) {
+                d.copy_from_slice(&(v * sc).to_le_bytes());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Moves device boundaries that fall between a Gemma 4 layer that reuses
+/// another layer's KV cache and that layer back to the first such source,
+/// so that every shared layer is on the device that holds its cache (the
+/// later device takes the layers in between).
+fn keep_kv_sources(hp: &HParams, ranges: &mut [Range<usize>]) {
+    let Some(lo) = (hp.n_layer_kv..hp.n_layer).map(|l| hp.kv_source(l)).min() else { return };
+    let mut start = 0;
+    for r in ranges.iter_mut() {
+        let end = if r.end > lo && r.end < hp.n_layer { lo.max(start) } else { r.end };
+        *r = start..end;
+        start = end;
+    }
+}
+
 /// Layer ranges per device (in order) for `free_mem` bytes of free VRAM and
 /// measured read rates `speeds`:
 /// faster devices are filled first, up to VRAM_FILL of their free memory.
@@ -794,9 +844,12 @@ impl Model {
 
         // Memory needs.
         // Every tensor under `blk.{l}.` belongs to layer l.
+        // (Gemma 4's layers that reuse another layer's KV cache also carry
+        // key and value projections in Ollama's files: they are not loaded.)
         let layer_names = |l: usize| -> Vec<String> {
             let prefix = format!("blk.{l}.");
-            gguf.tensors.iter().filter(|t| t.name.starts_with(&prefix)).map(|t| t.name.clone()).collect()
+            let unused = |n: &str| hp.shares_kv(l) && ["attn_k.weight", "attn_v.weight", "attn_k_norm.weight"].iter().any(|s| n[prefix.len()..] == **s);
+            gguf.tensors.iter().filter(|t| t.name.starts_with(&prefix) && !unused(&t.name)).map(|t| t.name.clone()).collect()
         };
         let bytes_of = |names: &[String]| -> Result<u64> {
             // GPU layout size (Q4_K is widened on upload).
@@ -814,7 +867,8 @@ impl Model {
         if hp.arch == Arch::Qwen35 {
             qwen35::check_shape(&hp)?;
         }
-        let layer_weights: Vec<u64> = (0..hp.n_layer).map(|l| bytes_of(&layer_names(l))).collect::<Result<_>>()?;
+        let ple_layer = ple::device_bytes(&hp, 1, n_batch);
+        let layer_weights: Vec<u64> = (0..hp.n_layer).map(|l| Ok(bytes_of(&layer_names(l))? + ple_layer)).collect::<Result<_>>()?;
         // Nemotron 3.5's or Qwen 3.5/3.6's multi-token prediction head (on
         // the last device), and the Mamba2 or Gated DeltaNet state snapshots
         // it needs. (Qwen 4's head is not supported yet: it is left on disk.)
@@ -847,6 +901,7 @@ impl Model {
         let budget_for = |n_ctx: usize| -> Budget {
             let cache_lens = cache_lens_for(n_ctx);
             let kv_layer = |l: usize| match hp.kinds[l] {
+                _ if hp.shares_kv(l) => 0,
                 LayerKind::Transformer | LayerKind::Attention | LayerKind::CrossAttention => {
                     2 * (hp.attn(l).n_head_kv * cache_lens[l] * hp.attn(l).head_dim * 2) as u64
                 }
@@ -886,10 +941,12 @@ impl Model {
         gpu::trace::trace(|| format!("load {}: devices {:?}, read GB/s {:?}", path.display(), selected.iter().map(|d| (d.index, d.name.clone())).collect::<Vec<_>>(), speeds));
         let free: Vec<u64> = selected.iter().map(|d| d.device_local_available()).collect();
         let place = |b: &Budget| -> Result<Vec<Range<usize>>> {
-            match &speeds {
+            let mut r = match &speeds {
                 Some(s) => split_by_speed(hp.n_layer, &free, s, b).map_or_else(|| Self::split_layers(&hp, &selected, None, b), Ok),
                 None => Self::split_layers(&hp, &selected, opts.split.as_deref(), b),
-            }
+            }?;
+            keep_kv_sources(&hp, &mut r);
+            Ok(r)
         };
         let mut budget = budget_for(n_ctx);
         let mut ranges = place(&budget)?;
@@ -1246,11 +1303,12 @@ impl Model {
         }
         let mut kv = Vec::new();
         for sh in &self.shards {
-            // Cross-attention caches hold the image, not the tokens: not kept.
+            // Cross-attention caches hold the image, not the tokens: not kept
+            // (nor the placeholders of layers that reuse another's cache).
             let sizes: Vec<u64> = sh
                 .layers
                 .iter()
-                .flat_map(|l| [if l.cross.is_some() { 16 } else { (cache.len() * l.attn.head_dim * 2 * l.attn.n_head_kv) as u64 }; 2])
+                .flat_map(|l| [if l.cross.is_some() || l.kv_src.is_some() { 16 } else { (cache.len() * l.attn.head_dim * 2 * l.attn.n_head_kv) as u64 }; 2])
                 .collect();
             let bufs = match sh.dev.create_buffers(&sizes, MemoryKind::Device).or_else(|_| sh.dev.create_buffers(&sizes, MemoryKind::Host)) {
                 Ok(b) => b,
@@ -1277,7 +1335,7 @@ impl Model {
         for (sh, kv) in self.shards.iter_mut().zip(&snap.kv) {
             sh.rec.begin()?;
             for (layer, (k, v)) in sh.layers.iter().zip(kv) {
-                if layer.cross.is_some() {
+                if layer.cross.is_some() || layer.kv_src.is_some() {
                     continue;
                 }
                 let row = (snap.tokens.len() * layer.attn.head_dim * 2) as u64;
@@ -1558,27 +1616,9 @@ impl Model {
     /// from `pos0`. Image placeholders ([`IMAGE_EMBD`]) take their row of the
     /// image's embeddings (unscaled).
     fn fill_input(&mut self, tokens: &[u32], pos0: usize) -> Result<()> {
-        let e = self.hp.n_embd;
         let r = self.hp.n_resid();
-        let data = self.gguf.tensor_data(&self.embd);
-        let rb = self.embd.row_bytes() as usize;
-        let input = self.shards[0].io_in.mapped_mut().context("input buffer is not mapped")?;
-        for (t, &tok) in tokens.iter().enumerate() {
-            let (src, sc): (&[f32], f32) = if tok == IMAGE_EMBD {
-                let row = self.images.as_ref().and_then(|q| q.row(pos0 + t));
-                (row.with_context(|| format!("no image embedding for position {}", pos0 + t))?, 1.0)
-            } else {
-                let row = &data[tok as usize * rb..(tok as usize + 1) * rb];
-                gguf::dequant::dequantize(self.embd.ty, row, &mut self.embd_row)?;
-                (&self.embd_row, self.hp.embd_scale)
-            };
-            ensure!(src.len() == e, "an embedding row of {} values, expected {e}", src.len());
-            for dst in input[t * r * 4..(t + 1) * r * 4].chunks_exact_mut(e * 4) {
-                for (d, v) in dst.chunks_exact_mut(4).zip(src) {
-                    d.copy_from_slice(&(v * sc).to_le_bytes());
-                }
-            }
-        }
+        let input = &mut self.shards[0].io_in.mapped_mut().context("input buffer is not mapped")?[..tokens.len() * r * 4];
+        embed_rows(&self.gguf, &self.embd, self.images.as_ref(), self.hp.embd_scale, tokens, pos0, input, r)?;
         self.shards[0].io_in.flush(0, (tokens.len() * r * 4) as u64)
     }
 
@@ -1609,6 +1649,7 @@ impl Model {
                 if self.shards[i].qwen4.as_ref().is_some_and(|q| q.ple_input().is_some()) {
                     self.fill_ple(tokens, pos_start, j * micro, chunks[j].len())?;
                 }
+                self.fill_per_layer(i, chunks[j], pos_start + j * micro)?;
                 let pos0 = pos_start + j * micro;
                 let last = i + 1 == n_shards;
                 let req = (last && j + 1 == m).then_some(top);
@@ -1649,6 +1690,9 @@ impl Model {
         self.fill_positions(None, pos0, tokens.len())?;
         self.fill_nextn(tokens, pos0)?;
         self.fill_ple(tokens, pos0, 0, tokens.len())?;
+        for i in 0..self.shards.len() {
+            self.fill_per_layer(i, tokens, pos0)?;
+        }
         // Only the batch just verified can have drafts rejected (`uncache`).
         self.verify_len = 0;
         let n = tokens.len();
@@ -1900,7 +1944,9 @@ impl Shard {
         let kv_sizes: Vec<u64> = layers
             .clone()
             .flat_map(|l| {
-                let bytes = if hp.has_attention(l) || hp.is_cross(l) {
+                let bytes = if hp.shares_kv(l) {
+                    16
+                } else if hp.has_attention(l) || hp.is_cross(l) {
                     (hp.attn(l).n_head_kv * rope.cache_lens[l] * hp.attn(l).head_dim * 2) as u64
                 } else {
                     16
@@ -1938,8 +1984,16 @@ impl Shard {
             let t = &mut tensors;
             let attn_norm = need_t(t, &w("attn_norm.weight"))?;
             let wq = need_t(t, &w("attn_q.weight"))?;
-            let wk = need_t(t, &w("attn_k.weight"))?;
-            let wv = if hp.attn(l).v_from_k { None } else { Some(need_t(t, &w("attn_v.weight"))?) };
+            // Gemma 4 E2B/E4B's last layers attend over an earlier layer's cache.
+            let kv_src = if hp.shares_kv(l) {
+                let src = hp.kv_source(l);
+                ensure!(layers.contains(&src), "layer {l} reads the KV cache of layer {src}, which is on another device");
+                Some(src - layers.start)
+            } else {
+                None
+            };
+            let wk = if kv_src.is_some() { None } else { Some(need_t(t, &w("attn_k.weight"))?) };
+            let wv = if hp.attn(l).v_from_k || kv_src.is_some() { None } else { Some(need_t(t, &w("attn_v.weight"))?) };
             // Ollama's first gpt-oss conversion uses attn_out / attn_sinks.
             let wo = match take_t(t, &w("attn_output.weight")) {
                 Some(x) => x,
@@ -1978,6 +2032,7 @@ impl Shard {
             } else {
                 Ffn::Dense { gate: need_t(t, &w("ffn_gate.weight"))?, up: need_t(t, &w("ffn_up.weight"))?, down: need_t(t, &w("ffn_down.weight"))? }
             };
+            let ple = ple::layer(hp, l, t)?;
             let layer = Layer {
                 attn_norm,
                 wq,
@@ -1996,7 +2051,8 @@ impl Shard {
                 window: hp.layer_window(l) as u32,
                 attn: *hp.attn(l),
                 rope: rope.of_layer[l],
-                cache_len: rope.cache_lens[l] as u32,
+                // A layer that reuses another's cache reads it at that one's length.
+                cache_len: rope.cache_lens[hp.kv_source(l)] as u32,
                 post_attn_norm: if hp.sandwich_norms { Some(need_t(&mut tensors, &w("post_attention_norm.weight"))?) } else { None },
                 post_ffn_norm: if hp.sandwich_norms { Some(need_t(&mut tensors, &w("post_ffw_norm.weight"))?) } else { None },
                 out_scale: match gguf.tensor(&w("layer_output_scale.weight")) {
@@ -2010,6 +2066,8 @@ impl Shard {
                     None => 1.0,
                 },
                 cross: None,
+                kv_src,
+                ple,
                 k_cache: caches.next().unwrap(),
                 v_cache: caches.next().unwrap(),
             };
@@ -2191,7 +2249,8 @@ impl Shard {
         } else {
             None
         };
-        let _ = first;
+        let ple = ple::build(&dev, gguf, hp, layers.clone(), first, n_batch).context("loading the per-layer embeddings")?;
+        let ple_bytes = if ple.is_some() { ple::device_bytes(hp, layers.len(), n_batch) } else { 0 };
 
         let mut kernels = Kernels::new(&dev)?;
         gpu::trace::trace(|| "tuning matrix-vector kernels".into());
@@ -2211,6 +2270,7 @@ impl Shard {
             hybrid,
             qwen4,
             qwen35,
+            ple,
             output_norm,
             output,
             act,
@@ -2230,7 +2290,7 @@ impl Shard {
                 output: last,
                 weight_bytes,
                 cache_bytes: kv_sizes.iter().sum::<u64>() + state_bytes + qwen4_state + qwen35_state,
-                scratch_bytes,
+                scratch_bytes: scratch_bytes + ple_bytes,
                 weights_in_host_memory: host_weights,
                 cache_in_host_memory: host_cache,
                 scratch_in_host_memory: host_scratch,
@@ -2487,7 +2547,7 @@ impl Shard {
         let cross_seen = self.cross.clone();
         let bidir = self.bidir;
         let Shard {
-            rec, layers, hybrid, qwen4, qwen35, output_norm, output, act, io_in, io_out, hidden_out, top: top_bufs, mtp, restore, dummy, rope_tables, kernels: k, ..
+            rec, layers, hybrid, qwen4, qwen35, ple, output_norm, output, act, io_in, io_out, hidden_out, top: top_bufs, mtp, restore, dummy, rope_tables, kernels: k, ..
         } = self;
         let q8 = act.q8.as_ref();
         let e = hp.n_embd;
@@ -2507,12 +2567,17 @@ impl Shard {
         // The hidden state crossing devices (Qwen 4: all residual streams).
         let r = hp.n_resid();
         rec.copy(io_in.slice(0, (n * r) as u64 * f), act.x.slice(0, (n * r) as u64 * f))?;
-        let _ = first;
+        // Gemma 4 E2B/E4B: this device's layers' per-layer inputs, from the
+        // input rows on the first device.
+        if let Some(p) = ple.as_ref() {
+            ensure!(first == p.x0_is_none(), "per-layer inputs set up for another device order");
+            p.record_inputs(rec, k, dummy, q8, sg, &act.x, &act.cur, n, hp)?;
+        }
 
         // Matmul FLOPs of one layer for this batch (active experts only), plus attention.
         let params = |t: &Tensor| t.chunks.iter().map(|c| c.rows as u64 * t.k as u64).sum::<u64>();
         let mat_params: u64 = layers.iter().map(|l| {
-            let attn: u64 = [Some(&l.wq), Some(&l.wk), l.wv.as_ref(), Some(&l.wo)].iter().flatten().map(|t| params(t)).sum();
+            let attn: u64 = [Some(&l.wq), l.wk.as_ref(), l.wv.as_ref(), Some(&l.wo)].iter().flatten().map(|t| params(t)).sum();
             let ffn = match &l.ffn {
                 Ffn::Dense { gate, up, down } => params(gate) + params(up) + params(down),
                 Ffn::Moe { gate, up, down, .. } => {
@@ -2542,12 +2607,23 @@ impl Shard {
             Self::record_qwen35(rec, &ctx, hp, q35, rope_tables, n, pos0, n_ctx, snap)?;
         }
 
+        // Gemma 4 E2B/E4B: layers that reuse an earlier layer's cache write
+        // nothing to the cache, so when only the last row's logits are wanted
+        // they run on that row alone (as llama.cpp prunes them).
+        let (mut rows, mut row0) = (n, 0);
+        let (n_all, pos_all) = (n, pos0);
         for (li, layer) in layers.iter().enumerate() {
             if li > 0 && pending_flops + layer_flops > submit_flops {
                 rec.split()?;
                 pending_flops = 0;
             }
             pending_flops += layer_flops;
+            if layer.kv_src.is_some() && last && !hidden && rows > 1 {
+                row0 = n_all - 1;
+                rows = 1;
+                rec.copy(act.x.slice((row0 * e) as u64 * f, e as u64 * f), act.x.slice(0, e as u64 * f))?;
+            }
+            let (n, pos0) = (rows, pos_all + row0);
             if let Some(gates) = layer.cross {
                 // Tokens from the first image token on see images; the rest pass.
                 if cross_seen.first().is_some_and(|s| s.from < pos0 + n) {
@@ -2567,7 +2643,15 @@ impl Shard {
             let scale = hp.attn_scale.unwrap_or(1.0 / (hd as f32).sqrt());
             Self::rms(rec, k, &act.x, 0, &layer.attn_norm, &act.cur, n, e, hp.rms_eps)?;
             Self::matmul(rec, k, dummy, q8, sg, &layer.wq, &act.cur, &act.q, n, qd, layer.bq.as_ref(), false)?;
-            Self::matmul(rec, k, dummy, q8, sg, &layer.wk, &act.cur, &act.k, n, kd, layer.bk.as_ref(), false)?;
+            // A layer that reuses another's cache computes queries only.
+            let (k_cache, v_cache) = match layer.kv_src {
+                Some(s) => (&layers[s].k_cache, &layers[s].v_cache),
+                None => (&layer.k_cache, &layer.v_cache),
+            };
+            let n_new = if layer.kv_src.is_some() { 0 } else { n_kv };
+            if let Some(wk) = &layer.wk {
+                Self::matmul(rec, k, dummy, q8, sg, wk, &act.cur, &act.k, n, kd, layer.bk.as_ref(), false)?;
+            }
             // Without a value projection the values are the raw keys.
             let v_src = match &layer.wv {
                 Some(wv) => {
@@ -2580,7 +2664,7 @@ impl Shard {
             let qp = QkRopeParams {
                 n_tok: n as u32,
                 n_head: hp.n_head as u32,
-                n_kv: n_kv as u32,
+                n_kv: n_new as u32,
                 head_dim: hd as u32,
                 n_rot: layer.attn.n_rot as u32,
                 pos0: pos0 as u32,
@@ -2593,6 +2677,8 @@ impl Shard {
             };
             let (qn, kn) = match (&layer.q_norm, &layer.k_norm) {
                 (Some(q), Some(k)) => (q.whole(), k.whole()),
+                // Queries only: the key norm isn't read.
+                (Some(q), None) if n_new == 0 => (q.whole(), q.whole()),
                 _ => (dummy.whole(), dummy.whole()),
             };
             rec.dispatch(
@@ -2601,14 +2687,14 @@ impl Shard {
                     act.q.whole(),
                     act.k.whole(),
                     v_src.whole(),
-                    layer.k_cache.whole(),
-                    layer.v_cache.whole(),
+                    k_cache.whole(),
+                    v_cache.whole(),
                     rope_tables[layer.rope].whole(),
                     qn,
                     kn,
                 ],
                 qp.bytes(),
-                rows_threads((n * (hp.n_head + n_kv)) as u64),
+                rows_threads((n * (hp.n_head + n_new)) as u64),
             )?;
 
             // Prompts: attention straight from the cache, without a scores buffer.
@@ -2629,7 +2715,7 @@ impl Shard {
                 let sinks = layer.sinks.as_ref().map_or(dummy.whole(), |t| t.whole());
                 rec.dispatch(
                     kern,
-                    &[act.q.slice(0, (n * qd) as u64 * f), layer.k_cache.whole(), layer.v_cache.whole(), act.att.slice(0, (n * qd) as u64 * f), sinks],
+                    &[act.q.slice(0, (n * qd) as u64 * f), k_cache.whole(), v_cache.whole(), act.att.slice(0, (n * qd) as u64 * f), sinks],
                     p.bytes(),
                     [(n as u32).div_ceil(64), hp.n_head as u32, 1],
                 )?;
@@ -2671,7 +2757,7 @@ impl Shard {
                 let out = if splits == 1 { att } else { part };
                 rec.dispatch(
                     kern,
-                    &[act.q.slice(0, qd as u64 * f), layer.k_cache.whole(), layer.v_cache.whole(), out, ml, sinks],
+                    &[act.q.slice(0, qd as u64 * f), k_cache.whole(), v_cache.whole(), out, ml, sinks],
                     p.bytes(),
                     [splits as u32, n_kv as u32 * rep_groups, 1],
                 )?;
@@ -2705,7 +2791,7 @@ impl Shard {
                     if rep == ATTN_REP { (&k.attn_scores, &k.attn_values) } else { (&k.attn_scores_rep4, &k.attn_values_rep4) };
                 rec.dispatch(
                     scores_k,
-                    &[q, layer.k_cache.whole(), act.scores.whole()],
+                    &[q, k_cache.whole(), act.scores.whole()],
                     ap.bytes(),
                     [kv_len.div_ceil(64) as u32, n_kv as u32 * rep_groups, nt as u32],
                 )?;
@@ -2723,12 +2809,12 @@ impl Shard {
                 let groups = [splits as u32, n_kv as u32 * rep_groups, nt as u32];
                 if splits > 1 {
                     ap.extra = split_len as u32;
-                    rec.dispatch(values_k, &[act.scores.whole(), layer.v_cache.whole(), act.part.whole()], ap.bytes(), groups)?;
+                    rec.dispatch(values_k, &[act.scores.whole(), v_cache.whole(), act.part.whole()], ap.bytes(), groups)?;
                     let mp = MergeParams { n: qd as u32, splits: splits as u32 };
                     rec.dispatch(&k.attn_merge, &[act.part.whole(), att], mp.bytes(), groups_1d(qd as u64, 256))?;
                 } else {
                     ap.extra = kv_len as u32;
-                    rec.dispatch(values_k, &[act.scores.whole(), layer.v_cache.whole(), att], ap.bytes(), groups)?;
+                    rec.dispatch(values_k, &[act.scores.whole(), v_cache.whole(), att], ap.bytes(), groups)?;
                 }
                 t0 += nt;
             }
@@ -2783,6 +2869,9 @@ impl Shard {
                 Self::rms_add(rec, k, &act.q, post_norm_2, &act.att, n, e, hp.rms_eps)?;
                 let pn = layer.post_ffn_norm.as_ref().context("Gemma 4 layer without post_ffw_norm")?;
                 Self::rms_add(rec, k, &act.att, pn, &act.x, n, e, hp.rms_eps)?;
+                if let (Some(p), Some(lp)) = (ple.as_ref(), layer.ple.as_ref()) {
+                    p.record_layer(rec, k, dummy, q8, sg, lp, act, li, n, row0, hp)?;
+                }
                 if layer.out_scale != 1.0 {
                     let sp = ScaleParams { n: (n * e) as u32, s: layer.out_scale, cap: 0.0 };
                     rec.dispatch(&k.scale, &[act.x.slice(0, ne)], sp.bytes(), groups_1d((n * e) as u64, 256))?;
@@ -2838,6 +2927,9 @@ impl Shard {
                 }
                 Ffn::Gemma4Moe { .. } => unreachable!("handled above"),
             }
+            if let (Some(p), Some(lp)) = (ple.as_ref(), layer.ple.as_ref()) {
+                p.record_layer(rec, k, dummy, q8, sg, lp, act, li, n, row0, hp)?;
+            }
             if layer.out_scale != 1.0 {
                 let sp = ScaleParams { n: (n * e) as u32, s: layer.out_scale, cap: 0.0 };
                 rec.dispatch(&k.scale, &[act.x.slice(0, (n * e) as u64 * f)], sp.bytes(), groups_1d((n * e) as u64, 256))?;
@@ -2865,7 +2957,7 @@ impl Shard {
             rec.copy(act.cur.slice(0, (n * e) as u64 * f), out.slice(0, (n * e) as u64 * f))?;
         } else if last {
             let (out, logits) = (output.as_ref().unwrap(), act.logits.as_ref().unwrap());
-            head(rec, act, n - 1, 1)?;
+            head(rec, act, rows - 1, 1)?;
             Self::matmul(rec, k, dummy, q8, sg, out, &act.cur, logits, 1, hp.n_vocab, None, false)?;
             if hp.logit_softcap > 0.0 {
                 let sp = ScaleParams { n: hp.n_vocab as u32, s: 1.0, cap: hp.logit_softcap };

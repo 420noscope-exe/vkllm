@@ -20,7 +20,9 @@ fn oerr(reply: &mut Reply, e: &ApiError) -> std::io::Result<()> {
 
 /// A message's text and images. Images come as `image_url` parts
 /// (`{"url": ...}` or the URL itself) or `input_image` parts, and must be
-/// `data:` URLs: remote images are not fetched.
+/// `data:` URLs: remote images are not fetched. Sound files come as
+/// `input_audio` parts (`{"data": <base64>, "format": ...}`) and join the
+/// images, as Ollama does (models with an audio encoder tell them apart).
 fn content_parts(c: &Value) -> Result<(String, Vec<String>), ApiError> {
     match c {
         Value::String(s) => Ok((s.clone(), Vec::new())),
@@ -36,6 +38,10 @@ fn content_parts(c: &Value) -> Result<(String, Vec<String>), ApiError> {
                             return Err(ApiError::bad("images must be given as base64 data: URLs"));
                         }
                         images.push(u.to_owned());
+                    }
+                    Some("input_audio") => {
+                        let d = p.get("input_audio").and_then(|a| a.get("data")).and_then(Value::as_str);
+                        images.push(d.ok_or_else(|| ApiError::bad("invalid input_audio format: missing data"))?.to_owned());
                     }
                     _ => {}
                 }

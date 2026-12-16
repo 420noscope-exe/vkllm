@@ -504,13 +504,14 @@ pub fn encode(model: &Model, text: &str) -> Vec<u32> {
 /// `mtmd_tokenize` pairs markers and images): each as [`Model::image_len`]
 /// [`IMAGE_EMBD`] placeholders between the family's [`Model::image_wrap`]
 /// tokens (`<|vision_start|>` and `<|vision_end|>` for Qwen; none for
-/// LLaVA), the text around them tokenized as before. An image without a tag
+/// LLaVA; `<|audio>` and `<audio|>` around a sound file for Gemma 4
+/// E2B/E4B, see [`Model::media_wrap`]), the text around them tokenized as
+/// before. An image without a tag
 /// is an error.
 pub fn encode_prompt(model: &Model, text: &str) -> Result<Vec<u32>> {
     if !model.image_tags() || model.image_len(0).is_none() {
         return Ok(encode(model, text));
     }
-    let wrap = model.image_wrap();
     let mut places = Vec::new();
     for i in 0.. {
         if model.image_len(i).is_none() {
@@ -526,6 +527,7 @@ pub fn encode_prompt(model: &Model, text: &str) -> Result<Vec<u32>> {
     let mut from = 0;
     // The k-th place in the text takes image k.
     for (k, &(start, end)) in places.iter().enumerate() {
+        let wrap = model.media_wrap(k);
         out.extend(tok.encode(&text[from..start], false, true));
         out.extend(wrap.map(|w| w.0));
         out.extend(std::iter::repeat_n(IMAGE_EMBD, model.image_len(k).unwrap_or(0)));

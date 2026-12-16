@@ -44,6 +44,14 @@ https://github.com/ggml-org/llama.cpp
   `mtmd-helper.cpp`; ggml's interleaved M-RoPE (`GGML_ROPE_TYPE_IMROPE`)
   in `crates/engine/shaders/qk_rope_store.wgsl` and its vision rotary
   embedding (`GGML_ROPE_TYPE_VISION`) in the encoder.
+- Gemma 4 E2B and E4B's per-layer embeddings and shared key/value caches
+  (`crates/engine/src/model/ple.rs`, `crates/engine/shaders/ple_mul.wgsl`),
+  from `src/models/gemma4.cpp`.
+- Gemma 4 E2B and E4B's audio input in `crates/engine/src/gemma_audio.rs`
+  and the shaders `audio_attn.wgsl` and `glu_dwconv.wgsl`: decoding as
+  `tools/mtmd/mtmd-helper.cpp` does, the log-mel features of
+  `tools/mtmd/mtmd-audio.cpp` (its Gemma 4 preprocessor and 30-second
+  segments) and the conformer encoder of `tools/mtmd/models/gemma4a.cpp`.
 
 ```
 MIT License
@@ -110,6 +118,40 @@ furnished to do so, subject to the following conditions:
 
 The above copyright notice and this permission notice shall be included in all
 copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## miniaudio (public domain or MIT No Attribution)
+
+https://github.com/mackron/miniaudio, Copyright 2026 David Reid.
+
+- `crates/engine/src/gemma_audio.rs`: the resampler (`resample_linear` and
+  its `Biquad` low-pass sections) is a port of miniaudio's
+  `ma_linear_resampler`, `ma_lpf` and `ma_biquad` (its output length that
+  of `ma_calculate_frame_count_after_resampling`), and its sample format
+  conversions follow `ma_pcm_*_to_f32`, so that vkllm decodes audio as
+  llama.cpp does (llama.cpp vendors miniaudio in
+  `vendor/miniaudio/miniaudio.h`). vkllm uses miniaudio under MIT No
+  Attribution:
+
+```
+MIT No Attribution
+
+Copyright 2026 David Reid
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
+of the Software, and to permit persons to whom the Software is furnished to do
+so.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,

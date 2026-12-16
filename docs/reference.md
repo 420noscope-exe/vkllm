@@ -88,7 +88,7 @@ or a path to a `.gguf` file. A name that isn't downloaded yet is pulled first.
 | `--height <PX>` | `1024` | Image models: height (same rules). |
 | `--steps <N>` | model's | Image models: denoising steps (clamped to 1..100). Default: 4 for FLUX.2 [klein], 9 for Z-Image-Turbo. |
 | `-o`, `--output <FILE>` | from prompt | Image models: PNG to write. Default: the first 40 characters of the prompt, lower-cased, non-alphanumerics as `-`, plus `.png`. |
-| `-i`, `--image <FILE>` | none | [Llama 3.2 Vision](#llama-32-vision) and the models with a [vision projector](#images-through-a-vision-projector) (Qwen 3.5, 3.6 and 4, Gemma 3 and 4, LLaVA): a PNG, JPEG or WebP to ask about. It goes with the first message, and again with the first after `/clear`. Other models refuse it. |
+| `-i`, `--image <FILE>` (alias `--audio`) | none | [Llama 3.2 Vision](#llama-32-vision) and the models with a [vision projector](#images-through-a-vision-projector) (Qwen 3.5, 3.6 and 4, Gemma 3 and 4, LLaVA): a PNG, JPEG or WebP to ask about; for Gemma 4 E2B and E4B also a WAV, MP3 or FLAC file ([audio](#gemma-4-audio)). It goes with the first message, and again with the first after `/clear`. Other models refuse it. |
 
 Other sampling options (top-k, top-p, penalties, stop strings, …) come from
 the model's Ollama `params` layer; `run` has no flags for them (the server
@@ -252,7 +252,7 @@ User-facing:
 | `OLLAMA_KEEP_ALIVE` | `serve` | duration | Default `--keep-alive`. |
 | `OLLAMA_ORIGINS` | `serve` | comma list | Extra allowed CORS origins; `*` allows all, a trailing `*` is a prefix match. Localhost, `127.0.0.1`, `0.0.0.0`, `[::1]` and `app://`, `file://`, `tauri://`, `vscode-webview://`, `vscode-file://` origins are always allowed; a request carrying any other `Origin` header gets 403. |
 | `OLLAMA_MODELS` | all commands | directory | An Ollama store searched read-only (as are `~/.ollama/models` and `/usr/share/ollama/.ollama/models`). |
-| `VKLLM_VISION` | `run`, `serve` | `0` | Don't load the [vision projector](#images-through-a-vision-projector) beside a model (Qwen 3.5, 3.6 and 4, Gemma 3 and 4, LLaVA; saves its VRAM; requests with images are then refused and `/api/show` drops `vision`). Any other value or unset: load it when the model has one. |
+| `VKLLM_VISION` | `run`, `serve` | `0` | Don't load the [vision projector](#images-through-a-vision-projector) beside a model (Qwen 3.5, 3.6 and 4, Gemma 3 and 4, LLaVA; saves its VRAM; requests with images or audio are then refused and `/api/show` drops `vision` and `audio`). Any other value or unset: load it when the model has one. |
 | `VKLLM_CROSS_IMAGES` | `run`, `serve` | positive integer, default `2` | [Llama 3.2 Vision](#llama-32-vision): room in the cross-attention caches for this many images in a row (image tokens next to each other, seen together), counted as full-size 4-tile images (a 1-tile image takes a quarter). Each costs about 210 MB of VRAM (11b); a group that doesn't fit is an error. |
 
 Performance switches (read when a model loads; they apply per device):
@@ -279,7 +279,7 @@ Diagnostics:
 | `VKLLM_DRAFT_TIMING` | `run` and `serve` with a draft model or prediction head: print the time spent drafting and verifying. |
 | `VKLLM_PROFILE_PROMPT` | With `--profile`: also count prompt batches, which `--profile` otherwise skips. The "per generated token" averages then cover every batch (plain path only, not pipelined prompts). |
 | `VKLLM_IMAGE_SYNC` | Image models: wait for each piece of GPU work, print per-stage submissions, total and slowest time, and name the stage that fails. Slower. |
-| `VKLLM_VERBOSE` | Print total load time (LLM and image models); for Z-Image also the placement and each device's weights in VRAM and host memory; for models with a vision projector each image's token grid and encoder time; for Llama 3.2 Vision each image's tokens and encoder time. |
+| `VKLLM_VERBOSE` | Print total load time (LLM and image models); for Z-Image also the placement and each device's weights in VRAM and host memory; for models with a vision projector each image's token grid and encoder time (and each sound file's tokens and encoder time); for Llama 3.2 Vision each image's tokens and encoder time. |
 | `VKLLM_LOAD_TRACE=<file>` | LLM loading: append each allocation, tensor upload and copy to `<file>`, flushed to disk line by line so the last step before a system crash survives. Slower loads. See [Finding a load crash](#finding-a-load-crash). |
 
 Build, UI and tests:
@@ -290,7 +290,7 @@ Build, UI and tests:
 | `VKLLM_UI_SCREENSHOTS=<dir>` | `vkllm-ui` screenshot mode: visit every tab, save screenshots to `<dir>`, exit. |
 | `VKLLM_UI_START` | In screenshot mode: start the server on the Server tab and wait for it. |
 | `VKLLM_UI_PROMPT`, `VKLLM_UI_MODEL` | In screenshot mode: send this prompt (to this model) on the Chat tab and wait for the reply. |
-| `VKLLM_TEST_DEVICE=<index>` | Kernel, image-kernel, Qwen 4 (and 3.5) kernel (`qwen4_kernels`), image-encoder (`vision`, `mllama`) and bandwidth tests: run on this device. |
+| `VKLLM_TEST_DEVICE=<index>` | Kernel, image-kernel, Qwen 4 (and 3.5) kernel (`qwen4_kernels`), image- and audio-encoder (`vision`, `mllama`, `audio`) and bandwidth tests: run on this device. |
 | `VKLLM_VALIDATION` | Kernel tests: enable the validation layer. |
 | `VKLLM_Q8_SHAPE=ty,m,k,n` | `matmul_q8_formats` test: one shape only (e.g. `q4_k,2048,1024,64`). |
 | `VKLLM_TEST_MODELS=a.gguf,b.gguf` | `moe` test: GGUFs to check against the CPU reference. |
@@ -308,11 +308,18 @@ Build, UI and tests:
 | `VKLLM_TEST_VISION=<file.gguf>` | `vision` test: the text model that goes with `VKLLM_TEST_VISION_PROJECTOR`: its logits and greedy continuation after a prompt holding the image, in one batch and in small ones (for Gemma, one batch for the image), and, if the model has a multi-token prediction head, that drafting leaves that continuation as it is. |
 | `VKLLM_TEST_VISION_REF=<dir>` | `vision` test: llama.cpp's results for one image: `image.png`, `embd.bin` (its f32 embeddings), `prompt.txt` (a rendered prompt with `[img-0]`), `ids.txt` (the ids it evaluated, 4294967295 per image embedding), `logits.bin` and `greedy.txt`; optionally encoder states to compare layer by layer: before the first layer (`inp_pos_emb.bin` for Qwen, `pos_embed.bin` for Gemma 3, `pos_embd.bin` for Gemma 4, `pre_ln.bin` for LLaVA) and `layer_out-N.bin`. Embeddings must be within 5% (worst row) and 1% (mean), logits as for `VKLLM_TEST_QWEN35_REF` (Qwen 4: as in its `qwen4` test) once a shift common to all logits is taken out. |
 | `VKLLM_TEST_VISION_TOL=<fraction>` | `vision` test: how far logits may be from llama.cpp's, as a share of their range (default 0.1, Qwen 4 0.2; the mean difference may be a fifth of that). qwen3.6:27b needs 0.15. |
-| `VKLLM_TEST_DUMP=<file>` | `vision` test: also write vkllm's embeddings (f32) to this file, each compared encoder state next to it (`<file>.<name>.bin`) and the text model's logits after the prompt (`<file>.logits-<n_batch>.bin`). |
+| `VKLLM_TEST_DUMP=<file>` | `vision` and `audio` tests: also write vkllm's embeddings (f32) to this file, each compared encoder state next to it (`<file>.<name>.bin`) and the text model's logits after the prompt (`<file>.logits-<n_batch>.bin`). |
+| `VKLLM_TEST_GEMMA4_E4B=<file.gguf>` | `gemma4_e4b` test: a Gemma 4 E2B or E4B GGUF, whole: one batch, batches of 16 and single tokens must agree (with the float matmuls), also split over two devices with the boundary before and among the layers that reuse another layer's cache; with `VKLLM_TEST_GEMMA4_E4B_REF` the logits and greedy continuation must match llama.cpp's. |
+| `VKLLM_TEST_GEMMA4_E4B_REF=<dir>` | `gemma4_e4b` test: a reference folder laid out like `VKLLM_TEST_QWEN4_REF`'s (`ids.txt`, `logits.bin`, optionally `prompt.txt`, `greedy.txt` and the `_long` variants, the long prompt past the 512-token window plus a batch). |
+| `VKLLM_TEST_GEMMA4_E4B_DRAFT=<file.gguf>` | `gemma4_e4b` test: the model's [draft model](#speculative-decoding-with-gemma-4s-draft-model): greedy output with 1, 3 and 6 drafts must equal plain greedy output (it works for gemma4:26b and 31b with their drafts too). |
+| `VKLLM_TEST_GEMMA4_E4B_DRAFT_REF=<dir>` | `gemma4_e4b` test: llama.cpp's draft runs (`<name>.log` with `IDS n: <ids>`, `NEXT <id>` and `DRAFTS: <ids>` lines, `<name>.draft_logits.bin` the f32 logits of each draft step); the draft's tokens must be llama.cpp's except at a near-tie, its logits within a tenth of their range. |
+| `VKLLM_TEST_AUDIO_PROJECTOR=<file.gguf>` | `audio` test: a projector with Gemma 4's [audio encoder](#gemma-4-audio) (gemma4:e4b's) whose embeddings are checked against `VKLLM_TEST_AUDIO_REF`. |
+| `VKLLM_TEST_AUDIO=<file.gguf>` | `audio` test: the text model that goes with `VKLLM_TEST_AUDIO_PROJECTOR`: its logits after a prompt holding the audio (in one batch, in batches of 16 and the last tokens one at a time) and greedy continuation. |
+| `VKLLM_TEST_AUDIO_REF=<dir>` | `audio` test: llama.cpp's results for one sound file: `media0.<ext>`, `pcm0.bin` (its decoded f32 samples at 16 kHz, which vkllm's decoding must give to within 1e-5 of full scale, MP3 1e-4), `embd<j>.bin` (its f32 embeddings of each 30-second segment: within 1% on average, at most one row in a hundred over 5%), `prompt.txt` (a rendered prompt with `[img-0]` where the audio goes), `ids.txt`, `logits.bin` and `greedy.txt` (logits as for `VKLLM_TEST_VISION_REF`). |
 | `VKLLM_TEST_QWEN35_MTP=<file.gguf>` | `qwen35_mtp` test: a Qwen 3.6 GGUF with a multi-token prediction block (qwen3.6:27b or 35b), whole: with `VKLLM_TEST_QWEN35_MTP_REF`, the trunk's pick and the head's three drafts and their logits against llama.cpp (prompts in batches of 16 and of 512); greedy output with 1, 2 and 4 drafts against plain; and drafts with one wrong token at every place, after which the recurrent states and the head's cache must match a fresh run's. |
 | `VKLLM_TEST_QWEN35_MTP_REF=<dir>` | `qwen35_mtp` test: `ref.log` from llama.cpp's head run as its `draft-mtp` driver does (lines `IDS n: <ids>`, `NEXT <id>`, `DRAFTS: <ids>`) and `draft_logits.bin`, the head's f32 logits for each draft. Drafts must be llama.cpp's, logits within a tenth of their range (mean within a fiftieth). |
-| `VKLLM_TEST_GREEDY_MIN=<n>` | `qwen35` and `vision` tests: how many of llama.cpp's greedy tokens vkllm's continuation must repeat before it may part (default: all of them). A near-tie between two tokens, such as 0.06 apart in a logit range of 38, can flip with rounding. |
-| `VKLLM_TEST_DEVICES=<i,j>` | `qwen4`, `qwen35`, `vision` and `qwen35_mtp` tests: the devices to load on (default: every usable one). |
+| `VKLLM_TEST_GREEDY_MIN=<n>` | `qwen35`, `vision`, `audio` and `gemma4_e4b` tests: how many of llama.cpp's greedy tokens vkllm's continuation must repeat before it may part (default: all of them). A near-tie between two tokens, such as 0.06 apart in a logit range of 38, can flip with rounding. |
+| `VKLLM_TEST_DEVICES=<i,j>` | `qwen4`, `qwen35`, `vision`, `audio`, `gemma4_e4b` and `qwen35_mtp` tests: the devices to load on (default: every usable one). |
 | `VKLLM_TEST_WINDOW=<n>` | Loading: overrides the sliding-window size of every windowed layer (tests use it to make Gemma 3's and 4's ring caches wrap on short inputs; it changes the model's output, so not for real use). |
 | `VKLLM_GPTOSS_OLD`, `VKLLM_GPTOSS_NEW` | `gptoss_compat` test: the two gpt-oss conversions to compare. |
 | `VKLLM_TEMPLATE_DIR=<dir>` | `templates` test: directory of Ollama `*.template` files. |
@@ -602,6 +609,8 @@ Gemma 4's sliding-window layers only ever look 1,024 positions back (Gemma 3's
 its keys before attending, and the extra `n_batch` slots keep every query's
 window intact. For gemma4:31b at 32K context that is about 1.3 GB for the 50
 sliding layers instead of 27 GB. Global layers keep the full context.
+(Gemma 4 E2B and E4B: windows of 512, and their last layers have no cache
+of their own, see [Gemma 4 E2B and E4B](#gemma-4-e2b-and-e4b).)
 
 The ring has two consequences:
 
@@ -797,6 +806,48 @@ on gemma4:26b (pp512: +8%, +13%, +12% and −2%).
   `<|channel>thought…<channel|>` is reasoning, `<|tool_call>call:NAME{…}<tool_call|>`
   a tool call (arguments converted from Gemma's notation to JSON).
   `<turn|>` and `<|tool_response>` end generation.
+* `/api/show` takes the `tools` and `thinking` capabilities from that Jinja
+  template too (Ollama's renderer has both), so `think` is accepted.
+
+### Gemma 4 E2B and E4B
+
+`gemma4:e4b` (42 layers, 2560 wide, 8 query heads and 2 key/value heads,
+sliding-window heads of 256 and global ones of 512, a 512-token window and a
+global layer every sixth) adds two things to the larger Gemma 4 models,
+after llama.cpp's `src/models/gemma4.cpp`:
+
+* **Per-layer embeddings** (`engine/src/model/ple.rs`, `ple_mul.wgsl`):
+  each layer gets an extra 256-wide input per token, the token's row of a
+  per-layer table (`per_layer_token_embd`, 2.3 GB of Q6_K, read on the
+  host from the memory-mapped file, never uploaded) plus a projection of the
+  token's input embedding, both scaled by 1/√2. After the layer's
+  feed-forward residual, `x += post_norm(proj · (gelu(inp_gate · x) ⊙ input))`.
+  An image's or a sound's placeholders take the table's row 0 (the padding
+  token), as in llama.cpp. Each device computes the inputs of its own layers
+  (the first from its input rows, the others from a copy of the input
+  embeddings the host writes).
+* **Shared key/value caches**: the last 18 layers (24 to 41) have no cache:
+  they compute queries only and attend over the cache of layer 22 (the last
+  sliding-window layer before them) or 23 (the last global one). Ollama's
+  file still carries their key and value projections, which are not loaded.
+  When only the last row's logits are wanted, those layers run on that row
+  alone, as llama.cpp prunes them. Layer placement keeps each of them on the
+  device holding its source layer (a boundary among them moves back to layer
+  22).
+
+Images go through the `gemma4v` encoder (16 layers of 768) and sound
+through the [audio encoder](#gemma-4-audio); unlike the larger sizes, their
+image tokens are causal (llama.cpp treats them so for these two models). The
+draft model is 256 wide; see
+[speculative decoding](#speculative-decoding-with-gemma-4s-draft-model).
+
+Accuracy (`engine/tests/gemma4_e4b.rs`, against llama.cpp on the CPU): the
+same tokens from vkllm's tokenizer, and the greedy continuation of a
+3,400-token prompt (past the window plus a batch, so the rings wrap) is
+llama.cpp's for all 64 tokens, in one batch, in batches of 16 and one token
+at a time, on one device and split over two. Speed on one Tesla P40: 36 tok/s
+generating (tg128), 1,620 tok/s at pp512 (see
+[Benchmarking](#benchmarking-and-profiling)).
 
 ### Gemma 3
 
@@ -1195,15 +1246,17 @@ Transformers' models where llama.cpp's code is unclear:
 | Gemma 3 | `gemma3` | `gemma3` | SigLIP, 4×4 pooling | 256 | `gemma_vision.rs` |
 | Gemma 4 26B and 31B | `gemma4` | `gemma4v` | SigLIP with 2-D RoPE, 3×3 pooling | 70 to 280 (a 500×375 photo: 80) | `gemma_vision.rs` |
 | Gemma 4 12B | `gemma4` | `gemma4uv` | patch embedding only | 70 to 280 | `gemma_vision.rs` |
+| Gemma 4 E2B and E4B | `gemma4` | `gemma4v` (and `gemma4a` audio) | SigLIP with 2-D RoPE, 3×3 pooling, clamped linears | 70 to 280 | `gemma_vision.rs`, `gemma_audio.rs` |
 | LLaVA (1.5-style) | `llama` | `mlp` | CLIP ViT-L/14, two-layer MLP | 576 | `clip_vision.rs` |
 
 `run` and `serve` load the projector with the model unless `VKLLM_VISION=0`
 (`LoadOptions::projector`); a model loaded without one (a bare GGUF path, a
 tag without the layer, or `VKLLM_VISION=0`) refuses requests with images,
 and `/api/show` reports the `vision` capability only when the projector is
-there and of a type above. Other projector types (LLaVA 1.6's tiled
-`image_grid_pinpoints`, MiniCPM-V's resampler, Gemma 4 E2B/E4B) are not
-loaded. Where images sit in the prompt is `engine/src/model/images.rs`.
+there and of a type above (and the `audio` capability when the projector
+also holds Gemma 4's audio encoder). Other projector types (LLaVA 1.6's tiled
+`image_grid_pinpoints`, MiniCPM-V's resampler, gemma4:12b's encoder-free
+audio `gemma4ua`) are not loaded. Where images sit in the prompt is `engine/src/model/images.rs`.
 
 * **Prompts**: a template model (Gemma 3, LLaVA) writes each image as an
   `[img-N]` tag, numbering the conversation's images from 0, before its
@@ -1223,7 +1276,7 @@ loaded. Where images sit in the prompt is `engine/src/model/images.rs`.
   `data:` URLs, and `vkllm run` one `--image`, sent with the first message.
 * **Attention within an image**: Gemma's image tokens attend to each other
   both ways (llama.cpp's non-causal image decode; all Gemma 3 and the Gemma 4
-  sizes above): each image's placeholders run as a batch of their own, in
+  sizes above except E2B and E4B, whose image tokens are causal): each image's placeholders run as a batch of their own, in
   which every query sees the whole batch (the attention kernels' `bidir`
   mode, still within a sliding window). An image's tokens must then fit one
   batch (`--batch`, 512 by default, holds every image above), and a cached
@@ -1239,7 +1292,8 @@ loaded. Where images sit in the prompt is `engine/src/model/images.rs`.
   instead of shifting it, as llama.cpp's server does.
 * **Memory**: the encoder runs on the device with the output matrix, its
   weights in the projector's format (0.2 GB for gemma4:12b, 0.6 GB for
-  llava:13b, 0.85 GB for gemma3:4b, about 0.9 GB for Qwen and 1.2 GB for
+  llava:13b, 0.85 GB for gemma3:4b, about 0.9 GB for Qwen, 1.0 GB for
+  gemma4:e4b, of which 0.6 GB is the audio encoder, and 1.2 GB for
   gemma4:26b and 31b) plus the activations of the largest image, counted
   when layers are placed. `VKLLM_VERBOSE` prints each image's token grid and
   encoder time.
@@ -1262,6 +1316,7 @@ loaded. Where images sit in the prompt is `engine/src/model/images.rs`.
   | gemma4:12b | 1920×1088 (264) | 0.00% / 0.00% | 3.38 / 0.42 over 55.3 | 24 of 24 |
   | gemma4:26b | 500×375 (80) | 2.72% / 0.25% | 4.51 / 1.30 over 52.9³ | 8 of 24⁴ |
   | gemma4:31b | 500×375 (80) | 2.82% / 0.25% | 4.16 / 0.58 over 50.9 | 24 of 24 |
+  | gemma4:e4b | 500×375 (80) | 0.20% / 0.07% | 1.13 / 0.17 over 51.5 | 23 of 24⁵ |
   | llava:13b | 500×375 (576) | 4.43% / 0.18% | 0.17 / 0.03 over 32.5 | 24 of 24 |
 
   1. qwen3.6:27b's follows llama.cpp's for 10 tokens, then writes " moons"
@@ -1281,6 +1336,7 @@ loaded. Where images sit in the prompt is `engine/src/model/images.rs`.
      probability: 3.21 and 0.39 once it is taken out.
   4. After "This image displays a", llama.cpp's two best tokens lie 0.04
      apart (" series" 23.68, " comparison" 23.65); vkllm writes the second.
+  5. The last token, where llama.cpp's own best two lie close together.
 
 #### Qwen 3.5, 3.6 and 4 images
 
@@ -1378,12 +1434,17 @@ After llama.cpp's `tools/mtmd/models/gemma4v.cpp` and `gemma4uv.cpp`.
   the learned positions are two tables, by column and by row. The pooler
   averages each 3×3 window, scales by √1152, subtracts `std_bias` and
   multiplies by `std_scale`, RMS-normalises and projects.
+* **E2B and E4B** use `gemma4v` too (16 layers of 768, 12 heads of 64), with
+  every linear of the layers clamped: each has `input_min`/`input_max` and
+  `output_min`/`output_max` scalars, and its input and output are clipped
+  to them, as llama.cpp's `clamp_info_map` does.
 * **`gemma4uv` (12B)**: no transformer layers: each 48×48-pixel patch
   (channel, then row, then column) is LayerNormed, embedded, LayerNormed,
   given its column and row embeddings, LayerNormed again, RMS-normalised and
   projected to the text model's width; the text model does the rest.
 * **Speed** (Tesla P40): a 500×375 photo takes 31 ms in gemma4:12b's encoder
-  (a 1920×1088 one, 264 tokens, 126 ms) and 0.23 s in 26B's and 31B's.
+  (a 1920×1088 one, 264 tokens, 126 ms), 0.10 s in E4B's and 0.23 s in 26B's
+  and 31B's.
 
 #### LLaVA images
 
@@ -1404,6 +1465,82 @@ After llama.cpp's `tools/mtmd/models/llava.cpp` (`PROJECTOR_TYPE_MLP`).
   and the first state is dropped, so the text model gets patches 1 to 575
   and the class token (Transformers: all 576 patches).
 * **Speed**: 151 ms per image on a Tesla P40.
+
+### Gemma 4 audio
+
+Gemma 4 E2B and E4B take speech: their projector (`clip.has_audio_encoder`,
+`clip.audio.projector_type` `gemma4a`) holds a conformer audio encoder beside
+the image encoder. vkllm runs it as llama.cpp's `mtmd` does (code in
+`engine/src/gemma_audio.rs`, `audio_attn.wgsl`, `glu_dwconv.wgsl`):
+
+* **Input**: as in Ollama, sound files come in `images` (`/api/chat`
+  messages, `/api/generate`) and are told apart by their first bytes:
+  `RIFF…WAVE`, `ID3` or an MP3 frame sync, and `fLaC`. The OpenAI API takes
+  `input_audio` parts (base64 `data`); `vkllm run` takes `--audio` (an alias
+  of `--image`). Models without the audio encoder refuse sound files.
+* **Decoding**, as llama.cpp's `mtmd-helper.cpp` (miniaudio) does by
+  default: WAV (8, 16, 24 and 32-bit integer, 32 and 64-bit float, also
+  `WAVE_FORMAT_EXTENSIBLE`) by hand, MP3 with `nanomp3` (a pure-Rust port of
+  minimp3, which miniaudio's dr_mp3 descends from; the encoder delay is
+  trimmed the same way) and FLAC with `claxon`; channels are averaged to mono
+  and other rates resampled to 16 kHz with a port of miniaudio's linear
+  resampler (linear interpolation after, or before, a 4th-order Butterworth
+  low-pass at half the lower rate), as many samples as llama.cpp asks
+  miniaudio for (`ma_calculate_frame_count_after_resampling`). The samples
+  equal llama.cpp's exactly at 16 kHz and to within 2.4e-7 from 44.1 and 48
+  kHz WAV and FLAC; MP3 within 2.3e-5 (under one 16-bit step: nanomp3 and
+  dr_mp3 round differently).
+* **Features** (`mtmd-audio.cpp`'s Gemma 4 preprocessor): the audio is cut
+  into 30-second segments, each encoded on its own. A segment is padded with
+  160 zeros in front and framed with a 320-sample periodic Hann window, hop
+  160, zero-padded to a 512-point FFT; the magnitude spectrum goes through
+  128 HTK mel filters (0 to 8 kHz, unnormalised), floored at 0.001 and
+  logged.
+* **Subsampling**: two 3×3 convolutions with stride 2 in time and frequency
+  (128 and 32 channels; LayerNorm over channels and ReLU after each; run on
+  the host, threaded), flattened and projected to 1024: 4 frames per token,
+  so a second of audio is 25 tokens (a 30-second segment 750).
+* **Conformer** (12 blocks, 1024 wide, 8 heads of 128): each block is half a
+  feed-forward step (pre and post RMS norms, SiLU), attention, a convolution
+  module and another half feed-forward step, then an RMS norm. Attention is
+  local and causal: each token sees itself and the 11 before it (the
+  `audio_attn` kernel). Queries are scaled per dimension
+  (`per_dim_scale`·1/√128/ln 2), keys by ln(1+e)/ln 2, and each score gets a
+  relative-position term, q · (W_rel · sinusoid(distance)); scores are
+  soft-capped at 50. The convolution module is an RMS norm, a pointwise
+  1024 → 2048 linear, a GLU, a causal depthwise convolution of width 5
+  (`glu_dwconv` does both), an RMS norm, SiLU and a pointwise 1024 → 1024
+  linear; the norm before the pointwise linear is the GGUF's `conv_norm`, the
+  one after the convolution `norm_conv`, as llama.cpp reads them. Every
+  linear has input and output clamps like E4B's image encoder.
+* **Output**: a 1024 → 1536 linear with bias, a weightless RMS norm and the
+  1536 → 2560 projection into the text model. Each sound file becomes one
+  run of placeholders between `<|audio>` and `<audio|>` (its segments one
+  after another), and its tokens are causal in the text model.
+* **Memory and speed**: 0.6 GB of weights (BF16) on the device with the
+  output matrix, plus activations for one segment (about 50 MB). A
+  30-second segment takes about 0.22 s on a Tesla P40 (1.5 s of audio: 65
+  ms).
+* **Accuracy** (`engine/tests/audio.rs`, against llama.cpp's `mtmd` on the
+  CPU with the projector converted to F32):
+
+  | clip | tokens | embeddings worst / mean | logits max / mean over range | greedy |
+  |---|---|---|---|---|
+  | 29.4 s speech, 16 kHz WAV | 736 | 0.76% / 0.03% | 2.05 / 0.25 over 56.5 | 64 of 64 |
+  | 1.5 s speech, 48 kHz WAV | 37 | 0.03% / 0.02% | 1.99 / 0.16 over 58.0 | 3 of 3 |
+  | the 29.4 s clip twice (2 segments) | 1472 | 4.59%¹ / 0.04% | 2.48 / 0.30 over 55.6 | 24 of 24 |
+  | the 29.4 s clip as 44.1 kHz stereo FLAC | 736 | 4.49%¹ / 0.04% | 2.22 / 0.26 over 57.0 | 8 of 8 |
+  | llama.cpp's `test-2.mp3` (17.4 s, speech) | 436 | 4.73%¹ / 0.14% | 1.88 / 0.27 over 53.5 | 24 of 24 |
+
+  1. One or two rows; the rest are within 2.6% (MP3) and 0.8% (the
+     others). Those rows are that touchy in the model itself: noise of
+     1e-7 added to the FLAC clip's samples moves its worst row by 19% in
+     vkllm's own encoder. The test asks for a mean within 1% and at most
+     one row in a hundred over 5%.
+
+  Transcribing the 29.4 s clip, vkllm and llama.cpp write the same 64
+  tokens; the MP3 (a reading about a 1969 newspaper) the same 24. Not yet: `/v1/audio/transcriptions` and `/v1/audio/translations`
+  (Ollama's speech-to-text routes).
 
 ### Q4_K and Q6_K layouts
 
@@ -1449,14 +1586,17 @@ On four GTX 10/16-series cards: 38.7 tok/s generation and 277 tok/s at pp512.
 
 Ollama ships Gemma 4 with a small multi-token-prediction draft model (the
 manifest's `application/vnd.ollama.image.draft` layer, GGUF arch
-`gemma4-assistant`: 4 layers, 1024 wide, about 470M parameters). When the
+`gemma4-assistant`: 4 layers, 1024 wide and about 470M parameters for 26B
+and 31B, 256 wide for E4B). When the
 model has one, `run` loads it onto the last device (`Model::load_draft`, code
 in `engine/src/model/draft.rs`, after llama.cpp's `gemma4-assistant.cpp` and
 `common/speculative.cpp`):
 
 * The draft has no key/value projections. Its sliding-window layers read the
   main model's last sliding-window layer's cache, and its global layer the last
-  global layer's, so both must be on the last device.
+  global layer's (for E2B and E4B, the layers whose caches those reuse: 22 and
+  23), so both must be on the last device. A sliding-window query sees the
+  keys less than a window behind it, as in the main model.
 * One draft step takes `[main embedding of the previous token × √n_embd ;
   h]`, projects it to 1024 (`nextn.pre_projection`), runs the 4 layers with
   queries rotated at one fixed position (where the first drafted token will
@@ -1499,7 +1639,10 @@ doesn't pay at temperature 0 either: in the
 [Ollama comparison](../README.md#vkllm-vs-ollama) (2026-12-02, uncapped,
 256 tokens of an essay), the default 3 drafts gave 32.5 tok/s on gemma4:26b
 against 38.3 without them, and 7.4 against 8.1 on gemma4:31b. Each draft step
-costs about 3.4 ms. `run -v` prints the acceptance rate, and
+costs about 3.4 ms. On gemma4:e4b (one Tesla P40, greedy, 256 tokens of
+code) 3 drafts give 42.9 tok/s against 37.4 without (60% accepted; 2 drafts
+41.5, 1 draft 37.1); on a short poem they cost time (64 tokens in 2.2 s
+against 1.7 s). `run -v` prints the acceptance rate, and
 `VKLLM_DRAFT_TIMING=1` prints the time spent drafting and verifying.
 
 ### Multi-token prediction (Nemotron 3.5)

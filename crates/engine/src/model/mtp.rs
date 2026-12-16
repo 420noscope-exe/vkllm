@@ -303,14 +303,18 @@ impl Model {
         self.shards.last().is_some_and(|s| s.mtp.is_some())
     }
 
-    /// The logits of the multi-token prediction head's last draft step
-    /// ([`Model::draft_next`]), read back from the device: for comparing the
-    /// head with a reference.
+    /// The logits of the last draft step ([`Model::draft_next`]) of the
+    /// multi-token prediction head or the draft model, read back from the
+    /// device: for comparing them with a reference.
     pub fn draft_logits(&mut self) -> Result<Vec<f32>> {
-        ensure!(self.has_nextn(), "no multi-token prediction head");
+        ensure!(self.has_nextn() || self.has_draft(), "no multi-token prediction head or draft model");
         let n_vocab = self.hp.n_vocab;
+        let draft = self.draft.as_ref().map(|d| d.logits());
         let sh = self.shards.last_mut().unwrap();
-        let logits = sh.act.logits.as_ref().context("no logits buffer")?;
+        let logits = match draft {
+            Some(l) => l,
+            None => sh.act.logits.as_ref().context("no logits buffer")?,
+        };
         let bytes = n_vocab as u64 * 4;
         sh.rec.begin()?;
         sh.rec.copy(logits.slice(0, bytes), sh.io_out.slice(0, bytes))?;

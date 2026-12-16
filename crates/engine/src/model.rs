@@ -30,10 +30,11 @@ mod hybrid;
 mod mtp;
 mod qwen35;
 mod qwen4;
-mod qwen_images;
+mod images;
 
-pub use qwen_images::IMAGE_EMBD;
+pub use images::{IMAGE_EMBD, ProjectorKind, projector_kind};
 pub use draft::{MAX_DRAFT, draft_reserve};
+pub use cross::cross_images;
 pub use mtp::{MTP_MAX_DRAFT, Nextn, nextn_from_env};
 
 /// How to load a model.
@@ -67,8 +68,9 @@ pub struct LoadOptions {
     /// Nemotron's only when it asks for drafts).
     pub nextn: Nextn,
     /// The model's vision projector (a separate GGUF in Ollama's store, layer
-    /// `application/vnd.ollama.image.projector`): Qwen 3.5/3.6's image
-    /// encoder, loaded onto the last device so the model takes images (see
+    /// `application/vnd.ollama.image.projector`): the image encoder of Qwen
+    /// 3.5/3.6, Qwen 4, Gemma 3 and 4 or LLaVA (see [`projector_kind`]),
+    /// loaded onto the last device so the model takes images (see
     /// [`Model::set_images`]). Ignored for other models and projectors.
     pub projector: Option<std::path::PathBuf>,
 }
@@ -339,12 +341,14 @@ struct Shard {
     ml_off: u64,
     /// Work per submission (see SUBMIT_FLOPS).
     submit_flops: u64,
-    /// Llama 3.2 Vision: position of the image token, from which on the
-    /// cross-attention layers attend to the image (earlier positions, and
-    /// all without an image, pass through them unchanged), and how many
-    /// image tokens their caches hold.
-    cross_from: Option<usize>,
-    cross_len: usize,
+    /// Llama 3.2 Vision: which image tokens in the cross-attention caches
+    /// the positions from the first image token on see (earlier positions,
+    /// and all without an image, pass through those layers unchanged).
+    cross: Vec<cross::Seen>,
+    /// The batch is one image's tokens, which attend to each other both
+    /// ways (Gemma 3 and 4; see `images.rs`): every query sees the whole
+    /// batch, within its sliding window.
+    bidir: bool,
     dev: Device,
 }
 
@@ -415,24 +419,28 @@ pub struct Model {
     verify_len: usize,
     /// Llama 3.2 Vision's image encoder and image state.
     image: Option<ImageState>,
-    /// Qwen 3.5/3.6's image encoder and the images of the prompt.
-    qwen_images: Option<qwen_images::QwenImages>,
+    /// The image encoder of a model loaded with its projector (Qwen, Gemma,
+    /// LLaVA) and the images of the prompt (see `images.rs`).
+    images: Option<images::Images>,
     _instance: Arc<Instance>,
 }
 
-/// Llama 3.2 Vision: the encoder, the image for the next prompts, and the
-/// image the cross-attention caches hold. Images are known by a hash of
-/// their encoded bytes.
+/// Llama 3.2 Vision: the encoder, the images for the next prompts, the
+/// images behind the cache's image tokens, and the images the
+/// cross-attention caches hold (see `cross.rs`). Images are known by a hash
+/// of their encoded bytes.
 struct ImageState {
     encoder: MllamaVision,
-    /// The `<|image|>` token, which marks where the image goes.
+    /// The `<|image|>` token, which marks where an image goes.
     token: u32,
-    /// The image given for the prompts that follow ([`Model::set_image`]).
-    pending: Option<(u64, PreparedImage)>,
-    /// The image whose keys and values the cross-attention caches hold, and its token count.
-    loaded: Option<(u64, usize)>,
-    /// Position of the image token in the cache, if it has one.
-    at: Option<usize>,
+    /// The images given for the prompts that follow ([`Model::set_images`]),
+    /// in the order of their image tokens.
+    given: Vec<(u64, PreparedImage)>,
+    /// The cache's image tokens: position and image, in order.
+    tags: Vec<(usize, u64)>,
+    /// The images whose keys and values the cross-attention caches hold,
+    /// one after another from slot 0, and their token counts.
+    loaded: Vec<(u64, usize)>,
 }
 
 /// A saved KV-cache prefix: clients like Open WebUI interleave a long chat
@@ -443,10 +451,13 @@ struct Snapshot {
     /// Per shard, per layer: keys and values, `[kv_head][position][dim]` f16
     /// for `tokens.len()` positions.
     kv: Vec<Vec<(Buffer, Buffer)>>,
-    /// Llama 3.2 Vision: the image `tokens` show (if they include the image
-    /// token). The cross-attention caches aren't kept: restoring needs that
-    /// image at hand.
-    image: Option<u64>,
+    /// Llama 3.2 Vision: the image tokens in `tokens` (position and image).
+    /// The cross-attention caches aren't kept: restoring needs those images
+    /// at hand.
+    tags: Vec<(usize, u64)>,
+    /// Models with a projector: the image runs `tokens` hold (restoring
+    /// needs the same images in the prompt at those places).
+    spans: Vec<images::Span>,
     used: Instant,
 }
 
@@ -534,14 +545,21 @@ fn plan_tensor(t: &TensorInfo, limits: ChunkLimits) -> Result<Planned> {
     Ok(Planned { name: t.name.clone(), ty, k: k as u32, rows_per_expert: rows_per_expert as u32, chunks })
 }
 
+/// Text models that take images through a projector: Qwen 3.5/3.6, Qwen 4,
+/// Gemma 3 and 4, and LLaVA (a LLaMA text model).
+fn images_arch(hp: &HParams) -> bool {
+    matches!(hp.arch, Arch::Qwen35 | Arch::Qwen4 | Arch::Gemma3 | Arch::Gemma4 | Arch::Llama)
+}
+
 /// Positions layer `l`'s KV cache holds. Gemma 3's and 4's sliding-window
 /// layers keep a ring of the window plus one batch (enough for every query
 /// of a batch to see its whole window) when that is less than the context;
-/// cross-attention layers hold one image's tokens; every other layer holds
-/// the whole context.
+/// cross-attention layers hold [`cross::cross_images`] full-size images'
+/// tokens (one group of images in a row); every other layer holds the whole
+/// context.
 fn cache_len(hp: &HParams, l: usize, n_ctx: usize, n_batch: usize) -> usize {
     if hp.is_cross(l) {
-        return hp.n_cross_ctx;
+        return hp.n_cross_ctx * cross::cross_images();
     }
     let w = hp.attn(l).window;
     if matches!(hp.arch, Arch::Gemma3 | Arch::Gemma4) && w > 0 { n_ctx.min(w + n_batch) } else { n_ctx }
@@ -559,7 +577,17 @@ struct RopeTables<'a> {
 struct Budget {
     layer_weights: Vec<u64>,
     layer_cache: Vec<u64>,
+    /// The last device's fixed share: the output weights and what else
+    /// runs there every token (a draft model's room, a multi-token
+    /// prediction head). Fewer layers go there in its place.
     output_weights: u64,
+    /// More room the last device needs that costs no time per token: the
+    /// image encoder (a vision projector's, or Llama 3.2 Vision's). It must
+    /// fit, but doesn't move layers off the device when they are shared out
+    /// by free memory, so loading it leaves the pipeline as balanced as
+    /// without it (gemma4:31b's prompt speed on two P40s fell 3.6% when
+    /// its projector moved two layers).
+    output_room: u64,
     scratch: u64,
 }
 
@@ -586,7 +614,7 @@ fn fits_vram(ranges: &[Range<usize>], free: &[u64], b: &Budget) -> bool {
             return true;
         }
         let layers: u64 = r.clone().map(|l| b.layer_weights[l] + b.layer_cache[l]).sum();
-        let need = layers + b.scratch + if last { b.output_weights } else { 0 };
+        let need = layers + b.scratch + if last { b.output_weights + b.output_room } else { 0 };
         need as f64 <= f as f64 * FIT_MARGIN
     })
 }
@@ -623,7 +651,8 @@ fn split_by_speed(n_layer: usize, free_mem: &[u64], speeds: &[f64], b: &Budget) 
     let n = free_mem.len();
     let per_layer: Vec<u64> = b.layer_weights.iter().zip(&b.layer_cache).map(|(&w, &c)| w + c).collect();
     let avg = per_layer.iter().sum::<u64>() as f64 / n_layer as f64;
-    // Free memory for layers, and how many average layers fit in it.
+    // Free memory for layers (by which they are shared out), and how many
+    // average layers fit in it (less the output device's `output_room`).
     let free: Vec<f64> = free_mem
         .iter()
         .enumerate()
@@ -632,7 +661,11 @@ fn split_by_speed(n_layer: usize, free_mem: &[u64], speeds: &[f64], b: &Budget) 
             (m as f64 * VRAM_FILL - b.scratch as f64 - out).max(0.0)
         })
         .collect();
-    let cap: Vec<usize> = free.iter().map(|f| (f / avg) as usize).collect();
+    let cap: Vec<usize> = free
+        .iter()
+        .enumerate()
+        .map(|(i, f)| ((f - if i + 1 == n { b.output_room as f64 } else { 0.0 }).max(0.0) / avg) as usize)
+        .collect();
     // The output device always runs, so it needs a layer.
     if cap[n - 1] == 0 {
         return None;
@@ -712,15 +745,16 @@ impl Model {
             hp.layers.iter_mut().filter(|a| a.window > 0).for_each(|a| a.window = w);
         }
         let tokenizer = Tokenizer::from_gguf(&gguf)?;
-        // Qwen 3.5/3.6's image encoder, if a projector for it was given.
+        // The image encoder, if a projector for it was given (Qwen 3.5/3.6,
+        // Qwen 4, Gemma 3 and 4, LLaVA).
         let projector = match &opts.projector {
-            Some(p) if hp.arch == Arch::Qwen35 => {
+            Some(p) if images_arch(&hp) => {
                 let f = GgufFile::open(p).with_context(|| format!("opening the projector {}", p.display()))?;
-                if crate::qwen_vision::is_projector(&f) {
+                if images::projector_kind(&f).is_some() {
                     Some(f)
                 } else {
                     if std::env::var_os("VKLLM_VERBOSE").is_some() {
-                        eprintln!("projector {} is not a Qwen3-VL merger: images not supported", p.display());
+                        eprintln!("projector {} holds no image encoder this build runs: images not supported", p.display());
                     }
                     None
                 }
@@ -793,17 +827,18 @@ impl Model {
         let snaps = if nextn { MTP_MAX_DRAFT } else { 0 };
         let nextn_weights = if nextn { bytes_of(&mtp::tensor_names(&gguf, hp.n_layer))? } else { 0 };
         // The last device's fixed share: output weights, plus room kept
-        // for a draft model, plus Llama 3.2 Vision's image encoder.
+        // for a draft model; and the image encoder (Llama 3.2 Vision's or
+        // the projector's), which needs room but no time per token.
         let head_names: Vec<String> = match hp.arch {
             Arch::Qwen4 => qwen4::head_tensor_names().iter().map(|n| n.to_string()).collect(),
             _ => vec!["output_norm.weight".to_owned()],
         };
         let output_weights = bytes_of(&[&[output_name.to_owned()], &head_names[..]].concat())?
             + opts.reserve_last
-            + nextn_weights
-            + crate::vision::gpu_bytes(&gguf)?
+            + nextn_weights;
+        let output_room = crate::vision::gpu_bytes(&gguf)?
             + match &projector {
-                Some(p) => crate::qwen_vision::gpu_bytes(p)?,
+                Some(p) => images::gpu_bytes(p)?,
                 None => 0,
             };
         let cache_lens_for = |n_ctx: usize| -> Vec<usize> { (0..hp.n_layer).map(|l| cache_len(&hp, l, n_ctx, n_batch)).collect() };
@@ -823,6 +858,7 @@ impl Model {
                 layer_weights: layer_weights.clone(),
                 layer_cache: (0..hp.n_layer).map(kv_layer).collect(),
                 output_weights: output_weights + if nextn { mtp::buffer_bytes(&hp, n_ctx, n_batch) } else { 0 },
+                output_room,
                 scratch: Self::scratch_bytes(&hp, n_ctx, n_batch),
             }
         };
@@ -937,17 +973,14 @@ impl Model {
                 encoder.cfg.n_out
             );
             let token = tokenizer.token_id("<|image|>").context("the vocabulary has no <|image|> token")?;
-            Some(ImageState { encoder, token, pending: None, loaded: None, at: None })
+            Some(ImageState { encoder, token, given: Vec::new(), tags: Vec::new(), loaded: Vec::new() })
         } else {
             None
         };
-        let qwen_images = match &projector {
+        let images = match &projector {
             Some(f) => {
                 let last = shards.last().context("no device holds the model")?;
-                let encoder = crate::qwen_vision::QwenVision::load(&last.dev, f).context("loading the image encoder")?;
-                crate::qwen_vision::check_fits(&encoder.cfg, hp.n_embd)?;
-                let id = |t: &str| tokenizer.token_id(t).with_context(|| format!("the vocabulary has no {t} token"));
-                Some(qwen_images::QwenImages::new(encoder, (id("<|vision_start|>")?, id("<|vision_end|>")?)))
+                Some(images::Images::load(&last.dev, f, &hp, &tokenizer)?)
             }
             None => None,
         };
@@ -993,7 +1026,7 @@ impl Model {
             draft: None,
             verify_len: 0,
             image,
-            qwen_images,
+            images,
             profile_steps: 0,
             _instance: instance.clone(),
         };
@@ -1010,7 +1043,7 @@ impl Model {
         let ssm = hp.ssm.map_or(0, |s| s.d_in_proj() + s.conv_channels() + s.d_inner);
         let per_tok = hp.n_embd * 2 + hp.n_head * hp.head_dim * 2 + hp.n_head_kv * hp.head_dim * 2 + hp.n_ff.max(hp.n_ff_shexp) * 2 + max_k.div_ceil(3) + experts + ssm;
         let f = 4u64;
-        let scores = SCORES_BUDGET.min((hp.n_head * n_batch * n_ctx) as u64 * f).max((hp.n_head * hp.n_cross_ctx) as u64 * f);
+        let scores = SCORES_BUDGET.min((hp.n_head * n_batch * n_ctx) as u64 * f).max((hp.n_head * hp.n_cross_ctx * cross::cross_images()) as u64 * f);
         // Qwen 4: the residual streams are `hc` rows wide (x, the hand-offs).
         let resid = ((hp.n_resid() - hp.n_embd) * 3 * n_batch) as u64 * f;
         (per_tok * n_batch) as u64 * f + scores + (hp.n_vocab as u64 * f) * 2 + resid + qwen4::scratch_bytes(hp, n_ctx, n_batch) + qwen35::scratch_bytes(hp, n_batch)
@@ -1033,10 +1066,11 @@ impl Model {
                     if free <= 0.0 {
                         free = d.heaps.iter().map(|h| h.available()).max().unwrap_or(0) as f64;
                     }
-                    // Fixed costs come off the top before sharing out layers.
+                    // Fixed costs come off the top before sharing out layers
+                    // (here, where the model may not fit, the encoder's room too).
                     free -= b.scratch as f64;
                     if i + 1 == n {
-                        free -= b.output_weights as f64;
+                        free -= (b.output_weights + b.output_room) as f64;
                     }
                     free.max(1.0)
                 })
@@ -1089,14 +1123,16 @@ impl Model {
         if self.cache.is_empty() {
             self.ring_floor = 0;
         }
-        if let Some(q) = &mut self.qwen_images {
+        if let Some(q) = &mut self.images {
             q.truncate(self.cache.len());
         }
-        if let Some(img) = &mut self.image
-            && img.at.is_some_and(|p| p >= self.cache.len())
-        {
-            img.at = None;
-            self.sync_cross();
+        if let Some(img) = &mut self.image {
+            let n = self.cache.len();
+            img.tags.retain(|t| t.0 < n);
+            // Fresh `cross_seen` comes with the next eval; until then nothing sees an image.
+            for sh in &mut self.shards {
+                sh.cross.clear();
+            }
         }
         self.cache.len()
     }
@@ -1129,26 +1165,28 @@ impl Model {
     /// SNAPSHOT_MAX, least recently used dropped; in VRAM, else system
     /// memory, else not at all).
     ///
-    /// With Llama 3.2 Vision, a prefix only counts past the image token if
-    /// it was computed with the image at hand (the one given by
-    /// [`Model::set_image`], else the one the cross-attention caches hold);
-    /// with Qwen 3.5/3.6, only up to the first cached image that isn't the
-    /// prompt's image at that place (see [`Model::set_images`]).
+    /// With Llama 3.2 Vision, a prefix only counts up to the first image
+    /// token whose image isn't the prompt's image at that place (the one
+    /// given by [`Model::set_images`]; when none are given, one the
+    /// cross-attention caches hold); with the projector models, likewise
+    /// up to the first cached image that isn't the prompt's (see
+    /// [`Model::set_images`]).
     pub fn reuse_prefix(&mut self, prompt: &[u32]) -> Result<usize> {
-        let (token, want) = match &self.image {
-            Some(i) => (Some(i.token), i.pending.as_ref().map(|p| p.0).or(i.loaded.map(|l| l.0))),
-            None => (None, None),
+        let (given, loaded): (Vec<u64>, Vec<u64>) = match &self.image {
+            Some(i) => (i.given.iter().map(|g| g.0).collect(), i.loaded.iter().map(|l| l.0).collect()),
+            None => (Vec::new(), Vec::new()),
         };
-        let lcp = |a: &[u32], image: Option<u64>| {
+        let lcp = |a: &[u32], tags: &[(usize, u64)]| {
             let n = a.iter().zip(prompt).take_while(|(x, y)| x == y).count();
-            match token.and_then(|t| a[..n].iter().position(|&x| x == t)) {
-                Some(p) if image.is_none() || image != want => p,
-                _ => n,
+            let wanted = |i: usize, key: u64| if given.is_empty() { loaded.contains(&key) } else { given.get(i) == Some(&key) };
+            match tags.iter().enumerate().find(|&(i, t)| t.0 < n && !wanted(i, t.1)) {
+                Some((_, t)) => t.0,
+                None => n,
             }
         };
-        let mut cur = lcp(&self.cache, self.image.as_ref().and_then(|i| i.at.and(i.loaded.map(|l| l.0))));
-        // Qwen 3.5/3.6: only as far as the cached images are the prompt's.
-        if let Some(q) = &self.qwen_images {
+        let mut cur = lcp(&self.cache, self.image.as_ref().map_or(&[][..], |i| &i.tags[..]));
+        // Images in prompts: only as far as the cached images are the prompt's.
+        if let Some(q) = &self.images {
             cur = q.prefix_cap(cur);
         }
         // Ring caches can't be saved aside cheaply, and only rewind a little;
@@ -1156,7 +1194,16 @@ impl Model {
         if self.ring.is_some() || self.recurrent {
             return Ok(self.truncate(cur));
         }
-        let best = self.snapshots.iter().enumerate().map(|(i, s)| (i, lcp(&s.tokens, s.image))).max_by_key(|&(_, n)| n);
+        let images = self.images.as_ref();
+        let best = self
+            .snapshots
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let n = lcp(&s.tokens, &s.tags);
+                (i, images.map_or(n, |q| q.cap_with(&s.spans, n)))
+            })
+            .max_by_key(|&(_, n)| n);
         let restore = best.filter(|&(_, n)| n >= cur + 32);
         // Marked as just used, the snapshot to restore survives the eviction a save may do.
         let target = restore.map(|(i, n)| {
@@ -1170,16 +1217,18 @@ impl Model {
             Some((tokens, n)) => {
                 let i = self.snapshots.iter().position(|s| s.tokens == tokens).context("snapshot vanished")?;
                 self.copy_snapshot(i, false)?;
-                let image = self.snapshots[i].image;
                 self.cache = tokens;
                 self.cache.truncate(n);
+                if let Some(q) = &mut self.images {
+                    q.set_spans(&self.snapshots[i].spans, n);
+                }
+                // Its images are the ones at hand; the next eval puts them in
+                // the cross-attention caches if they hold others.
                 if let Some(img) = &mut self.image {
-                    img.at = self.cache.iter().position(|&t| t == img.token);
-                    // Its image is the one at hand, but the caches may hold another.
-                    if img.at.is_some() && img.loaded.map(|l| l.0) != image {
-                        self.load_image()?;
+                    img.tags = self.snapshots[i].tags.iter().copied().filter(|t| t.0 < n).collect();
+                    for sh in &mut self.shards {
+                        sh.cross.clear();
                     }
-                    self.sync_cross();
                 }
                 Ok(n)
             }
@@ -1215,8 +1264,9 @@ impl Model {
         {
             self.snapshots.remove(old);
         }
-        let image = self.image.as_ref().and_then(|i| i.at.and(i.loaded.map(|l| l.0)));
-        self.snapshots.push(Snapshot { tokens: cache, kv, image, used: Instant::now() });
+        let tags = self.image.as_ref().map_or(Vec::new(), |i| i.tags.clone());
+        let spans = self.images.as_ref().map_or(Vec::new(), |q| q.spans());
+        self.snapshots.push(Snapshot { tokens: cache, kv, tags, spans, used: Instant::now() });
         self.copy_snapshot(self.snapshots.len() - 1, true)
     }
 
@@ -1252,12 +1302,16 @@ impl Model {
     /// Appends `tokens` to the context and returns the logits for the last one.
     pub fn eval(&mut self, tokens: &[u32]) -> Result<&[f32]> {
         self.check_tokens(tokens)?;
-        self.prepare_cross(tokens)?;
-        self.prepare_images(tokens)?;
-        for chunk in tokens.chunks(self.n_batch) {
-            let pos0 = self.cache.len();
-            self.forward_mode(chunk, pos0, false, None, 0)?;
-            self.cache.extend_from_slice(chunk);
+        for part in self.cross_parts(tokens) {
+            let tokens = &tokens[part];
+            self.prepare_cross(tokens)?;
+            self.prepare_images(tokens)?;
+            for r in self.batches(tokens.len()) {
+                let chunk = &tokens[r];
+                let pos0 = self.cache.len();
+                self.forward_mode(chunk, pos0, false, None, 0)?;
+                self.cache.extend_from_slice(chunk);
+            }
         }
         Ok(&self.logits)
     }
@@ -1269,6 +1323,13 @@ impl Model {
     pub fn eval_top(&mut self, tokens: &[u32], k: usize, pen: &Penalties) -> Result<&[(u32, f32)]> {
         self.check_tokens(tokens)?;
         ensure!((1..=TOP_K_MAX).contains(&k), "top-k of {k} is out of range (1..={TOP_K_MAX})");
+        // Llama 3.2 Vision: the parts before the last group of images first.
+        let mut parts = self.cross_parts(tokens);
+        let last = parts.pop().context("eval of zero tokens")?;
+        if !parts.is_empty() {
+            self.eval(&tokens[..last.start])?;
+        }
+        let tokens = &tokens[last];
         self.prepare_cross(tokens)?;
         self.prepare_images(tokens)?;
         let n_pen = pen.counts.len();
@@ -1282,12 +1343,16 @@ impl Model {
             k: k as u32,
             pen: PenaltyParams { n: n_pen as u32, repeat: pen.repeat, frequency: pen.frequency, presence: pen.presence },
         };
-        let micro = self.pipeline_chunk(tokens.len());
+        let batches = self.batches(tokens.len());
+        // Images whose tokens attend both ways need batches of their own.
+        let own = self.images.as_ref().is_some_and(|q| !q.bidir_runs(self.cache.len(), tokens.len()).is_empty());
+        let micro = if own { 0 } else { self.pipeline_chunk(tokens.len()) };
         if micro > 0 {
             self.forward_pipelined(tokens, micro, req)?;
         } else {
-            let n_chunks = tokens.len().div_ceil(self.n_batch);
-            for (i, chunk) in tokens.chunks(self.n_batch).enumerate() {
+            let n_chunks = batches.len();
+            for (i, r) in batches.into_iter().enumerate() {
+                let chunk = &tokens[r];
                 let pos0 = self.cache.len();
                 self.forward_mode(chunk, pos0, false, (i + 1 == n_chunks).then_some(req), 0)?;
                 self.cache.extend_from_slice(chunk);
@@ -1314,8 +1379,8 @@ impl Model {
         );
         let n_vocab = self.hp.n_vocab as u32;
         // Llama 3.2 Vision's image token lies past the output vocabulary, as
-        // do Qwen 3.5/3.6's image placeholders.
-        let image = self.image.as_ref().map(|i| i.token).or(self.qwen_images.as_ref().map(|_| IMAGE_EMBD));
+        // do the image placeholders of models with projectors.
+        let image = self.image.as_ref().map(|i| i.token).or(self.images.as_ref().map(|_| IMAGE_EMBD));
         if let Some(&bad) = tokens.iter().find(|&&t| t >= n_vocab && Some(t) != image) {
             bail!("token id {bad} is out of range");
         }
@@ -1323,9 +1388,10 @@ impl Model {
     }
 
     /// Whether the model takes images (Llama 3.2 Vision with its image
-    /// encoder, or Qwen 3.5/3.6 loaded with their projector).
+    /// encoder, or a model loaded with its projector: Qwen 3.5/3.6, Qwen 4,
+    /// Gemma 3 and 4, LLaVA).
     pub fn supports_images(&self) -> bool {
-        self.image.is_some() || self.qwen_images.is_some()
+        self.image.is_some() || self.images.is_some()
     }
 
     /// The token that marks where the image goes in a prompt (`<|image|>`),
@@ -1335,88 +1401,115 @@ impl Model {
     }
 
     /// Sets the image (PNG, JPEG or WebP bytes) for the prompts that follow,
-    /// or none. A prompt places it with one [`Model::image_token`]: the
-    /// tokens from there on see it. The image is decoded and prepared here;
-    /// the encoder runs when the image token is evaluated (or a cached
-    /// prefix with that image is restored), and not again for the same image.
-    ///
-    /// For models with [`Model::image_tags`] this is [`Model::set_images`]
-    /// with that one image (or none).
+    /// or none: [`Model::set_images`] with that one image.
     pub fn set_image(&mut self, bytes: Option<&[u8]>) -> Result<()> {
-        if self.qwen_images.is_some() {
-            return self.set_images(bytes.as_slice());
-        }
+        self.set_images(bytes.as_slice())
+    }
+
+    /// Llama 3.2 Vision's part of [`Model::set_images`]: image k is the one
+    /// behind the k-th [`Model::image_token`] of the prompt, counted from
+    /// its start (cached tokens included); the tokens from there to the next
+    /// image token see it (see `cross.rs`). Images are decoded and prepared
+    /// here; the encoder runs when their image token is evaluated (or a
+    /// cached prefix with them is continued), and not again while the
+    /// cross-attention caches hold them.
+    fn set_cross_images(&mut self, images: &[&[u8]]) -> Result<()> {
         let Some(img) = self.image.as_mut() else {
-            ensure!(bytes.is_none(), "{} does not support images", self.info.name);
+            ensure!(images.is_empty(), "{} does not support images", self.info.name);
             return Ok(());
         };
-        let Some(bytes) = bytes else {
-            img.pending = None;
-            return Ok(());
-        };
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        bytes.hash(&mut h);
-        let key = h.finish();
-        if img.pending.as_ref().is_none_or(|p| p.0 != key) {
-            img.pending = Some((key, crate::vision::preprocess(bytes, &img.encoder.cfg)?));
+        let mut old = std::mem::take(&mut img.given);
+        let mut given = Vec::with_capacity(images.len());
+        for bytes in images {
+            let key = images::image_key(bytes);
+            let prepared = match old.iter().position(|g| g.0 == key) {
+                Some(i) => old.swap_remove(i).1,
+                None => crate::vision::preprocess(bytes, &img.encoder.cfg)?,
+            };
+            given.push((key, prepared));
         }
+        img.given = given;
         Ok(())
     }
 
-    /// Before evaluating `tokens` after the cache: if they hold the image
-    /// token, makes the cross-attention caches hold the image given by
-    /// [`Model::set_image`] (running the encoder unless they already do)
-    /// and notes where it is.
+    /// Llama 3.2 Vision: where to cut `tokens` (to follow the cache) so that
+    /// no part spans two groups of images, as the cross-attention caches
+    /// hold one group at a time: before each image token that starts a new
+    /// group after an earlier one (see `cross.rs`). One part otherwise.
+    fn cross_parts(&self, tokens: &[u32]) -> Vec<Range<usize>> {
+        let Some(img) = &self.image else { return vec![0..tokens.len()] };
+        let pos0 = self.cache.len();
+        let mut prev = img.tags.iter().rev().find(|t| t.0 < pos0).map(|t| t.0);
+        let mut cuts = vec![0];
+        for (i, _) in tokens.iter().enumerate().filter(|&(_, &t)| t == img.token) {
+            let p = pos0 + i;
+            if i > 0 && prev.is_some_and(|q| q + 1 != p) {
+                cuts.push(i);
+            }
+            prev = Some(p);
+        }
+        cuts.push(tokens.len());
+        cuts.windows(2).map(|w| w[0]..w[1]).collect()
+    }
+
+    /// Before evaluating `tokens` after the cache (one part of
+    /// [`Model::cross_parts`]): notes their image tokens' images, makes the
+    /// cross-attention caches hold the group of images the tokens see
+    /// (running the encoder for those they don't hold yet), and tells every
+    /// device which positions see which of them.
     fn prepare_cross(&mut self, tokens: &[u32]) -> Result<()> {
         let pos0 = self.cache.len();
         let Some(img) = self.image.as_mut() else { return Ok(()) };
-        if img.at.is_some_and(|p| p >= pos0) {
-            img.at = None;
+        img.tags.retain(|t| t.0 < pos0);
+        for (i, _) in tokens.iter().enumerate().filter(|&(_, &t)| t == img.token) {
+            let k = img.tags.len();
+            let key = img.given.get(k).map(|g| g.0);
+            let key = key.with_context(|| format!("the prompt has more image tokens than images ({})", img.given.len()))?;
+            img.tags.push((pos0 + i, key));
         }
-        let mut found = tokens.iter().enumerate().filter(|&(_, &t)| t == img.token).map(|(i, _)| i);
-        if let Some(i) = found.next() {
-            ensure!(found.next().is_none() && img.at.is_none(), "only one image per conversation is supported");
-            self.load_image()?;
+        // The last group: image tokens in a row, up to the last one.
+        let mut first = img.tags.len();
+        while first > 0 && (first == img.tags.len() || img.tags[first - 1].0 + 1 == img.tags[first].0) {
+            first -= 1;
+        }
+        let group = img.tags[first..].to_vec();
+        ensure!(group.first().is_none_or(|g| g.0 <= pos0 || first == 0), "a batch spans two groups of images");
+        // The caches keep the images they hold that the group starts with.
+        let keep = img.loaded.iter().zip(&group).take_while(|(l, g)| l.0 == g.1).count();
+        img.loaded.truncate(keep);
+        for &(_, key) in &group[keep..] {
             let img = self.image.as_mut().unwrap();
-            img.at = Some(pos0 + i);
+            let prepared = img.given.iter().find(|g| g.0 == key).map(|g| &g.1);
+            let prepared = prepared.context("the cached prompt's image is not among the images given")?;
+            let t = Instant::now();
+            let states = img.encoder.encode(&self.gguf, prepared)?;
+            let t_enc = t.elapsed();
+            let n_img = states.len() / self.hp.n_embd;
+            let at: usize = img.loaded.iter().map(|l| l.1).sum();
+            for sh in &mut self.shards {
+                sh.load_cross(&self.hp, &states, n_img, at, self.n_batch)?;
+            }
+            self.image.as_mut().unwrap().loaded.push((key, n_img));
+            if std::env::var_os("VKLLM_VERBOSE").is_some() {
+                eprintln!("image: {n_img} tokens, encoder {:.2}s, cross-attention keys {:.2}s", t_enc.as_secs_f64(), (t.elapsed() - t_enc).as_secs_f64());
+            }
         }
-        self.sync_cross();
-        Ok(())
-    }
-
-    /// Runs the encoder on the image given by [`Model::set_image`] and puts
-    /// its keys and values in every cross-attention cache, unless they
-    /// already hold it.
-    fn load_image(&mut self) -> Result<()> {
-        let img = self.image.as_mut().context("this model does not take images")?;
-        let (key, prepared) = img.pending.as_ref().context("the prompt has an image token but no image was given")?;
-        let key = *key;
-        if img.loaded.is_some_and(|l| l.0 == key) {
-            return Ok(());
-        }
-        let t = Instant::now();
-        let states = img.encoder.encode(&self.gguf, prepared)?;
-        let t_enc = t.elapsed();
-        let n_img = states.len() / self.hp.n_embd;
-        img.loaded = None;
+        // Each image token's position on sees the group's images up to its own.
+        let img = self.image.as_ref().unwrap();
+        let mut len = 0;
+        let seen: Vec<cross::Seen> = group
+            .iter()
+            .zip(&img.loaded)
+            .enumerate()
+            .map(|(j, (g, l))| {
+                len += l.1;
+                cross::Seen { from: g.0, to: group.get(j + 1).map_or(usize::MAX, |n| n.0), len }
+            })
+            .collect();
         for sh in &mut self.shards {
-            sh.load_cross(&self.hp, &states, n_img, self.n_batch)?;
-        }
-        img.loaded = Some((key, n_img));
-        if std::env::var_os("VKLLM_VERBOSE").is_some() {
-            eprintln!("image: {n_img} tokens, encoder {:.2}s, cross-attention keys {:.2}s", t_enc.as_secs_f64(), (t.elapsed() - t_enc).as_secs_f64());
+            sh.cross = seen.clone();
         }
         Ok(())
-    }
-
-    /// Tells every device where the image token is and how many image tokens there are.
-    fn sync_cross(&mut self) {
-        let (at, n) = self.image.as_ref().map_or((None, 0), |i| (i.at, i.loaded.map_or(0, |l| l.1)));
-        for sh in &mut self.shards {
-            sh.cross_from = at;
-            sh.cross_len = n;
-        }
     }
 
     /// Mean-pooled, final-normed hidden states of `tokens` (not normalized),
@@ -1472,7 +1565,7 @@ impl Model {
         let input = self.shards[0].io_in.mapped_mut().context("input buffer is not mapped")?;
         for (t, &tok) in tokens.iter().enumerate() {
             let (src, sc): (&[f32], f32) = if tok == IMAGE_EMBD {
-                let row = self.qwen_images.as_ref().and_then(|q| q.row(pos0 + t));
+                let row = self.images.as_ref().and_then(|q| q.row(pos0 + t));
                 (row.with_context(|| format!("no image embedding for position {}", pos0 + t))?, 1.0)
             } else {
                 let row = &data[tok as usize * rb..(tok as usize + 1) * rb];
@@ -1498,6 +1591,9 @@ impl Model {
         let e = self.hp.n_resid();
         let n_shards = self.shards.len();
         let pos_start = self.cache.len();
+        for sh in &mut self.shards {
+            sh.bidir = false;
+        }
         let chunks: Vec<&[u32]> = tokens.chunks(micro).collect();
         let m = chunks.len();
         for wave in 0..m + n_shards - 1 {
@@ -1545,6 +1641,10 @@ impl Model {
     /// Runs one batch (at most `n_batch` tokens) at positions `pos0..`,
     /// ending in hidden states, top-k candidates or (neither) all logits.
     fn forward_mode(&mut self, tokens: &[u32], pos0: usize, hidden: bool, top: Option<TopReq>, snap: usize) -> Result<()> {
+        let bidir = self.is_bidir_batch(tokens);
+        for sh in &mut self.shards {
+            sh.bidir = bidir;
+        }
         self.fill_input(tokens, pos0)?;
         self.fill_positions(None, pos0, tokens.len())?;
         self.fill_nextn(tokens, pos0)?;
@@ -2001,7 +2101,7 @@ impl Shard {
             nb * kd * f,                                          // k
             nb * kd * f,                                          // v
             nb * qd * f,                                          // att
-            (hp.n_head * (q_chunk * n_ctx).max(hp.n_cross_ctx)) as u64 * f, // scores (also one query's over an image)
+            (hp.n_head * (q_chunk * n_ctx).max(hp.n_cross_ctx * cross::cross_images())) as u64 * f, // scores (also one query's over the images)
             ml_off + max_splits * hp.n_head as u64 * 2 * f,       // part: split outputs, then (max, sum)
             if dense_ffn { nb * ffn_w * f } else { 16 },          // gate
             if dense_ffn { nb * ffn_w * f } else { 16 },          // up
@@ -2141,8 +2241,8 @@ impl Shard {
             ml_off,
             // Emulated 8-bit products ($VKLLM_INT8=1 without hardware support) run ~8x slower.
             submit_flops: if q8 && !dev.info().int8_dot.1 { SUBMIT_FLOPS / 8 } else { SUBMIT_FLOPS },
-            cross_from: None,
-            cross_len: 0,
+            cross: Vec::new(),
+            bidir: false,
             dev,
         })
     }
@@ -2384,7 +2484,8 @@ impl Shard {
         let ml_off = self.ml_off;
         let submit_flops = self.submit_flops;
         let rope_mscale = self.rope_mscale;
-        let (cross_from, cross_len) = (self.cross_from, self.cross_len);
+        let cross_seen = self.cross.clone();
+        let bidir = self.bidir;
         let Shard {
             rec, layers, hybrid, qwen4, qwen35, output_norm, output, act, io_in, io_out, hidden_out, top: top_bufs, mtp, restore, dummy, rope_tables, kernels: k, ..
         } = self;
@@ -2448,10 +2549,10 @@ impl Shard {
             }
             pending_flops += layer_flops;
             if let Some(gates) = layer.cross {
-                // Tokens from the image token on see the image; the rest pass.
-                if let Some(p) = cross_from.filter(|&p| p < pos0 + n) {
+                // Tokens from the first image token on see images; the rest pass.
+                if cross_seen.first().is_some_and(|s| s.from < pos0 + n) {
                     let ctx = cross::Ctx { k, act, dummy, rope_tables, sg, split_len, ml_off };
-                    Self::record_cross(rec, &ctx, hp, layer, gates, n, p.saturating_sub(pos0), cross_len, n_ctx)?;
+                    Self::record_cross(rec, &ctx, hp, layer, gates, n, pos0, &cross_seen, n_ctx)?;
                 }
                 continue;
             }
@@ -2523,7 +2624,7 @@ impl Shard {
                     has_sink: layer.sinks.is_some() as u32,
                     scale,
                     ring: (layer.cache_len as usize != n_ctx) as u32,
-                    kv_len: 0,
+                    kv_len: if bidir { (pos0 + n) as u32 } else { 0 },
                 };
                 let sinks = layer.sinks.as_ref().map_or(dummy.whole(), |t| t.whole());
                 rec.dispatch(
@@ -2584,7 +2685,7 @@ impl Shard {
             while t0 < n {
                 let nt = q_chunk.min(n - t0);
                 let p0 = pos0 + t0;
-                let kv_len = p0 + nt;
+                let kv_len = if bidir { pos0 + n } else { p0 + nt };
                 let q = act.q.slice((t0 * qd) as u64 * f, (nt * qd) as u64 * f);
                 let att = act.att.slice((t0 * qd) as u64 * f, (nt * qd) as u64 * f);
                 let mut ap = AttnParams {
@@ -2598,6 +2699,7 @@ impl Shard {
                     rep_groups,
                     extra: scale.to_bits(),
                     window: layer.window,
+                    bidir: bidir as u32,
                 };
                 let (scores_k, values_k) =
                     if rep == ATTN_REP { (&k.attn_scores, &k.attn_values) } else { (&k.attn_scores_rep4, &k.attn_values_rep4) };
@@ -2613,6 +2715,7 @@ impl Shard {
                     kv_len: kv_len as u32,
                     window: layer.window,
                     has_sink: layer.sinks.is_some() as u32,
+                    bidir: bidir as u32,
                 };
                 let sinks = layer.sinks.as_ref().map_or(dummy.whole(), |t| t.whole());
                 rec.dispatch(&k.softmax, &[act.scores.whole(), sinks], sp.bytes(), [hp.n_head as u32, nt as u32, 1])?;
@@ -2799,7 +2902,7 @@ mod tests {
     const GB: u64 = 1 << 30;
 
     fn budget(n_layer: usize) -> Budget {
-        Budget { layer_weights: vec![GB / 2; n_layer], layer_cache: vec![0; n_layer], output_weights: GB, scratch: GB / 8 }
+        Budget { layer_weights: vec![GB / 2; n_layer], layer_cache: vec![0; n_layer], output_weights: GB, output_room: 0, scratch: GB / 8 }
     }
 
     #[test]
@@ -2858,7 +2961,7 @@ mod tests {
     #[test]
     fn speed_split_uses_only_the_devices_it_needs() {
         // A small model fits on the fast output device alone.
-        let small = Budget { layer_weights: vec![GB / 16; 16], layer_cache: vec![0; 16], output_weights: GB / 4, scratch: GB / 8 };
+        let small = Budget { layer_weights: vec![GB / 16; 16], layer_cache: vec![0; 16], output_weights: GB / 4, output_room: 0, scratch: GB / 8 };
         let r = split_by_speed(16, &[8 * GB, 8 * GB, 8 * GB, 6 * GB], &[217.0, 216.0, 218.0, 280.0], &small).unwrap();
         let counts: Vec<usize> = r.iter().map(|r| r.len()).collect();
         assert_eq!(counts, [0, 0, 0, 16]);
@@ -2879,5 +2982,20 @@ mod tests {
         assert_eq!(r[0].len() + r[1].len(), 24);
         // Doesn't fit at 85%: the caller falls back to the free-memory split.
         assert!(split_by_speed(24, &[4 * GB, 4 * GB], &[1.0, 2.0], &budget(24)).is_none());
+    }
+
+    #[test]
+    fn image_encoder_room_moves_no_layers() {
+        // Two equal devices sharing 40 layers: an image encoder on the output
+        // device leaves the split as it is, while it fits.
+        let plain = split_by_speed(40, &[16 * GB; 2], &[200.0; 2], &budget(40)).unwrap();
+        let with = Budget { output_room: 3 * GB / 2, ..budget(40) };
+        assert_eq!(split_by_speed(40, &[16 * GB; 2], &[200.0; 2], &with).unwrap(), plain);
+        assert!(fits_vram(&plain, &[16 * GB; 2], &with));
+        // When it doesn't fit beside the output device's share, fewer layers go there.
+        let big = Budget { output_room: 4 * GB, ..budget(40) };
+        let r = split_by_speed(40, &[16 * GB; 2], &[200.0; 2], &big).unwrap();
+        assert!(r[1].len() < plain[1].len(), "{r:?} vs {plain:?}");
+        assert!(fits_vram(&r, &[16 * GB; 2], &big));
     }
 }

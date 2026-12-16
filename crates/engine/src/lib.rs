@@ -8,6 +8,8 @@ pub mod gotmpl;
 pub mod json;
 pub mod kernels;
 pub mod chat;
+pub mod clip_vision;
+pub mod gemma_vision;
 pub mod model;
 pub mod output;
 pub mod prompt;
@@ -16,6 +18,7 @@ pub mod reference;
 pub mod sampler;
 pub mod repack;
 pub mod tokenizer;
+pub mod vision_prep;
 pub mod vision;
 
 pub use arch::{Activation, Arch, Gating, HParams, RopeScaling};

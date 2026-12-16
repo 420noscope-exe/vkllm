@@ -320,7 +320,15 @@ fn attention() {
 
     let sink_vals: Vec<f32> = (0..n_head).map(|_| rng.f() * 2.0).collect();
     let sink_buf = host_buf(&dev, &f32_bytes(&sink_vals));
-    for (split_len, window, sinks) in [(kv_len as u32, 0u32, false), (4, 0, false), (kv_len as u32, 5, true), (4, 3, true)] {
+    // bidir: every query sees all kv_len keys (one image's tokens in Gemma).
+    for (split_len, window, sinks, bidir) in [
+        (kv_len as u32, 0u32, false, false),
+        (4, 0, false, false),
+        (kv_len as u32, 5, true, false),
+        (4, 3, true, false),
+        (kv_len as u32, 0, false, true),
+        (4, 12, false, true),
+    ] {
         let splits = (kv_len as u32).div_ceil(split_len);
         let ob = host_buf(&dev, &vec![0u8; splits as usize * n_tok * n_head * hd * 4]);
         let out = host_buf(&dev, &vec![0u8; n_tok * n_head * hd * 4]);
@@ -346,6 +354,7 @@ fn attention() {
             rep_groups,
             extra: (1.0f32 / (hd as f32).sqrt()).to_bits(),
             window,
+            bidir: bidir as u32,
         };
         rec.dispatch(
             &kernels.attn_scores,
@@ -354,7 +363,7 @@ fn attention() {
             [(kv_len as u32).div_ceil(64), n_kv as u32 * rep_groups, n_tok as u32],
         )
         .unwrap();
-        let sp = SoftmaxParams { n_head: n_head as u32, pos0: pos0 as u32, kv_len: kv_len as u32, window, has_sink: sinks as u32 };
+        let sp = SoftmaxParams { n_head: n_head as u32, pos0: pos0 as u32, kv_len: kv_len as u32, window, has_sink: sinks as u32, bidir: bidir as u32 };
         rec.dispatch(&kernels.softmax, &[sb.whole(), sink_buf.whole()], sp.bytes(), [n_head as u32, n_tok as u32, 1]).unwrap();
         ap.extra = split_len;
         let target = if splits == 1 { &out } else { &ob };
@@ -380,8 +389,8 @@ fn attention() {
             for h in 0..n_head {
                 let kvh = h / n_rep;
                 let qv = &q[(t * n_head + h) * hd..(t * n_head + h + 1) * hd];
-                let limit = pos0 + t + 1;
-                let lo = if window > 0 { limit.saturating_sub(window as usize) } else { 0 };
+                let lo = if window > 0 { (pos0 + t + 1).saturating_sub(window as usize) } else { 0 };
+                let limit = if bidir { kv_len } else { pos0 + t + 1 };
                 let mut s: Vec<f64> = (lo..limit)
                     .map(|p| {
                         let k = &kh[(p * n_kv + kvh) * hd..(p * n_kv + kvh + 1) * hd];
@@ -404,7 +413,7 @@ fn attention() {
             }
         }
         // f32 exp/dot products on the GPU vs f64 here: allow a little more.
-        check_tol(&format!("attention split_len={split_len} window={window} sinks={sinks}"), &got, &want, &vec![1.0; want.len()], 1e-3);
+        check_tol(&format!("attention split_len={split_len} window={window} sinks={sinks} bidir={bidir}"), &got, &want, &vec![1.0; want.len()], 1e-3);
     }
 }
 
@@ -536,7 +545,8 @@ fn flash_prefill_attention() {
     let dev = device();
     let kernels = Kernels::new(&dev).unwrap();
     let mut rng = Rng(4242);
-    // (head width, window, sinks, ring, cross: every query sees keys 0..cross)
+    // (head width, window, sinks, ring, cross: every query sees keys 0..cross,
+    // within its window; pos0 + n_tok is one image's tokens in Gemma)
     let cases = [
         (64usize, 0u32, false, false, 0usize),
         (128, 0, false, false, 0),
@@ -548,6 +558,9 @@ fn flash_prefill_attention() {
         (256, 29, false, true, 0),
         (128, 0, false, false, 211),
         (64, 0, false, false, 37),
+        (128, 0, false, false, 160),
+        (64, 100, false, false, 160),
+        (256, 37, false, false, 160),
     ];
     for (hd, window, sinks, ring, cross) in cases {
         let (n_head, n_kv) = (6usize, 2usize);
@@ -600,7 +613,7 @@ fn flash_prefill_attention() {
         for t in 0..n_tok {
             let pos = pos0 + t;
             let lo = if window > 0 { (pos + 1).saturating_sub(window as usize) } else { 0 };
-            let (lo, pos) = if cross > 0 { (0, cross - 1) } else { (lo, pos) };
+            let pos = if cross > 0 { cross - 1 } else { pos };
             for h in 0..n_head {
                 let kvh = h / (n_head / n_kv);
                 let s: Vec<f32> = (lo..=pos)

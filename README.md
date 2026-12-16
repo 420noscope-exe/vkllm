@@ -82,7 +82,7 @@ is in [docs/reference.md](docs/reference.md).
 | `devices [-v]` | list Vulkan devices |
 | `pull <model>` | download (`qwen2.5:0.5b`, `user/model:tag`, `hf.co/org/repo:Q4_K_M`); resumes and verifies sha256 |
 | `list` | downloaded models, with their architecture (`*` marks ones not supported yet) |
-| `run <model> [prompt]` | chat (or one prompt); `--system`, `--raw`, `--think true\|false\|low\|medium\|high`, `--temperature`, `--seed`, `-n`, `--ctx`, `-v` timings, `--profile` per-kernel GPU time (`VKLLM_DEBUG_PROMPT=1` prints the rendered prompt), `--image photo.jpg` (Llama 3.2 Vision, Qwen 3.5 and 3.6). Image models: `--width`, `--height`, `--steps`, `--seed`, `-o file.png` (`VKLLM_IMAGE_SYNC=1` waits for each piece of GPU work, prints the slowest per stage and names the stage that fails) |
+| `run <model> [prompt]` | chat (or one prompt); `--system`, `--raw`, `--think true\|false\|low\|medium\|high`, `--temperature`, `--seed`, `-n`, `--ctx`, `-v` timings, `--profile` per-kernel GPU time (`VKLLM_DEBUG_PROMPT=1` prints the rendered prompt), `--image photo.jpg` (models that [take images](#asking-about-images)). Image models: `--width`, `--height`, `--steps`, `--seed`, `-o file.png` (`VKLLM_IMAGE_SYNC=1` waits for each piece of GPU work, prints the slowest per stage and names the stage that fails) |
 | `serve` | Ollama-compatible server (`--host`, `--ctx`, `--batch`, `--keep-alive`, `--gpu`, `--split`, `--no-host-memory`) |
 | `bench <model>` | prompt-processing and generation speed (best/median of `-r` runs) |
 | `inspect <model\|file.gguf> [--tensors]` | GGUF metadata and tensor types |
@@ -142,29 +142,45 @@ image model is unloaded when another model loads. Details:
 
 ### Asking about images
 
-Llama 3.2 Vision (`llama3.2-vision:11b`) and Qwen 3.5 and 3.6
-(`qwen3.5:*`, `qwen3.6:27b`, `qwen3.6:35b`) answer questions about pictures
-(PNG, JPEG or WebP):
+These models answer questions about pictures (PNG, JPEG or WebP):
+
+| model | tags | encoder |
+|---|---|---|
+| Qwen 3.5 and 3.6 | `qwen3.5:*`, `qwen3.6:27b`, `qwen3.6:35b` | projector beside the model |
+| Qwen 4 | `qwen4:35b-a3b` | projector beside the model |
+| Gemma 4 | `gemma4:12b`, `gemma4:26b`, `gemma4:31b` | projector beside the model |
+| Gemma 3 | `gemma3:4b` | projector beside the model |
+| LLaVA | `llava:13b` | projector beside the model |
+| Llama 3.2 Vision | `llama3.2-vision:11b` | in the model file |
+
+These are the tags checked; gemma3:12b and 27b carry the same kind of
+projector as 4b, and other LLaVA 1.5-style projectors (a two-layer MLP after
+CLIP) load the same way.
 
 ```bash
 vkllm run qwen3.6:35b "What is in this picture?" --image photo.jpg
-curl http://localhost:11434/api/chat -d '{"model": "qwen3.6:35b", "messages": [{"role": "user", "content": "What is in this picture?", "images": ["<base64>"]}]}'
+curl http://localhost:11434/api/chat -d '{"model": "gemma4:26b", "messages": [{"role": "user", "content": "What is in this picture?", "images": ["<base64>"]}]}'
 ```
 
 The API follows Ollama's: base64 `images` on a chat message or on
-`/api/generate`, and OpenAI `image_url` parts with `data:` URLs. Each image
-is encoded once and its result stays cached while the chat keeps sending it.
+`/api/generate`, and OpenAI `image_url` parts with `data:` URLs. Every model
+here takes any number of images, anywhere in the conversation. Each image is
+encoded once and its result stays cached while the chat keeps sending it.
 
-* **Qwen 3.5 and 3.6** take any number of images, anywhere in the
-  conversation, through the vision projector Ollama keeps beside the model
-  (loaded with it; `VKLLM_VISION=0` leaves it out to save about 0.9 GB of
-  VRAM). An image becomes up to 4096 tokens (a 500×375 photo: 192), and the
-  encoder takes about 60 ms per photo on a Tesla P40. Details:
-  [docs/reference.md](docs/reference.md#qwen-35-and-36-with-images).
-* **Llama 3.2 Vision**, like Ollama, sees one image per conversation: that
-  of the latest message with one. Its encoder takes about 10 s per image on
-  a GTX 1660 SUPER. Details:
-  [docs/reference.md](docs/reference.md#llama-32-vision).
+* **Models with a projector**: Ollama keeps the image encoder (the vision
+  projector) beside the model, and vkllm loads it with the model
+  (`VKLLM_VISION=0` leaves it out to save its VRAM: 0.2 to 1.2 GB of
+  weights plus the encoder's working memory). Each
+  image becomes a run of tokens in the prompt, as in llama.cpp, which
+  Ollama runs: up to 4096 for Qwen (a 500×375 photo: 192), 70 to 280 for
+  Gemma 4, 256 for Gemma 3 and 576 for LLaVA. Outputs match llama.cpp's
+  (encoder results and greedy answers). Details:
+  [docs/reference.md](docs/reference.md#images-through-a-vision-projector).
+* **Llama 3.2 Vision** reads images through cross-attention layers: the
+  text after an image sees that image, up to the next one; images in a
+  row are seen together, as one unordered set (`VKLLM_CROSS_IMAGES`, 2 by
+  default, sets how many fit in a row). Its encoder takes about 10 s per image on a GTX 1660
+  SUPER. Details: [docs/reference.md](docs/reference.md#llama-32-vision).
 
 ### Model storage
 
@@ -208,8 +224,8 @@ Ollama version 0.12.6.
 | endpoint | status |
 |---|---|
 | `GET /`, `GET /api/version` | ✓ (`/api/version` also has `vkllm`, its own version, `license` and `source`, the source code URL) |
-| `POST /api/generate` | ✓ streaming and not, `system`, `raw`, `context`, `suffix` (fill-in-the-middle for models with FIM tokens), `template` (classic Go templates: `.System` `.Prompt` `.Response` `.Suffix`, `if/else`), `options`, `keep_alive`, `think`, `format`, `images` (Llama 3.2 Vision, Qwen 3.5 and 3.6) |
-| `POST /api/chat` | ✓ streaming and not, `tools` → `tool_calls`, `think` → `message.thinking`, `format`, `options`, `keep_alive`, `message.images` (Llama 3.2 Vision, Qwen 3.5 and 3.6) |
+| `POST /api/generate` | ✓ streaming and not, `system`, `raw`, `context`, `suffix` (fill-in-the-middle for models with FIM tokens), `template` (classic Go templates: `.System` `.Prompt` `.Response` `.Suffix`, `if/else`), `options`, `keep_alive`, `think`, `format`, `images` ([models with vision](#asking-about-images)) |
+| `POST /api/chat` | ✓ streaming and not, `tools` → `tool_calls`, `think` → `message.thinking`, `format`, `options`, `keep_alive`, `message.images` ([models with vision](#asking-about-images)) |
 | `POST /api/embed`, `POST /api/embeddings` | ✓ mean pooling of the final hidden states (`embed` L2-normalises like Ollama; `truncate`, `dimensions`) |
 | `GET /api/tags`, `POST /api/show`, `GET /api/ps` | ✓ with details, `model_info` from GGUF, capabilities (`completion`, `tools`, `thinking`, `insert`, `vision`), parameters, modelfile |
 | `POST /api/pull` | ✓ streamed progress |
@@ -217,7 +233,7 @@ Ollama version 0.12.6.
 | `POST /api/copy`, `DELETE /api/delete` | ✓ |
 | `HEAD/POST /api/blobs/:digest` | ✓ (uploads stream to disk and are sha256-checked) |
 | `POST /api/push` | ✗ returns 501 |
-| `POST /v1/chat/completions` | ✓ streaming (SSE, `stream_options.include_usage`), tools, `response_format`, `reasoning_effort`, `image_url` parts as `data:` URLs (Llama 3.2 Vision, Qwen 3.5 and 3.6) |
+| `POST /v1/chat/completions` | ✓ streaming (SSE, `stream_options.include_usage`), tools, `response_format`, `reasoning_effort`, `image_url` parts as `data:` URLs ([models with vision](#asking-about-images)) |
 | `POST /v1/completions`, `POST /v1/embeddings`, `GET /v1/models[/:id]` | ✓ |
 
 Prompts are built the way Ollama builds them: the model's Ollama template (Go
@@ -242,10 +258,10 @@ of the rest is dropped and generation continues (Ollama's context shift).
 
 Known gaps:
 
-* **Images**: only Llama 3.2 Vision (one per conversation) and Qwen 3.5
-  and 3.6 take them; other models (LLaVA, Gemma 3 and 4 vision, Qwen3-VL)
-  answer requests with images with an error, and remote image URLs (OpenAI
-  `image_url` that isn't a `data:` URL) are refused.
+* **Images**: the models in [Asking about images](#asking-about-images)
+  take them; others with vision in Ollama (Gemma 4's E2B and E4B, MiniCPM-V,
+  Qwen3-VL) answer requests with images with an error, and remote image URLs
+  (OpenAI `image_url` that isn't a `data:` URL) are refused.
 * **`format` with a JSON schema** is constrained to valid JSON only; the schema
   itself is not yet enforced (`"json"` is exact).
 * `options` that only make sense for llama.cpp (`num_gpu`, `num_thread`,
@@ -256,7 +272,8 @@ Known gaps:
 
 ## Models and formats
 
-Architectures: **llama** (Llama 1-3.x, Mistral, TinyLlama, SmolLM), **qwen2**
+Architectures: **llama** (Llama 1-3.x, Mistral, TinyLlama, SmolLM; LLaVA
+with its CLIP projector, see [images](#asking-about-images)), **qwen2**
 (Qwen 2/2.5, DeepSeek-R1 distills, with q/k/v biases), **qwen3** (dense, with
 per-head q/k norms and thinking), **qwen3moe** (Qwen3-30B-A3B, Qwen3-Coder:
 mixture of experts), **gpt-oss** (MXFP4 experts, attention sinks, alternating
@@ -267,10 +284,12 @@ the keys; post-attention/FFN norms, GELU, logit softcap, thinking and tool-call
 channels; the 26B mixture of experts, with a dense MLP beside 128 experts;
 speculative decoding with the bundled draft model, see the
 [reference](docs/reference.md#speculative-decoding-with-gemma-4s-draft-model);
-the E2B/E4B per-layer embeddings and vision are not supported yet), **gemma3**
-(270M to 27B, text only: five 512- or 1024-token sliding-window layers per
+images through the vision projector beside the model; the E2B/E4B per-layer
+embeddings and vision are not supported yet), **gemma3**
+(270M to 27B: five 512- or 1024-token sliding-window layers per
 global one, each kind with its own RoPE base, linear rope scaling on the
-global layers only, q/k norms, post-attention/FFN norms, GELU; see the
+global layers only, q/k norms, post-attention/FFN norms, GELU; images on 4B
+and up through the vision projector beside the model; see the
 [reference](docs/reference.md#gemma-3)), **nemotron_h** and
 **nemotron_h_moe** (NVIDIA Nemotron-H, e.g. nemotron-3-nano:4b,
 nemotron-cascade-2:30b and nemotron-3.5-lightning: Mamba2 blocks with a
@@ -290,18 +309,18 @@ vision projector beside the model; the multi-token prediction head of
 qwen3.6:27b and 35b drafts tokens for speculative decoding by default;
 thinking and Qwen3-Coder-style XML tool calls through a port of Ollama's
 `qwen3.5` renderer; see the [reference](docs/reference.md#qwen-35-and-36-gated-deltanet-hybrid),
-[images](docs/reference.md#qwen-35-and-36-with-images) and
+[images](docs/reference.md#images-through-a-vision-projector) and
 [multi-token prediction](docs/reference.md#multi-token-prediction-qwen-35-and-36)), **qwen4exp**
 (Qwen 4, e.g. qwen4:35b-a3b: four hyper-connection residual streams, Gated
 DeltaNet linear-attention layers with a fixed-size recurrent state, gated
 attention every fourth layer with QSA block selection past 2048 tokens,
 256 SwiGLU experts plus a shared expert, and an Engram n-gram table read
-from the memory-mapped file on the host; text only, the multi-token
-prediction block is not loaded; thinking with reasoning effort and
+from the memory-mapped file on the host; images through the vision
+projector beside the model; the multi-token prediction block is not loaded; thinking with reasoning effort and
 Qwen3-Coder-style XML tool calls through a port of Ollama's `qwen4`
 renderer; see the [reference](docs/reference.md#qwen-4-hyper-connections-gated-deltanet-qsa-engram)), **mllama** (Llama
 3.2 Vision 11B: Llama 3.1's text layers with gated cross-attention layers
-reading an image encoder's states; the 32+8-layer encoder with Meta's tiling
+reading an image encoder's states, any number of images; the 32+8-layer encoder with Meta's tiling
 of up to four 560-pixel tiles runs on the GPU; see the
 [reference](docs/reference.md#llama-32-vision)). Tied embeddings, llama3
 and proportional rope frequency factors, linear and YaRN rope scaling,
@@ -686,7 +705,10 @@ VKLLM_TEST_DEVICE=1 cargo test --release -p engine --test kernels   # on another
   `VKLLM_TEST_MLLAMA`: the image encoder against a CPU re-implementation of
   transformers' (images of 1, 2 and 4 tiles), and the text model with an image
   against the CPU reference, batched, token by token, with more tokens after
-  the image, with a second image and with none. A cut-down model with one
+  the image, with a second image and with none; with several images (text
+  before them, between them and after two in a row, which Meta's vision mask
+  decides) batched, token by token, continued from a cached prefix and with
+  one image changed; and more images in a row than fit. A cut-down model with one
   self-attention and one cross-attention layer, two local and one global
   encoder layer keeps the whole vocabulary (the image token is its last row):
 
@@ -763,21 +785,21 @@ VKLLM_TEST_DEVICE=1 cargo test --release -p engine --test kernels   # on another
       cargo test --release -p engine --test qwen35 -- --nocapture
   ```
 
-* `engine/tests/qwen35_vision.rs`: Qwen 3.5 and 3.6's image encoder on the
-  projector in `VKLLM_TEST_QWEN35_PROJECTOR`: its embeddings of the
-  reference folder's `image.png` must match llama.cpp's `mtmd` (within 5%
-  per row, 1% on average). With `VKLLM_TEST_QWEN35`, the text model's
-  logits after a prompt holding the image (as one batch, in batches of 16
-  and token by token) and its greedy continuation must match llama.cpp's,
-  also while drafting with the model's multi-token prediction head. Convert
-  the projector to F32 for the reference: with BF16 weights llama.cpp's CPU
-  backend rounds the activations to BF16, which alone moves its embeddings
-  by about 1%:
+* `engine/tests/vision.rs`: the image encoder of a vision projector (Qwen
+  3.5, 3.6 and 4, Gemma 3 and 4, LLaVA) in `VKLLM_TEST_VISION_PROJECTOR`: its
+  embeddings of the reference folder's `image.png` must match llama.cpp's
+  `mtmd` (within 5% per row, 1% on average). With `VKLLM_TEST_VISION`, the
+  text model's logits after a prompt holding the image (as one batch, in
+  small batches and token by token) and its greedy continuation must match
+  llama.cpp's, also while drafting with the model's multi-token prediction
+  head. Convert the projector to F32 for the reference: with BF16 weights
+  llama.cpp's CPU backend rounds the activations to BF16, which alone moves
+  its embeddings by about 1%:
 
   ```bash
-  VKLLM_TEST_QWEN35_PROJECTOR=/path/to/projector.gguf VKLLM_TEST_QWEN35_VISION_REF=/path/to/ref \
-      VKLLM_TEST_QWEN35=/path/to/qwen35.gguf VKLLM_TEST_DEVICES=1,2 VKLLM_TEST_DEVICE=1 \
-      cargo test --release -p engine --test qwen35_vision -- --nocapture --test-threads 1
+  VKLLM_TEST_VISION_PROJECTOR=/path/to/projector.gguf VKLLM_TEST_VISION_REF=/path/to/ref \
+      VKLLM_TEST_VISION=/path/to/model.gguf VKLLM_TEST_DEVICES=1,2 VKLLM_TEST_DEVICE=1 \
+      cargo test --release -p engine --test vision -- --nocapture --test-threads 1
   ```
 
 * `engine/tests/qwen35_mtp.rs`: Qwen 3.6's multi-token prediction head on
@@ -831,8 +853,8 @@ VKLLM_TEST_DEVICE=1 cargo test --release -p engine --test kernels   # on another
   chat turn needn't re-read the whole conversation.
 * JSON-schema-constrained output, parallel requests.
 * Vision: a faster Llama 3.2 Vision encoder (about 10 s per image on a GTX
-  1660 SUPER) and several images per conversation for it, and more vision
-  models (Gemma 3 and 4, Qwen3-VL, LLaVA's separate projector files).
+  1660 SUPER), and more vision models (Gemma 4's E2B and E4B, MiniCPM-V,
+  Qwen3-VL, LLaVA 1.6's tiled images).
 * `vkllm run` talking to a running server instead of loading its own copy.
 
 ## License

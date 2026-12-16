@@ -656,10 +656,11 @@ impl Shard {
                 rep_groups,
                 extra: scale.to_bits(),
                 window: 0,
+                bidir: 0,
             };
             let (scores_k, values_k) = if rep == ATTN_REP { (&k.attn_scores, &k.attn_values) } else { (&k.attn_scores_rep4, &k.attn_values_rep4) };
             rec.dispatch(scores_k, &[q, a.k_cache.whole(), act.scores.whole()], ap.bytes(), [kv_len.div_ceil(64) as u32, n_kv as u32 * rep_groups, nt as u32])?;
-            let sp = SoftmaxParams { n_head: hp.n_head as u32, pos0: p0 as u32, kv_len: kv_len as u32, window: 0, has_sink: 0 };
+            let sp = SoftmaxParams { n_head: hp.n_head as u32, pos0: p0 as u32, kv_len: kv_len as u32, window: 0, has_sink: 0, bidir: 0 };
             rec.dispatch(&k.softmax, &[act.scores.whole(), dummy.whole()], sp.bytes(), [hp.n_head as u32, nt as u32, 1])?;
             let splits = if nt == 1 { kv_len.div_ceil(c.split_len) } else { 1 };
             let groups = [splits as u32, n_kv as u32 * rep_groups, nt as u32];

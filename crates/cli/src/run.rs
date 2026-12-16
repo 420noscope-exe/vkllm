@@ -70,9 +70,10 @@ pub struct RunArgs {
     /// Image models: where to save the PNG (default: a name from the prompt).
     #[arg(long, short)]
     pub output: Option<std::path::PathBuf>,
-    /// Llama 3.2 Vision, Qwen 3.5/3.6 (with the projector the model store
-    /// holds for them): an image (PNG, JPEG or WebP) to ask about. It goes
-    /// with the first message (and the first after `/clear`).
+    /// Llama 3.2 Vision, and Qwen 3.5/3.6, Qwen 4, Gemma 3 and 4 and LLaVA
+    /// with the projector the model store holds for them: an image (PNG, JPEG
+    /// or WebP) to ask about. It goes with the first message (and the first
+    /// after `/clear`).
     #[arg(long, short = 'i')]
     pub image: Option<std::path::PathBuf>,
 }
@@ -166,7 +167,8 @@ pub fn load(
     // Multi-token prediction heads: Qwen 3.5/3.6's unless $VKLLM_DRAFT is 0,
     // Nemotron 3.5's only when it asks for drafts.
     let nextn = engine::model::nextn_from_env();
-    // Qwen 3.5/3.6's image encoder ($VKLLM_VISION=0: don't load it).
+    // The image encoder in the vision projector, for the families that have
+    // one (Qwen, Gemma, LLaVA; $VKLLM_VISION=0: don't load it).
     let projector = if std::env::var("VKLLM_VISION").as_deref() == Ok("0") {
         None
     } else {
@@ -240,7 +242,7 @@ pub fn cmd_run(store: &Store, a: RunArgs) -> Result<()> {
         model.set_image(Some(&bytes)).with_context(|| format!("reading {}", path.display()))?;
     }
     // The next message carries the image: Llama 3.2 Vision's `<|image|>`
-    // marks its place; Qwen's renderer puts an `[img-0]` tag before the text.
+    // marks its place; for the others an `[img-0]` tag goes before the text.
     let mut with_image = a.image.is_some();
     let image_tags = model.image_tags();
     let tagged = |with_image: &mut bool, text: &str| -> (String, bool) {

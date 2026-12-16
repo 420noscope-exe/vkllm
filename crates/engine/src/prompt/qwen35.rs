@@ -35,8 +35,8 @@
 
 use serde_json::Value;
 
-use super::Think;
 use super::qwen4::{ordered_json, tool_value};
+use super::{Think, render_image_tags};
 use crate::chat::Message;
 
 const TOOL_PREAMBLE: &str = "# Tools\n\nYou have access to the following functions:\n\n<tools>";
@@ -67,7 +67,7 @@ pub(super) fn render(messages: &[Message], tools: Option<&Value>, think: Option<
         Some(Value::Array(a)) => a,
         _ => &[],
     };
-    let rendered = |m: &Message, offset: usize| render_content(&m.content, m.images.len(), offset);
+    let rendered = |m: &Message, offset: usize| render_image_tags(&m.content, m.images.len(), offset);
     let leading_system = messages.first().filter(|m| role(m) == "system").map(|m| rendered(m, 0));
     let leading_system = leading_system.as_deref().map(str::trim);
     let mut out = String::new();
@@ -150,28 +150,6 @@ pub(super) fn render(messages: &[Message], tools: Option<&Value>, think: Option<
         }
     }
     out
-}
-
-/// A message's text with its `images` images placed as tags (Ollama's
-/// `renderContentWithImageTags`), numbered from `offset`.
-fn render_content(content: &str, images: usize, offset: usize) -> String {
-    if images == 0 || content.contains("[img-") {
-        return content.to_owned();
-    }
-    let mut content = content.to_owned();
-    let mut prefix = String::new();
-    for i in offset..offset + images {
-        let tag = format!("[img-{i}]");
-        match content.find("[img]") {
-            Some(at) => content.replace_range(at..at + "[img]".len(), &tag),
-            None => prefix.push_str(&tag),
-        }
-    }
-    // Go's utf8.DecodeRuneInString gives U+FFFD (RuneError) for it too.
-    if !prefix.is_empty() && content.chars().next().is_some_and(|c| c != '\u{FFFD}' && !c.is_whitespace()) {
-        prefix.push(' ');
-    }
-    prefix + &content
 }
 
 /// A message's role, `developer` read as `system`.
@@ -265,12 +243,12 @@ mod tests {
     /// Ollama's image tags, numbered across the conversation.
     #[test]
     fn images_become_tags() {
-        assert_eq!(render_content("What is this?", 1, 0), "[img-0] What is this?");
-        assert_eq!(render_content(" spaced", 2, 3), "[img-3][img-4] spaced");
-        assert_eq!(render_content("", 1, 0), "[img-0]");
-        assert_eq!(render_content("a [img] b [img] c", 3, 0), "[img-2] a [img-0] b [img-1] c");
-        assert_eq!(render_content("mine: [img-7]", 2, 0), "mine: [img-7]");
-        assert_eq!(render_content("no images [img]", 0, 0), "no images [img]");
+        assert_eq!(render_image_tags("What is this?", 1, 0), "[img-0] What is this?");
+        assert_eq!(render_image_tags(" spaced", 2, 3), "[img-3][img-4] spaced");
+        assert_eq!(render_image_tags("", 1, 0), "[img-0]");
+        assert_eq!(render_image_tags("a [img] b [img] c", 3, 0), "[img-2] a [img-0] b [img-1] c");
+        assert_eq!(render_image_tags("mine: [img-7]", 2, 0), "mine: [img-7]");
+        assert_eq!(render_image_tags("no images [img]", 0, 0), "no images [img]");
         let msgs = [
             with_images("user", "First?", 1),
             Message::new("assistant", "A cat."),

@@ -1,4 +1,6 @@
-// S[t][h][p] = scale * Q[t][h] · K[kv(h)][p] for p <= pos0 + t (causal).
+// S[t][h][p] = scale * Q[t][h] · K[kv(h)][p] for p <= pos0 + t (causal), or
+// with `bidir` for every p < kv_len (a batch of one image's tokens that
+// attend to each other both ways: Gemma 3 and 4).
 // A workgroup handles 64 positions for up to 8 query heads that share one KV
 // head (grouped-query attention), so each K row is read once for all of them
 // (4 in the _rep4 variant, for heads wider than 256). Position p is cache
@@ -14,6 +16,7 @@ struct Params {
     rep_groups: u32,
     scale: f32,
     window: u32,   // sliding window (0: none): keys p > pos - window
+    bidir: u32,    // 1: every query sees keys < kv_len
 }
 var<immediate> P: Params;
 
@@ -41,7 +44,8 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 
     let p = wg.x * 64u + li;
     let lo = select(0u, max(P.pos0 + t + 1u, P.window) - P.window, P.window > 0u);
-    if (p > P.pos0 + t || p < lo) {
+    let end = select(P.pos0 + t + 1u, P.kv_len, P.bidir != 0u);
+    if (p >= end || p < lo) {
         return;
     }
     var acc: array<f32, REP>;

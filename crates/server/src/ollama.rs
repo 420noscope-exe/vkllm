@@ -126,13 +126,13 @@ fn format_params(map: &Map<String, Value>) -> String {
     out
 }
 
-/// Whether `f` (Qwen 3.5/3.6, Qwen 4, Gemma 3 or 4, LLaVA) has a vision
+/// Whether `f` (Qwen 3.5/3.6, Qwen 4, Gemma 3 or 4, LLaVA, Inkling 2) has a vision
 /// projector in the store holding an image encoder vkllm runs, which it
 /// loads with the model (so it takes images), unless `VKLLM_VISION=0`; and
 /// whether that projector also holds Gemma 4's audio encoder (so it takes
 /// sound files).
 fn image_projector(f: &gguf::GgufFile, local: &registry::LocalModel, store: &registry::Store) -> Result<(bool, bool), ApiError> {
-    let text = matches!(f.architecture(), Some("qwen35" | "qwen35moe" | "qwen4exp" | "gemma3" | "gemma4" | "llama"));
+    let text = matches!(f.architecture(), Some("qwen35" | "qwen35moe" | "qwen4exp" | "gemma3" | "gemma4" | "llama" | "inkling2" | "inkling2_loop"));
     if std::env::var("VKLLM_VISION").as_deref() == Ok("0") || !text {
         return Ok((false, false));
     }

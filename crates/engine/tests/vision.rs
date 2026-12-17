@@ -1,5 +1,5 @@
 //! Models with images through a projector (Qwen 3.5/3.6, Qwen 4, Gemma 3
-//! and 4, LLaVA) against llama.cpp (its `mtmd` library, as `llama-server`
+//! and 4, LLaVA, Inkling 2) against llama.cpp (its `mtmd` library, as `llama-server`
 //! and Ollama run it): the image encoder's embeddings and, with the text
 //! model, the logits after a prompt that holds the image and the greedy
 //! continuation (which drafting with the model's multi-token prediction
@@ -21,7 +21,7 @@
 //! first `VKLLM_TEST_GREEDY_MIN` of them, default all, must match). With
 //! llama.cpp's patch states from its eval callback, before the first encoder
 //! layer (`inp_pos_emb.bin` for Qwen, `pos_embed.bin` for Gemma 3,
-//! `pos_embd.bin` for Gemma 4, `pre_ln.bin` for LLaVA) and after layer N
+//! `pos_embd.bin` for Gemma 4, `pre_ln.bin` for LLaVA and Inkling 2) and after layer N
 //! (`layer_out-N.bin`), the states are compared too, for finding where a
 //! difference starts. `VKLLM_TEST_DUMP=<file>` writes vkllm's embeddings
 //! (f32) to that file, each compared state to `<file>.<name>.bin` and the
@@ -35,6 +35,10 @@
 //! unit when the merger's GELU changes between its exact and tanh forms, a
 //! 0.1% change of the image's embeddings.)
 //!
+//! Inkling 2 with a 2000×1125 photo of the Earth from orbit (1008 image
+//! tokens) needs `VKLLM_TEST_GREEDY_MIN=25`: its 26th greedy token is a
+//! near-tie, 0.03 apart in llama.cpp's own logits (26.49 against 26.46).
+//!
 //! Make the reference with the projector's weights converted to F32: for
 //! BF16 weights llama.cpp's CPU backend rounds the activations to BF16, which
 //! alone moves its embeddings by about 1% (vkllm keeps them in F32).
@@ -44,7 +48,7 @@ use std::sync::Arc;
 
 use engine::generate::{GenerateParams, generate};
 use engine::model::{IMAGE_EMBD, ProjectorKind, projector_kind};
-use engine::{LoadOptions, Model, clip_vision, gemma_vision, qwen_vision};
+use engine::{LoadOptions, Model, clip_vision, gemma_vision, inkling_vision, qwen_vision};
 use gpu::{Device, Instance};
 
 fn env_path(name: &str) -> Option<PathBuf> {
@@ -181,6 +185,24 @@ impl Encoder for clip_vision::ClipVision {
     }
 }
 
+impl Encoder for inkling_vision::InklingVision {
+    fn encode(&mut self, img: &[u8]) -> (usize, usize, Vec<f32>) {
+        let img = inkling_vision::preprocess(img, &self.cfg).unwrap();
+        let (nx, ny) = img.grid();
+        (nx, ny, inkling_vision::InklingVision::encode(self, &img).unwrap())
+    }
+    fn states(&mut self, img: &[u8], n_blocks: usize) -> Vec<f32> {
+        let img = inkling_vision::preprocess(img, &self.cfg).unwrap();
+        inkling_vision::InklingVision::states(self, &img, n_blocks).unwrap()
+    }
+    fn shape(&self) -> (usize, usize, usize) {
+        (self.cfg.width, self.cfg.n_layer, self.cfg.n_out)
+    }
+    fn inp_name(&self) -> &'static str {
+        "pre_ln"
+    }
+}
+
 /// The encoder alone: the image's token grid and its embeddings.
 #[test]
 fn encoder_matches_llama_cpp() {
@@ -201,6 +223,7 @@ fn encoder_matches_llama_cpp() {
         ProjectorKind::Qwen => Box::new(qwen_vision::QwenVision::load(&dev, &f).unwrap()),
         ProjectorKind::Gemma(_) => Box::new(gemma_vision::GemmaVision::load(&dev, &f).unwrap()),
         ProjectorKind::Clip => Box::new(clip_vision::ClipVision::load(&dev, &f).unwrap()),
+        ProjectorKind::Inkling => Box::new(inkling_vision::InklingVision::load(&dev, &f).unwrap()),
     };
     let (width, n_layer, n_out) = enc.shape();
     let image = image_bytes(&dir);
@@ -344,7 +367,7 @@ fn text_with_image_matches_llama_cpp() {
         // 25 tokens in, on 35b).
         if model.has_draft() {
             let run = |model: &mut Model, draft: usize| {
-                let mut p = GenerateParams { num_predict: Some(32), draft: Some(draft), ..Default::default() };
+                let mut p = GenerateParams { num_predict: Some(32), draft: Some(draft), draft_fixed: true, ..Default::default() };
                 p.sampler.temperature = 0.0;
                 p.sampler.repeat_penalty = 1.0;
                 model.truncate(0);

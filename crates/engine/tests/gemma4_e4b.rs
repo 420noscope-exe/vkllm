@@ -261,20 +261,21 @@ fn gemma4_e4b_drafts_keep_the_output() {
         return;
     };
     let inst = engine::gpu::Instance::new(false).unwrap();
-    let opts = LoadOptions { n_ctx: 4096, n_batch: 512, devices: s.devices.clone(), reserve_last: engine::model::draft_reserve(Some(&draft)), ..Default::default() };
+    let opts = LoadOptions { n_ctx: 4096, n_batch: 512, devices: s.devices.clone(), draft: Some(draft.clone()), ..Default::default() };
     let mut model = Model::load(&inst, &s.path, &opts).unwrap();
     model.load_draft(&draft).unwrap();
     // A prompt with a reply long enough to draft on (the reference folder's
     // short prompt is answered in one word).
     let tokens = model.tokenizer.encode("<bos><|turn>user\nWrite a short poem about the sea.<turn|>\n<|turn>model\n", false, true);
-    let run = |model: &mut Model, draft: usize| {
-        let mut p = GenerateParams { num_predict: Some(96), draft: Some(draft), ..Default::default() };
+    let run = |model: &mut Model, draft: usize, fixed: bool| {
+        let mut p = GenerateParams { num_predict: Some(96), draft: Some(draft), draft_fixed: fixed, ..Default::default() };
         p.sampler.temperature = 0.0;
         p.sampler.repeat_penalty = 1.0;
         model.truncate(0);
         let g = generate(model, &tokens, &p, &mut |_| true).unwrap();
         eprintln!(
-            "  draft {draft}: {} tokens in {:.0} ms, {} of {} drafts accepted",
+            "  draft {draft}{}: {} tokens in {:.0} ms, {} of {} drafts accepted",
+            if fixed { "" } else { " (tuned)" },
             g.stats.gen_tokens,
             g.stats.gen_time.as_secs_f64() * 1e3,
             g.stats.accepted,
@@ -282,13 +283,15 @@ fn gemma4_e4b_drafts_keep_the_output() {
         );
         (g.context, g.stats.accepted, g.stats.drafted)
     };
-    run(&mut model, 0);
+    run(&mut model, 0, true);
     let plain = plain_greedy(&mut model, &tokens, 96);
     eprintln!("  {:?}", model.tokenizer.decode(&plain[tokens.len()..], true));
-    for d in [1, 3, 6] {
-        let (spec, accepted, drafted) = run(&mut model, d);
+    // Up to 6 as the draft-length tuner picks them (first, while it has
+    // measured nothing: it starts at 6, then tries fewer), then fixed counts.
+    for (d, fixed) in [(6, false), (1, true), (3, true), (6, true)] {
+        let (spec, accepted, drafted) = run(&mut model, d, fixed);
         let diff = plain.iter().zip(&spec).position(|(a, b)| a != b);
-        assert!(diff.is_none() && plain.len() == spec.len(), "drafting {d} changed the output (first at {diff:?})");
+        assert!(diff.is_none() && plain.len() == spec.len(), "drafting {d} (fixed: {fixed}) changed the output (first at {diff:?})");
         assert!(accepted > 0, "drafting {d}: no draft accepted out of {drafted}");
     }
 }
@@ -304,7 +307,7 @@ fn gemma4_e4b_draft_matches_llama_cpp() {
         return;
     };
     let inst = engine::gpu::Instance::new(false).unwrap();
-    let opts = LoadOptions { n_ctx: 8192, n_batch: 512, devices: s.devices.clone(), reserve_last: engine::model::draft_reserve(Some(&draft)), ..Default::default() };
+    let opts = LoadOptions { n_ctx: 8192, n_batch: 512, devices: s.devices.clone(), draft: Some(draft.clone()), ..Default::default() };
     let mut model = Model::load(&inst, &s.path, &opts).unwrap();
     model.load_draft(&draft).unwrap();
     let mut logs: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|e| e == "log")).collect();

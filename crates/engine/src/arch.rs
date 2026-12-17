@@ -51,13 +51,22 @@ pub enum Arch {
     /// and plain residuals, then a SwiGLU FFN or a mixture of experts with a
     /// sigmoid-gated shared expert (see `model/qwen35.rs`).
     Qwen35,
+    /// Thinking Machines' Inkling 2 (`inkling2`; `inkling2_loop`, e.g.
+    /// inkling-2-mini): no positional encoding but a learned relative-position
+    /// bias and a per-token attention sink, short causal convolutions on keys,
+    /// values and both sub-block outputs, attention over the depth (each
+    /// sub-block's input mixes the earlier blocks' outputs), sigmoid-routed
+    /// experts with the SITU activation, and in `inkling2_loop` a core of
+    /// layers run several times, its later passes steered by the previous
+    /// pass (see [`InklingShape`] and `model/inkling.rs`).
+    Inkling2,
 }
 
 impl Arch {
     /// The family for a GGUF architecture name (`llama`, `mistral`, `qwen2`,
     /// `qwen3`, `qwen3moe`, `gpt-oss`, `gptoss`, `gemma3`, `gemma4`,
     /// `nemotron_h`, `nemotron_h_moe`, `mllama`, `qwen4exp`, `qwen35`,
-    /// `qwen35moe`), or `None` if unsupported.
+    /// `qwen35moe`, `inkling2`, `inkling2_loop`), or `None` if unsupported.
     pub fn from_name(name: &str) -> Option<Self> {
         Some(match name {
             "llama" | "mistral" => Arch::Llama,
@@ -71,6 +80,7 @@ impl Arch {
             "mllama" => Arch::Mllama,
             "qwen4exp" => Arch::Qwen4,
             "qwen35" | "qwen35moe" => Arch::Qwen35,
+            "inkling2" | "inkling2_loop" => Arch::Inkling2,
             _ => return None,
         })
     }
@@ -467,6 +477,116 @@ pub enum RopeScaling {
     Yarn { factor: f32, orig_ctx: f32, beta_fast: f32, beta_slow: f32, ext_factor: f32, attn_factor: f32 },
 }
 
+/// Inkling 2's extra shapes (see [`Arch::Inkling2`] and `model/inkling.rs`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct InklingShape {
+    /// The looped core: physical layers `loop_start..loop_end` run `passes`
+    /// times in a row (`loop.*` keys; `inkling2` has no core: 0..0, 1 pass).
+    pub loop_start: usize,
+    pub loop_end: usize,
+    pub passes: usize,
+    /// Width of the low-rank controllers that mix the previous pass's
+    /// messages into a looped layer's inputs (`loop.gate_rank`).
+    pub gate_rank: usize,
+    /// Layers per block of the depth mixing (`attn_res.block_size`): the
+    /// first layer of each block starts a new residual stream and the
+    /// stream it ends joins the mixed states.
+    pub block: usize,
+    /// Relative-position features per head (`attention.relative_length`)
+    /// and the distances the full-attention layers' bias covers
+    /// (`attention.relative_extent`; the sliding-window layers' bias covers
+    /// their window).
+    pub n_rel: usize,
+    pub rel_extent: usize,
+    /// L2 caps of query and key heads (`attention.qk_clip`) and of the
+    /// relative-position features (`attention.relative_clip`).
+    pub qk_clip: f32,
+    pub rel_clip: f32,
+    /// The full-attention layers scale queries and relative features by
+    /// `1 + alpha · ln(max(1, (pos + 1) / floor))`
+    /// (`attention.log_scale_floor`, `attention.log_scale_alpha`).
+    pub log_floor: f32,
+    pub log_alpha: f32,
+    /// Taps of the short convolutions (`shortconv.l_cache`).
+    pub conv_len: usize,
+    /// SITU, the experts' activation: `beta · tanh(g / beta) · sigmoid(g)
+    /// · lb · tanh(u / lb)` (`activation.situ_beta`, `situ_linear_beta`).
+    pub situ_beta: f32,
+    pub situ_linear_beta: f32,
+    /// Factor on the renormalised expert weights (`expert_weights_scale`).
+    pub expert_scale: f32,
+}
+
+impl InklingShape {
+    /// Reads the `{arch}.*` keys llama.cpp's `inkling2` and `inkling2_loop`
+    /// loaders read, for `n_layer` physical layers.
+    fn from_gguf(f: &GgufFile, arch: &str, n_layer: usize) -> Result<Self> {
+        let key = |k: &str| format!("{arch}.{k}");
+        let req = |k: &str| f.get_u64(&key(k)).map(|v| v as usize).with_context(|| format!("missing {}", key(k)));
+        let reqf = |k: &str| f.get_f32(&key(k)).with_context(|| format!("missing {}", key(k)));
+        let looped = arch == "inkling2_loop";
+        let s = InklingShape {
+            loop_start: if looped { req("loop.start")? } else { 0 },
+            loop_end: if looped { req("loop.end")? } else { 0 },
+            passes: if looped { req("loop.count")? } else { 1 },
+            gate_rank: if looped { req("loop.gate_rank")? } else { 0 },
+            block: req("attn_res.block_size")?,
+            n_rel: req("attention.relative_length")?,
+            rel_extent: req("attention.relative_extent")?,
+            qk_clip: reqf("attention.qk_clip")?,
+            rel_clip: reqf("attention.relative_clip")?,
+            log_floor: req("attention.log_scale_floor")? as f32,
+            log_alpha: reqf("attention.log_scale_alpha")?,
+            conv_len: req("shortconv.l_cache")?,
+            situ_beta: reqf("activation.situ_beta")?,
+            situ_linear_beta: reqf("activation.situ_linear_beta")?,
+            expert_scale: f.get_f32(&key("expert_weights_scale")).filter(|&v| v != 0.0).unwrap_or(1.0),
+        };
+        ensure!(s.block > 0 && s.n_rel > 0 && s.rel_extent > 0 && s.log_floor > 0.0, "bad Inkling 2 shape {s:?}");
+        ensure!((2..=MAX_CONV_LEN).contains(&s.conv_len), "Inkling 2 convolutions of {} taps are not supported", s.conv_len);
+        for v in [s.qk_clip, s.rel_clip, s.situ_beta, s.situ_linear_beta] {
+            ensure!(v.is_finite() && v > 0.0, "bad Inkling 2 shape {s:?}");
+        }
+        ensure!(s.log_alpha.is_finite() && s.log_alpha >= 0.0, "bad Inkling 2 log scale {}", s.log_alpha);
+        if looped {
+            ensure!(!f.get_bool(&key("loop.varying")).unwrap_or(false), "Inkling 2 with a varying loop count is not supported");
+            ensure!(
+                s.passes >= 2 && s.gate_rank > 0 && s.loop_start > 0 && s.loop_start < s.loop_end && s.loop_end <= n_layer
+                    && s.loop_start % s.block == 0 && s.loop_end % s.block == 0,
+                "bad Inkling 2 loop: layers {}..{}, {} passes, rank {} (blocks of {})",
+                s.loop_start, s.loop_end, s.passes, s.gate_rank, s.block
+            );
+        }
+        Ok(s)
+    }
+
+    /// Whether physical layer `l` is in the looped core.
+    pub fn in_core(&self, l: usize) -> bool {
+        (self.loop_start..self.loop_end).contains(&l)
+    }
+
+    /// Times physical layer `l` runs per token: each run has its own KV
+    /// cache and convolution history.
+    pub fn visits(&self, l: usize) -> usize {
+        if self.in_core(l) { self.passes } else { 1 }
+    }
+
+    /// Layer runs per token (llama.cpp's cache slots and "visits").
+    pub fn n_visits(&self, n_layer: usize) -> usize {
+        n_layer + (self.passes - 1) * (self.loop_end - self.loop_start)
+    }
+
+    /// Earlier block outputs mixed into physical layer `l`'s inputs (the
+    /// passes over the core each start from the prelude's blocks): one per
+    /// block that starts before `l`.
+    pub fn blocks_before(&self, l: usize) -> usize {
+        l.div_ceil(self.block)
+    }
+}
+
+/// Most taps of Inkling 2's short convolutions (as llama.cpp allows).
+pub const MAX_CONV_LEN: usize = 64;
+
 /// Hyperparameters read from GGUF metadata (`{arch}.*` keys), with
 /// architecture-specific defaults filled in.
 #[derive(Debug, Clone)]
@@ -575,6 +695,8 @@ pub struct HParams {
     /// an earlier layer's (Gemma 4 E2B/E4B, `attention.shared_kv_layers`; see
     /// [`HParams::kv_source`]); `n_layer` when every layer has its own.
     pub n_layer_kv: usize,
+    /// Inkling 2's loop, depth-mixing, convolution and attention shapes.
+    pub inkling: Option<InklingShape>,
 }
 
 impl HParams {
@@ -583,12 +705,19 @@ impl HParams {
     pub fn from_gguf(f: &GgufFile) -> Result<Self> {
         let arch_name = f.architecture().context("GGUF has no general.architecture")?.to_owned();
         let Some(arch) = Arch::from_name(&arch_name) else {
-            bail!("architecture {arch_name:?} is not supported yet (supported: llama, mistral, qwen2, qwen3, qwen3moe, gpt-oss, gemma3, gemma4, nemotron_h, nemotron_h_moe, mllama, qwen4exp, qwen35, qwen35moe)");
+            bail!("architecture {arch_name:?} is not supported yet (supported: llama, mistral, qwen2, qwen3, qwen3moe, gpt-oss, gemma3, gemma4, nemotron_h, nemotron_h_moe, mllama, qwen4exp, qwen35, qwen35moe, inkling2, inkling2_loop)");
         };
         let key = |k: &str| format!("{arch_name}.{k}");
         let req = |k: &str| f.get_u64(&key(k)).map(|v| v as usize).with_context(|| format!("missing {}", key(k)));
         let n_embd = req("embedding_length")?;
-        let n_head = req("attention.head_count")?;
+        // One count, or (Inkling 2) the same count per layer.
+        let n_head = match f.get_array(&key("attention.head_count")).and_then(|a| a.as_i64_vec()) {
+            Some(v) => {
+                ensure!(!v.is_empty() && v[0] > 0 && v.iter().all(|&h| h == v[0]), "per-layer {} that differ are not supported", key("attention.head_count"));
+                v[0] as usize
+            }
+            None => req("attention.head_count")?,
+        };
         // Nemotron-H: no KV heads marks a block without attention.
         let hybrid = arch == Arch::NemotronH;
         let qwen4 = arch == Arch::Qwen4;
@@ -696,7 +825,8 @@ impl HParams {
         };
         let head_dim = f.get_u64(&key("attention.key_length")).map_or(n_embd / n_head, |v| v as usize);
         let head_dim_v = f.get_u64(&key("attention.value_length")).map_or(head_dim, |v| v as usize);
-        let n_vocab = match f.get_u64(&key("vocab_size")) {
+        // Inkling 2 pads its embedding and output matrices past the vocabulary.
+        let n_vocab = match f.get_u64(&key("vocab_size_unpadded")).or_else(|| f.get_u64(&key("vocab_size"))) {
             Some(v) => v as usize,
             None => f.get_array("tokenizer.ggml.tokens").map(|a| a.len()).context("unknown vocabulary size")?,
         };
@@ -820,7 +950,8 @@ impl HParams {
                 | Arch::Gemma4
                 | Arch::NemotronH
                 | Arch::Qwen4
-                | Arch::Qwen35 => 1,
+                | Arch::Qwen35
+                | Arch::Inkling2 => 1,
             },
             rope_scaling,
             rms_eps: f.get_f32(&key("attention.layer_norm_rms_epsilon")).unwrap_or(1e-5),
@@ -835,6 +966,8 @@ impl HParams {
                 },
                 // Qwen 3.5 and 4 always renormalise (llama.cpp passes norm_w = true).
                 Arch::Qwen4 | Arch::Qwen35 => Gating::SoftmaxTopK { norm: true },
+                // Inkling 2: sigmoid weights, always renormalised (llama.cpp's norm_w = true).
+                Arch::Inkling2 => Gating::Sigmoid { norm: true, scale: f.get_f32(&key("expert_weights_scale")).filter(|&s| s != 0.0).unwrap_or(1.0) },
                 _ => Gating::SoftmaxTopK { norm: f.get_bool(&key("expert_weights_norm")).unwrap_or(matches!(arch, Arch::Qwen3Moe | Arch::Gemma4)) },
             },
             activation: match arch {
@@ -857,7 +990,7 @@ impl HParams {
             },
             v_norm: gemma4,
             sandwich_norms: gemma,
-            logit_softcap: if gemma { f.get_f32(&key("final_logit_softcapping")).unwrap_or(0.0).max(0.0) } else { 0.0 },
+            logit_softcap: if gemma || arch == Arch::Inkling2 { f.get_f32(&key("final_logit_softcapping")).unwrap_or(0.0).max(0.0) } else { 0.0 },
             kinds,
             ssm,
             n_ff_shexp: if hybrid || gdn { f.get_u64(&key("expert_shared_feed_forward_length")).unwrap_or(0) as usize } else { 0 },
@@ -881,6 +1014,7 @@ impl HParams {
             arch_name: arch_name.clone(),
             n_embd_per_layer: if gemma4 { f.get_u64(&key("embedding_length_per_layer_input")).unwrap_or(0) as usize } else { 0 },
             n_layer_kv: n_layer - shared_kv.min(n_layer),
+            inkling: if arch == Arch::Inkling2 { Some(InklingShape::from_gguf(f, &arch_name, n_layer)?) } else { None },
         };
         if hp.n_expert > 0 {
             if hp.n_expert_used == 0 || hp.n_expert_used > hp.n_expert || hp.n_expert_used > 16 {
@@ -1017,9 +1151,16 @@ impl HParams {
     }
 
     /// Floats of hidden state per token between layers (and between
-    /// devices): `n_embd`, or Qwen 4's `hc` streams of it.
+    /// devices): `n_embd`, Qwen 4's `hc` streams of it, or Inkling 2's
+    /// current stream plus the block outputs its depth mixing keeps (laid
+    /// out stream by stream, see `model/inkling.rs`).
     pub fn n_resid(&self) -> usize {
-        self.n_embd * self.qwen4.as_ref().map_or(1, |q| q.hc)
+        let streams = match (&self.qwen4, &self.inkling) {
+            (Some(q), _) => q.hc,
+            (None, Some(i)) => 1 + i.blocks_before(self.n_layer),
+            (None, None) => 1,
+        };
+        self.n_embd * streams
     }
 
     /// The layer whose KV cache layer `l` attends over: `l` itself, or for

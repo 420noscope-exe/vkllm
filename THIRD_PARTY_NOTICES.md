@@ -34,7 +34,18 @@ https://github.com/ggml-org/llama.cpp
   `model/gated_attn.rs`, and their multi-token prediction head in
   `model/mtp.rs`, from `graph_mtp` in `qwen35.cpp` and `qwen35moe.cpp` and
   the `draft-mtp` driver in `common/speculative.cpp`; MoE routing, sampler
-  order), the GGUF file format and the ggml quantization block layouts.
+  order), the GGUF file format and the ggml quantization block layouts
+  (with IQ4_NL's level table `kvalues_iq4nl` and the NVFP4 block, in
+  `crates/gguf/src/dequant.rs` and `crates/engine/shaders/quant*/`).
+- Inkling 2's `inkling2` and `inkling2_loop` graph in
+  `crates/engine/src/model/inkling.rs` and its kernels (the `ink_*.wgsl`
+  shaders), from `src/models/inkling2.cpp` and `inkling2-loop.cpp`; its
+  DSpark draft model in `crates/engine/src/model/spark.rs` and the
+  `spark_*.wgsl` shaders, from `src/models/dflash.cpp`, `dspark.cpp` and the
+  `draft-dspark` driver in `common/speculative.cpp`; its image encoder in
+  `crates/engine/src/inkling_vision.rs`, from
+  `tools/mtmd/models/inkling2v.cpp` and the `inkling2v` preprocessing in
+  `tools/mtmd/mtmd-image.cpp`.
 - Qwen 3.5 and 3.6's image encoder in `crates/engine/src/qwen_vision.rs`,
   from `tools/mtmd/models/qwen3vl.cpp`, with the image preprocessing of
   `tools/mtmd/mtmd-image.cpp` (`calc_size_preserved_ratio` and
@@ -96,6 +107,10 @@ https://github.com/ollama/ollama
   `model/renderers/qwen35.go` (the `qwen3.5` renderer, used by the Qwen 3.5
   and 3.6 tags), with Go's `json.Marshal` escaping and `%v` number format
   from `model/renderers/json.go` and `qwen3coder.go`.
+- `crates/engine/src/prompt/inkling2.rs`: a port of Ollama's
+  `model/renderers/inkling2.go` (the `inkling2` renderer), and Inkling 2's
+  output parser (`Inkling2` in `crates/engine/src/output.rs`), a port of
+  `model/parsers/inkling2.go`.
 - Speculative decoding with Nemotron 3.5's multi-token prediction head
   (`crates/engine/src/model/mtp.rs`) pairs hidden states and tokens the way
   Ollama's runner does.

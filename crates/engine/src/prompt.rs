@@ -20,6 +20,7 @@ use crate::chat::{ChatTemplate, Message};
 use crate::gotmpl::{GoTemplate, V};
 use crate::model::{IMAGE_EMBD, Model};
 
+mod inkling2;
 mod nemotron;
 mod qwen35;
 mod qwen4;
@@ -121,6 +122,8 @@ enum Format {
     Qwen4,
     /// Ollama's `qwen3.5` renderer (Qwen 3.5 and 3.6), ported (see [`qwen35`]).
     Qwen35,
+    /// Ollama's `inkling2` renderer (Inkling 2), ported (see [`inkling2`]).
+    Inkling2,
 }
 
 /// How a model's prompts are rendered: its Ollama Go template if it has one
@@ -274,6 +277,7 @@ impl PromptFormat {
         let nemotron = |v35: bool| Ok(PromptFormat { format: Format::Nemotron3Nano { v35 }, source: nemotron::source(v35), image_tags: None, minicpm5: false });
         let qwen4 = || Ok(PromptFormat { format: Format::Qwen4, source: qwen4::source(), image_tags: None, minicpm5: false });
         let qwen35 = || Ok(PromptFormat { format: Format::Qwen35, source: qwen35::source(), image_tags: None, minicpm5: false });
+        let inkling2 = || Ok(PromptFormat { format: Format::Inkling2, source: inkling2::source(), image_tags: None, minicpm5: false });
         match renderer {
             _ if usable_go => {}
             // Qwen 4's GGUF template is "for compatibility only"; Ollama renders it in code.
@@ -283,6 +287,10 @@ impl PromptFormat {
             // and name this renderer; a GGUF without a config gets it too.
             Some("qwen3.5") => return qwen35(),
             _ if matches!(model.info.architecture.as_str(), "qwen35" | "qwen35moe") => return qwen35(),
+            // Inkling 2's GGUF template is Hugging Face's (with `{% generation %}`
+            // blocks); Ollama renders it in code.
+            Some("inkling2") => return inkling2(),
+            _ if matches!(model.info.architecture.as_str(), "inkling2" | "inkling2_loop") => return inkling2(),
             Some("nemotron-3-nano") => return nemotron(false),
             Some("nemotron-3.5-nano") => return nemotron(true),
             _ if matches!(model.info.architecture.as_str(), "nemotron_h" | "nemotron_h_moe") && model.info.chat_template.is_none() => {
@@ -304,7 +312,7 @@ impl PromptFormat {
         match self.format {
             Format::Go(_) => "ollama",
             Format::Jinja(_) => "jinja",
-            Format::Nemotron3Nano { .. } | Format::Qwen4 | Format::Qwen35 => "renderer",
+            Format::Nemotron3Nano { .. } | Format::Qwen4 | Format::Qwen35 | Format::Inkling2 => "renderer",
         }
     }
 
@@ -312,7 +320,7 @@ impl PromptFormat {
     /// (Ollama takes them from the renderer and parser).
     pub fn renderer_capabilities(&self) -> &'static [&'static str] {
         match self.format {
-            Format::Nemotron3Nano { .. } | Format::Qwen4 | Format::Qwen35 => &["tools", "thinking"],
+            Format::Nemotron3Nano { .. } | Format::Qwen4 | Format::Qwen35 | Format::Inkling2 => &["tools", "thinking"],
             _ => &[],
         }
     }
@@ -331,6 +339,7 @@ impl PromptFormat {
             Format::Nemotron3Nano { v35 } => Ok(nemotron::render(messages, tools, think, *v35)),
             Format::Qwen4 => Ok(qwen4::render(messages, tools, think)),
             Format::Qwen35 => Ok(qwen35::render(messages, tools, think)),
+            Format::Inkling2 => inkling2::render(messages, tools, think),
         }
     }
 
@@ -595,7 +604,7 @@ pub fn encode(model: &Model, text: &str) -> Vec<u32> {
 /// `mtmd_tokenize` pairs markers and images): each as [`Model::image_len`]
 /// [`IMAGE_EMBD`] placeholders between the family's [`Model::image_wrap`]
 /// tokens (`<|vision_start|>` and `<|vision_end|>` for Qwen; none for
-/// LLaVA; `<|audio>` and `<audio|>` around a sound file for Gemma 4
+/// LLaVA and Inkling 2; `<|audio>` and `<audio|>` around a sound file for Gemma 4
 /// E2B/E4B, see [`Model::media_wrap`]), the text around them tokenized as
 /// before. An image without a tag
 /// is an error.

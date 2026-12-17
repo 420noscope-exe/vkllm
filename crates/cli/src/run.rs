@@ -70,7 +70,7 @@ pub struct RunArgs {
     /// Image models: where to save the PNG (default: a name from the prompt).
     #[arg(long, short)]
     pub output: Option<std::path::PathBuf>,
-    /// Llama 3.2 Vision, and Qwen 3.5/3.6, Qwen 4, Gemma 3 and 4 and LLaVA
+    /// Llama 3.2 Vision, and Qwen 3.5/3.6, Qwen 4, Gemma 3 and 4, LLaVA and Inkling 2
     /// with the projector the model store holds for them: an image (PNG, JPEG
     /// or WebP) to ask about; for Gemma 4 E2B and E4B also a sound file (WAV,
     /// MP3 or FLAC). It goes with the first message (and the first after
@@ -164,18 +164,17 @@ pub fn load(
     } else {
         local.as_ref().map(|l| l.draft_path(store)).transpose()?.flatten()
     };
-    let reserve_last = engine::model::draft_reserve(draft.as_deref());
     // Multi-token prediction heads: Qwen 3.5/3.6's unless $VKLLM_DRAFT is 0,
     // Nemotron 3.5's only when it asks for drafts.
     let nextn = engine::model::nextn_from_env();
     // The image encoder in the vision projector, for the families that have
-    // one (Qwen, Gemma, LLaVA; $VKLLM_VISION=0: don't load it).
+    // one (Qwen, Gemma, LLaVA, Inkling 2; $VKLLM_VISION=0: don't load it).
     let projector = if std::env::var("VKLLM_VISION").as_deref() == Ok("0") {
         None
     } else {
         local.as_ref().map(|l| l.projector_path(store)).transpose()?.flatten()
     };
-    let opts = LoadOptions { devices, split, n_ctx: ctx, n_batch: batch, profile, reserve_last, nextn, projector, ..Default::default() };
+    let opts = LoadOptions { devices, split, n_ctx: ctx, n_batch: batch, profile, draft: draft.clone(), nextn, projector, ..Default::default() };
     let t = std::time::Instant::now();
     let mut m = Model::load(&instance, &path, &opts)?;
     eprintln!("loaded {} in {:.1}s", model, t.elapsed().as_secs_f64());

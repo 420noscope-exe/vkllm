@@ -197,12 +197,13 @@ impl Manager {
             n_batch: num_batch,
             allow_host_memory: self.cfg.allow_host_memory,
             profile: false,
-            reserve_last: engine::model::draft_reserve(draft.as_deref()),
+            reserve_last: 0,
+            draft: draft.clone(),
             // Multi-token prediction heads: Qwen 3.5/3.6's unless $VKLLM_DRAFT is 0,
             // Nemotron 3.5's only when it asks for drafts.
             nextn: engine::model::nextn_from_env(),
             // The image encoder in the vision projector, for the families that
-            // have one (Qwen, Gemma, LLaVA; $VKLLM_VISION=0: don't load it).
+            // have one (Qwen, Gemma, LLaVA, Inkling 2; $VKLLM_VISION=0: don't load it).
             projector: if std::env::var("VKLLM_VISION").as_deref() == Ok("0") { None } else { local.projector_path(&self.store)? },
         };
         let mut model = Model::load(&self.instance, &path, &opts).map_err(|e| ApiError::internal(format!("loading {model}: {e:#}")))?;

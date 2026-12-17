@@ -145,7 +145,7 @@ fn pre_patterns(pre: &str) -> Vec<&'static str> {
         "gpt-2" | "gpt2" | "phi-2" | "olmo" | "jais" | "stablelm2" | "mpt" | "poro-chat" | "bloom" => vec![RE_GPT2],
         // llama.cpp treats "pixtral" as Tekken (Nemotron 3.5 Lightning's label).
         "tekken" | "pixtral" => vec![RE_TEKKEN],
-        "gpt-4o" | "seed-coder" | "llama4" | "kimi-k2" => vec![RE_GPT4O],
+        "gpt-4o" | "seed-coder" | "llama4" | "kimi-k2" | "inkling2" => vec![RE_GPT4O],
         // "llama-bpe", "llama3", "dbrx", "falcon3", "default", and anything unknown.
         _ => vec![RE_LLAMA3],
     }

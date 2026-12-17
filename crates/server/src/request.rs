@@ -83,7 +83,7 @@ fn place_images(input: &mut Input, images: &[String]) -> Result<Vec<Vec<u8>>, Ap
 }
 
 /// The request's images for models that place them with `[img-N]` tags
-/// (those with a projector: Qwen, Gemma, LLaVA), in the order the tags number them, as Ollama sends them:
+/// (those with a projector: Qwen, Gemma, LLaVA, Inkling 2), in the order the tags number them, as Ollama sends them:
 /// every message's images in turn (`/api/chat`), or `/api/generate`'s.
 fn tagged_images(input: &Input, images: &[String]) -> Result<Vec<Vec<u8>>, ApiError> {
     let list: Vec<&String> = match input {

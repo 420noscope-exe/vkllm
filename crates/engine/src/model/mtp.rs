@@ -308,6 +308,7 @@ impl Model {
     /// device: for comparing them with a reference.
     pub fn draft_logits(&mut self) -> Result<Vec<f32>> {
         ensure!(self.has_nextn() || self.has_draft(), "no multi-token prediction head or draft model");
+        ensure!(!self.has_spark(), "the DSpark draft's logits are read with draft_block_logits");
         let n_vocab = self.hp.n_vocab;
         let draft = self.draft.as_ref().map(|d| d.logits());
         let sh = self.shards.last_mut().unwrap();

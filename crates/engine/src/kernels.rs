@@ -26,7 +26,9 @@ pub const GPU_TYPES: &[GgmlType] = &[
     GgmlType::Q4_K,
     GgmlType::Q5_K,
     GgmlType::Q6_K,
+    GgmlType::IQ4_NL,
     GgmlType::MXFP4,
+    GgmlType::NVFP4,
     GgmlType::Q8_A,
 ];
 
@@ -127,9 +129,11 @@ push_struct!(
     /// top-k (renormalised if `norm`), 1 top-k then softmax.
     RouteParams { n_tok: u32, n_expert: u32, k: u32, mode: u32, norm: u32 });
 push_struct!(
-    /// `moe_route_sigmoid`: Nemotron-H's routing (sigmoid weights, experts
-    /// picked by weight plus a per-expert bias, then normalised if `norm` and scaled).
-    SigmoidRouteParams { n_tok: u32, n_expert: u32, k: u32, norm: u32, scale: f32 });
+    /// `moe_route_sigmoid`: Nemotron-H's and Inkling 2's routing (sigmoid
+    /// weights, experts picked by weight plus a per-expert bias, then
+    /// normalised if `norm`, dividing by their sum or `floor` if larger,
+    /// and scaled).
+    SigmoidRouteParams { n_tok: u32, n_expert: u32, k: u32, norm: u32, scale: f32, floor: f32 });
 push_struct!(
     /// `ssm_conv`: Mamba2's causal convolution of `ch` channels over `n_tok`
     /// tokens, read at `in_off` within rows of `in_stride` floats. With
@@ -243,6 +247,59 @@ push_struct!(
     /// `OUT[t][out_off + j] = silu(IN[t][in_off + j]) * IN[t][in_off + half + j]`.
     SplitGluParams { n_tok: u32, half: u32, in_stride: u32, in_off: u32, out_stride: u32, out_off: u32 });
 push_struct!(
+    /// `ink_mix`: Inkling 2's depth mixing of `ns` states (`slot` floats
+    /// apart) by `nq` queries for tokens `t0..t0 + rows`, rows of `n` floats.
+    InkMixParams { n: u32, ns: u32, nq: u32, slot: u32, t0: u32, rows: u32 });
+push_struct!(
+    /// `spark_mix`: for tokens `t0..t0 + rows`, the sum of `ns` states
+    /// (`slot` floats apart, rows of `n`) weighted by W, RMS-normed (`eps`)
+    /// and scaled; output row r, or with `ring` > 0 slot `(pos0 + t) % ring`.
+    SparkMixParams { n: u32, ns: u32, slot: u32, t0: u32, rows: u32, ring: u32, pos0: u32, eps: f32 });
+push_struct!(
+    /// `spark_gather`: `n` BF16 values of the table row whose number is
+    /// u32 `idx_off` of the index buffer, as floats from `dst_off`.
+    SparkGatherParams { n: u32, idx_off: u32, dst_off: u32 });
+push_struct!(
+    /// `spark_gate`: the Markov head's state update over `n` values (state at `s_off`).
+    SparkGateParams { n: u32, s_off: u32 });
+push_struct!(
+    /// `ink_cat_norm`: two rows of `n` floats per token, each RMS-normed, side by side.
+    InkCatNormParams { n: u32, n_tok: u32 });
+push_struct!(
+    /// `ink_ctrl` (`n` values) and `ink_gate` (`n` values).
+    InkEwParams { n: u32 });
+push_struct!(
+    /// `ink_conv`: Inkling 2's short convolution of `ch` channels with a
+    /// history ring of `ring` rows of `stride` floats, its channels from
+    /// column `c_off`; `head_ch` > 0 adds the per-head dynamic taps; `add`
+    /// adds the result into the output.
+    InkConvParams { n_tok: u32, ch: u32, pos0: u32, ring: u32, stride: u32, c_off: u32, taps: u32, head_ch: u32, add: u32, scale: f32 });
+push_struct!(
+    /// `ink_qkv`: Inkling 2's query, key and relative-feature caps, value
+    /// norm and cache stores, for `n_tok` tokens at `pos0..` (see the shader).
+    InkQkvParams {
+        n_tok: u32,
+        n_head: u32,
+        n_kv: u32,
+        head_dim: u32,
+        n_rel: u32,
+        pos0: u32,
+        ctx: u32,
+        full: u32,
+        qk_clip: f32,
+        rel_clip: f32,
+        eps: f32,
+        log_floor: f32,
+        log_alpha: f32,
+    });
+push_struct!(
+    /// `ink_softmax`: attention softmax with Inkling 2's relative-position
+    /// bias (rows of `n_rel` per distance up to `extent`) and per-token sinks.
+    InkSoftmaxParams { n_head: u32, pos0: u32, kv_len: u32, window: u32, n_rel: u32, extent: u32, t0: u32 });
+push_struct!(
+    /// `ink_situ`: SITU on fused gate/up rows of `pairs` expert pairs of `ff`.
+    InkSituParams { pairs: u32, ff: u32, beta: f32, lb: f32, scaled: u32 });
+push_struct!(
     /// `hc_norm`: `rows` rows of `n` floats from float offset `x_off`, each
     /// RMS-normed and multiplied by weight row `row % period`.
     HcNormParams { n: u32, rows: u32, x_off: u32, period: u32, eps: f32 });
@@ -341,7 +398,7 @@ pub const Q8_TILE_TOKENS: u32 = 128;
 /// more keep the per-pair expert products.
 pub const MOE_SORT_MAX_EXPERTS: usize = 1024;
 /// Weight formats with an 8-bit decoder for mul_mat_q8.
-pub const Q8_TYPES: &[GgmlType] = &[GgmlType::Q4_0, GgmlType::Q4_1, GgmlType::Q5_0, GgmlType::Q5_1, GgmlType::Q8_0, GgmlType::Q4_K, GgmlType::Q6_K, GgmlType::MXFP4, GgmlType::Q8_A];
+pub const Q8_TYPES: &[GgmlType] = &[GgmlType::Q4_0, GgmlType::Q4_1, GgmlType::Q5_0, GgmlType::Q5_1, GgmlType::Q8_0, GgmlType::Q4_K, GgmlType::Q6_K, GgmlType::IQ4_NL, GgmlType::MXFP4, GgmlType::NVFP4, GgmlType::Q8_A];
 /// [`MatParams::flags`] bit: add the bias buffer.
 pub const MAT_BIAS: u32 = 1;
 /// [`MatParams::flags`] bit: add into Y instead of overwriting it.
@@ -568,6 +625,68 @@ impl Qwen4Kernels {
             )?,
             rope_mrope: make(dev, "rope_mrope", &[ReadWrite, Read, Read], size_of::<RopeMropeParams>())?,
             qsa_pool_mrope: make(dev, "qsa_pool_mrope", &[Read, ReadWrite, Read, Read, ReadWrite, Read], size_of::<QsaPoolMropeParams>())?,
+        })
+    }
+}
+
+/// The kernels of Inkling 2 (`inkling2`, `inkling2_loop`), built when one
+/// of its shards loads (see `model/inkling.rs` and the `ink_*` shaders).
+pub struct InklingKernels {
+    /// Attention over the depth ([`InkMixParams`]).
+    pub mix: Kernel,
+    /// The loop controllers' normed input pair ([`InkCatNormParams`]).
+    pub cat_norm: Kernel,
+    /// The loop controllers' gated mix of input and message ([`InkEwParams`]).
+    pub ctrl: Kernel,
+    /// Short causal convolutions with a history ring ([`InkConvParams`]).
+    pub conv: Kernel,
+    /// Query, key and relative-feature caps, value norm, cache stores ([`InkQkvParams`]).
+    pub qkv: Kernel,
+    /// Softmax with the relative-position bias and sinks ([`InkSoftmaxParams`]).
+    pub softmax: Kernel,
+    /// The experts' SITU activation ([`InkSituParams`]).
+    pub situ: Kernel,
+    /// The attention output's sigmoid gate ([`InkEwParams`]).
+    pub gate: Kernel,
+}
+
+impl InklingKernels {
+    /// Builds the pipelines on `dev`.
+    pub fn new(dev: &Device) -> Result<Self> {
+        use Access::*;
+        Ok(InklingKernels {
+            mix: make(dev, "ink_mix", &[Read, Read, Write], size_of::<InkMixParams>())?,
+            cat_norm: make(dev, "ink_cat_norm", &[Read, Read, Write], size_of::<InkCatNormParams>())?,
+            ctrl: make(dev, "ink_ctrl", &[Read, Read, Read, Read, Write], size_of::<InkEwParams>())?,
+            conv: make(dev, "ink_conv", &[Read, Read, Read, ReadWrite, ReadWrite], size_of::<InkConvParams>())?,
+            qkv: make(dev, "ink_qkv", &[ReadWrite, Read, Read, ReadWrite, ReadWrite, Read, ReadWrite, Read], size_of::<InkQkvParams>())?,
+            softmax: make(dev, "ink_softmax", &[ReadWrite, Read, Read, Read], size_of::<InkSoftmaxParams>())?,
+            situ: make(dev, "ink_situ", &[Read, Write, Read, Read], size_of::<InkSituParams>())?,
+            gate: make(dev, "ink_gate", &[ReadWrite, Read], size_of::<InkEwParams>())?,
+        })
+    }
+}
+
+/// The kernels of the DSpark draft model (GGUF arch `dflash` with a Markov
+/// head, Inkling 2's draft; see `model/spark.rs` and the `spark_*` shaders),
+/// built when it loads.
+pub struct SparkKernels {
+    /// The weighted, normed sum of the main model's hidden states ([`SparkMixParams`]).
+    pub mix: Kernel,
+    /// A BF16 table row picked by a token on the GPU ([`SparkGatherParams`]).
+    pub gather: Kernel,
+    /// The Markov head's recurrent step ([`SparkGateParams`]).
+    pub gate: Kernel,
+}
+
+impl SparkKernels {
+    /// Builds the pipelines on `dev`.
+    pub fn new(dev: &Device) -> Result<Self> {
+        use Access::*;
+        Ok(SparkKernels {
+            mix: make(dev, "spark_mix", &[Read, Read, Read, Write], size_of::<SparkMixParams>())?,
+            gather: make(dev, "spark_gather", &[Read, Read, Write], size_of::<SparkGatherParams>())?,
+            gate: make(dev, "spark_gate", &[Read, ReadWrite, Write], size_of::<SparkGateParams>())?,
         })
     }
 }

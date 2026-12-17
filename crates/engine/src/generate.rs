@@ -26,14 +26,18 @@ pub struct GenerateParams {
     /// Include control tokens' text in the output (for formats like harmony
     /// whose structure lives in special tokens).
     pub special: bool,
-    /// Tokens to draft per step for speculative decoding (Ollama's
-    /// `draft_num_predict`; 0: off). `None`: the default (see `draft_tokens`).
+    /// The most tokens to draft per step for speculative decoding (Ollama's
+    /// `draft_num_predict`; 0: off); [`DraftTuner`] picks each step's count
+    /// up to it. `None`: the default (see `draft_tokens`).
     pub draft: Option<usize>,
+    /// Draft exactly `draft` tokens every step (as `$VKLLM_DRAFT` does), for
+    /// tests and measurements.
+    pub draft_fixed: bool,
 }
 
 impl Default for GenerateParams {
     fn default() -> Self {
-        GenerateParams { sampler: SamplerParams::default(), num_predict: None, stop: Vec::new(), num_keep: 4, json: false, special: false, draft: None }
+        GenerateParams { sampler: SamplerParams::default(), num_predict: None, stop: Vec::new(), num_keep: 4, json: false, special: false, draft: None, draft_fixed: false }
     }
 }
 
@@ -164,9 +168,10 @@ pub fn generate(model: &mut Model, prompt: &[u32], params: &GenerateParams, on_t
     let cpu = std::env::var_os("VKLLM_CPU_SAMPLING").is_some_and(|v| v != "0");
     let top_k = if params.json || cpu { None } else { sampler.candidates_needed() };
     if let Some(k) = top_k
-        && let Some(n_draft) = draft_tokens(model, params, &sampler, k)
+        && let Some((n_draft, fixed)) = draft_tokens(model, params, &sampler, k)
     {
-        return generate_spec(model, prompt, common, params, sampler, k, n_draft, stats, on_text);
+        let tuner = DraftTuner::new(n_draft, fixed, std::mem::take(&mut model.draft_stats));
+        return generate_spec(model, prompt, common, params, sampler, k, tuner, stats, on_text);
     }
     let mut context = prompt.clone();
     let mut logits = Vec::new();
@@ -255,31 +260,147 @@ pub fn generate(model: &mut Model, prompt: &[u32], params: &GenerateParams, on_t
 /// output, and penalties that `Sampler::penalize_top` applies exactly (rows
 /// are verified without penalties, which are then applied on the host to `k`
 /// plus the penalty window's worth of candidates). `$VKLLM_DRAFT=<n>` sets
-/// the count, else the `draft_num_predict` option (the Ollama params of
-/// nemotron-3.5-lightning and qwen3.6:35b set 2, qwen3.6:27b's 3); `0` turns
+/// a fixed count, else the `draft_num_predict` option (the Ollama params of
+/// nemotron-3.5-lightning and qwen3.6:35b set 2, qwen3.6:27b's 3,
+/// inkling-2-mini's 4) the most per step ([`DraftTuner`]); `0` turns
 /// drafting off; at most [`Model::max_draft`].
-/// Without either, it drafts 3 only at temperature ≤ 0.5: on gemma4:31b that
-/// made greedy code 26% faster, while at temperature 1 too few drafts were
-/// accepted to pay for verifying them.
-fn draft_tokens(model: &Model, params: &GenerateParams, sampler: &Sampler, k: usize) -> Option<usize> {
+/// Without either, it drafts up to 3 only at temperature ≤ 0.5: on
+/// gemma4:31b that made greedy code 26% faster, while at temperature 1 too
+/// few drafts were accepted to pay for verifying them.
+/// Returns the count and whether it is fixed.
+fn draft_tokens(model: &Model, params: &GenerateParams, sampler: &Sampler, k: usize) -> Option<(usize, bool)> {
     let window = sampler.penalty_window()?;
     if !model.has_draft() || params.json || k.saturating_add(window) > crate::model::TOP_K_MAX {
         return None;
     }
-    let n = match (std::env::var("VKLLM_DRAFT").ok().and_then(|v| v.parse::<usize>().ok()), params.draft) {
-        (Some(n), _) | (None, Some(n)) => n,
-        _ if sampler.params.temperature <= 0.5 => 3,
-        _ => 0,
+    let (n, fixed) = match (std::env::var("VKLLM_DRAFT").ok().and_then(|v| v.parse::<usize>().ok()), params.draft) {
+        (Some(n), _) => (n, true),
+        (None, Some(n)) => (n, params.draft_fixed),
+        _ if sampler.params.temperature <= 0.5 => (3, false),
+        _ => (0, false),
     };
     let n = n.min(model.max_draft());
-    (n > 0).then_some(n)
+    (n > 0).then_some((n, fixed))
+}
+
+/// What [`DraftTuner`] has measured on a model: each draft count's step
+/// time and each draft's acceptance. Kept in the [`Model`] between
+/// requests, so a request starts from what the last ones found.
+#[derive(Clone, Debug, Default)]
+pub struct DraftStats {
+    /// Seconds per step with n drafts (moving average), once measured.
+    cost: Vec<Option<f64>>,
+    /// For draft i (from 0): (accepted, tried), tried only when the drafts
+    /// before it were accepted.
+    acc: Vec<(f64, f64)>,
+}
+
+/// Picks how many tokens to draft each step of speculative decoding: the count
+/// expected to give the most tokens per second, from each count's measured
+/// step time (drafting plus verifying, which grows with the batch: each
+/// token of a mixture of experts reads its own experts) and each draft's
+/// measured chance of being accepted once the ones before it were.
+///
+/// It drafts the most (the model's `draft_num_predict` or the default)
+/// until the first draft has been tried 8 times, then moves to the best
+/// count it has timed, timing an untimed neighbour of it first, and every
+/// 32nd step re-times a neighbour. The step times stay with the model; the
+/// acceptance carries over at reduced weight (the next request may write
+/// other text, at another temperature). On a Tesla P40, inkling-2-mini's 4
+/// drafts cost 31% of plain decoding's speed at temperature 1, where the
+/// tuner settles on one or none. A fixed count (`$VKLLM_DRAFT`) is used as
+/// is.
+pub struct DraftTuner {
+    max: usize,
+    fixed: bool,
+    stats: DraftStats,
+    steps: usize,
+    best: usize,
+}
+
+impl DraftTuner {
+    /// Up to `max` drafts per step (exactly `max` if `fixed`), from what
+    /// earlier requests measured (`stats`).
+    pub fn new(max: usize, fixed: bool, mut stats: DraftStats) -> Self {
+        if stats.cost.len() < max + 1 {
+            stats.cost.resize(max + 1, None);
+            stats.acc.resize(max, (0.0, 0.0));
+        }
+        // Earlier requests' acceptance counts as at most 16 tries.
+        if let Some(&(_, t)) = stats.acc.first()
+            && t > 16.0
+        {
+            let f = 16.0 / t;
+            stats.acc.iter_mut().for_each(|s| *s = (s.0 * f, s.1 * f));
+        }
+        DraftTuner { max, fixed, stats, steps: 0, best: max }
+    }
+
+    /// What was measured, to keep for the next request.
+    pub fn into_stats(self) -> DraftStats {
+        self.stats
+    }
+
+    /// Expected tokens per step with `n` drafts: the verified token plus each
+    /// draft's chance of being reached and accepted. Each draft's chance is
+    /// its record with a prior worth two tries at the chance of the draft
+    /// before it (even odds for the first), so drafts past the counts in use,
+    /// rarely tried, are expected to do about as well as the last one tried.
+    fn expected(&self, n: usize) -> f64 {
+        let mut reach = 1.0;
+        let mut sum = 1.0;
+        let mut prev = 0.5;
+        for &(a, t) in &self.stats.acc[..n] {
+            let p = (a + 2.0 * prev) / (t + 2.0);
+            reach *= p;
+            sum += reach;
+            prev = p;
+        }
+        sum
+    }
+
+    /// Drafts for the next step.
+    pub fn pick(&mut self) -> usize {
+        let cost = &self.stats.cost;
+        if self.fixed || cost[self.max].is_none() || self.stats.acc[0].1 < 8.0 {
+            return self.max;
+        }
+        let rate = |n: usize| cost[n].map_or(0.0, |c| self.expected(n) / c);
+        self.best = (0..=self.max).max_by(|&a, &b| rate(a).total_cmp(&rate(b))).unwrap();
+        let (b, max) = (self.best, self.max);
+        if b > 0 && cost[b - 1].is_none() {
+            return b - 1;
+        }
+        if b < max && cost[b + 1].is_none() {
+            return b + 1;
+        }
+        if self.steps % 32 == 31 {
+            let up = self.steps % 64 == 31;
+            return if (up && b < max) || b == 0 { b + 1 } else { b - 1 };
+        }
+        b
+    }
+
+    /// Records a step with `n` drafts, `a` of them accepted, that took `secs`.
+    pub fn record(&mut self, n: usize, a: usize, secs: f64) {
+        self.steps += 1;
+        let c = &mut self.stats.cost[n];
+        *c = Some(c.map_or(secs, |c| c + 0.25 * (secs - c)));
+        for (i, s) in self.stats.acc.iter_mut().enumerate().take((a + 1).min(n)) {
+            s.1 += 1.0;
+            if i < a {
+                s.0 += 1.0;
+            }
+        }
+    }
 }
 
 /// `generate` with speculative decoding (see `model::draft`): each step drafts
-/// `n_draft` tokens with the draft model, runs the last token plus the drafts
-/// through the model in one batch, samples every row as usual, and keeps the
-/// drafts up to the first one that differs from the model's own pick (plus
-/// that pick). The output has the same distribution as plain decoding.
+/// tokens with the draft model (as many as `tuner` picks), runs the last
+/// token plus the drafts through the model in one batch, samples every row
+/// as usual, and keeps the drafts up to the first one that differs from the
+/// model's own pick (plus that pick). The output has the same distribution
+/// as plain decoding.
 #[allow(clippy::too_many_arguments)]
 fn generate_spec(
     model: &mut Model,
@@ -288,7 +409,7 @@ fn generate_spec(
     params: &GenerateParams,
     mut sampler: Sampler,
     k: usize,
-    n_draft: usize,
+    mut tuner: DraftTuner,
     mut stats: GenStats,
     on_text: &mut dyn FnMut(&str) -> bool,
 ) -> Result<Generation> {
@@ -309,7 +430,6 @@ fn generate_spec(
     let mut text = String::new();
     let (mut drafted, mut accepted) = (0usize, 0usize);
     let (mut t_draft, mut t_verify) = (Duration::ZERO, Duration::ZERO);
-    let cur_draft = n_draft;
     let t1 = Instant::now();
     let mut next = sampler.sample_top(&sampler.penalize_top(&rows[0], &context));
     let reason = 'spec: loop {
@@ -338,21 +458,19 @@ fn generate_spec(
         if room < 2 {
             break DoneReason::Length;
         }
-        let nd = cur_draft.min(room - 1);
+        let nd = tuner.pick().min(room - 1);
         // Draft, then verify `next` + drafts in one batch.
-        let pos = model.cached().len();
         let mut batch = vec![next];
-        let mut tok = next;
         let td = Instant::now();
-        for _ in 0..nd {
-            tok = model.draft_next(tok, pos)?;
-            batch.push(tok);
+        if nd > 0 {
+            batch.extend(model.draft_block(next, nd)?);
         }
         t_draft += td.elapsed();
         drafted += nd;
         let tv = Instant::now();
         let rows = model.verify_rows(&batch, kv)?;
         t_verify += tv.elapsed();
+        let t_step = td.elapsed().as_secs_f64();
         let mut a = 0;
         let mut pick = sampler.sample_top(&sampler.penalize_top(&rows[0], &context));
         while a < nd && pick == batch[a + 1] {
@@ -380,6 +498,7 @@ fn generate_spec(
             pick = sampler.sample_top(&sampler.penalize_top(&rows[a], &context));
         }
         accepted += a;
+        tuner.record(nd, a, t_step);
         // Keep `next` and the accepted drafts in the cache; the row after
         // them seeds the next round.
         model.uncache(nd - a)?;
@@ -401,8 +520,12 @@ fn generate_spec(
     stats.drafted = drafted;
     stats.accepted = accepted;
     if std::env::var_os("VKLLM_DRAFT_TIMING").is_some() {
-        eprintln!("draft timing: drafting {:.0} ms ({} steps), verifying {:.0} ms", t_draft.as_secs_f64() * 1e3, drafted, t_verify.as_secs_f64() * 1e3);
+        eprintln!("draft timing: drafting {:.0} ms ({} tokens), verifying {:.0} ms", t_draft.as_secs_f64() * 1e3, drafted, t_verify.as_secs_f64() * 1e3);
+        let costs: Vec<String> = tuner.stats.cost.iter().map(|c| c.map_or("-".into(), |c| format!("{:.1}", c * 1e3))).collect();
+        let accs: Vec<String> = tuner.stats.acc.iter().map(|(a, t)| format!("{a:.0}/{t:.0}")).collect();
+        eprintln!("draft tuner: ms per step by drafts [{}], accepted/tried by draft [{}], best {}", costs.join(" "), accs.join(" "), tuner.best);
     }
+    model.draft_stats = tuner.into_stats();
     Ok(Generation { reason, stats, context, text })
 }
 

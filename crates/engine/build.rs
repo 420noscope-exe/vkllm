@@ -14,14 +14,14 @@ use std::path::{Path, PathBuf};
 use std::{env, fs};
 
 /// Weight formats with matmul kernels.
-const QUANTS: &[&str] = &["f32", "f16", "bf16", "q4_0", "q4_1", "q5_0", "q5_1", "q8_0", "q2_k", "q3_k", "q4_k", "q5_k", "q6_k", "mxfp4", "q8_a"];
+const QUANTS: &[&str] = &["f32", "f16", "bf16", "q4_0", "q4_1", "q5_0", "q5_1", "q8_0", "q2_k", "q3_k", "q4_k", "q5_k", "q6_k", "iq4_nl", "mxfp4", "nvfp4", "q8_a"];
 /// Shaders compiled once per weight format.
 const PER_QUANT: &[&str] = &["mul_mat_vec", "mul_mat", "mul_mat_vec_id", "mul_mat_small", "mul_mat_vec_mt"];
 /// Rows per subgroup compiled for the matrix-vector kernels (NR in the
 /// shaders); the NR = 1 kernels have no suffix, the others end in `_r<NR>`.
 const GEMV_ROWS: &[u32] = &[1, 2, 4];
 /// Formats with an 8-bit decoder (quant8/) for mul_mat_q8.
-const QUANTS8: &[&str] = &["q4_0", "q4_1", "q5_0", "q5_1", "q8_0", "q4_k", "q6_k", "mxfp4", "q8_a"];
+const QUANTS8: &[&str] = &["q4_0", "q4_1", "q5_0", "q5_1", "q8_0", "q4_k", "q6_k", "iq4_nl", "mxfp4", "nvfp4", "q8_a"];
 /// Shaders compiled once.
 const PLAIN: &[&str] = &[
     "rms_norm", "rope", "kv_store", "attn_scores", "softmax", "attn_values", "attn_merge", "glu", "add", "scale", "moe_route",
@@ -30,7 +30,8 @@ const PLAIN: &[&str] = &[
     "flash_decode_merge", "quantize_q8", "glu_fused", "moe_wscale", "ssm_conv", "ssm_scan", "ssm_scan_r4", "ssm_norm", "moe_sort",
     "moe_route_sigmoid", "nextn_concat", "layer_norm", "hc_norm", "hc_split", "hc_pre", "hc_post", "attn_gate", "gdn_prep",
     "gdn_scan", "gdn_norm", "ple_gate", "ple_conv", "qsa_pool", "qsa_score", "qsa_select", "qsa_mask", "shexp_add", "ple_mul",
-    "audio_attn", "glu_dwconv",
+    "audio_attn", "glu_dwconv", "ink_mix", "ink_cat_norm", "ink_ctrl", "ink_conv", "ink_qkv", "ink_softmax", "ink_situ", "ink_gate",
+    "spark_mix", "spark_gather", "spark_gate",
 ];
 
 /// Flags for `//!if <flag>` … `//!endif` blocks: a plain shader that has
@@ -75,6 +76,12 @@ fn expand(dir: &Path, src: &str, vars: &HashMap<&str, &str>, depth: u32) -> Stri
             println!("cargo:rerun-if-changed={}", path.display());
             let inc = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
             out.push_str(&expand(dir, &inc, vars, depth + 1));
+            // Formats with a lookup table in workgroup memory fill it in
+            // `quant_init`, which every matmul kernel calls first; the rest
+            // get an empty one.
+            if name == "quant" && !inc.contains("fn quant_init") {
+                out.push_str("fn quant_init(li: u32) {}\n");
+            }
         } else {
             out.push_str(line);
         }

@@ -16,7 +16,7 @@ overview; this page is the complete list. Facts here are taken from the source
   * [Allocation blocks](#allocation-blocks)
     * [Finding a load crash](#finding-a-load-crash)
 * [Context length, truncation and context shift](#context-length-truncation-and-context-shift)
-* [Ring KV caches (Gemma 3 and 4)](#ring-kv-caches-gemma-3-and-4)
+* [Ring KV caches (Gemma 3 and 4, Inkling 2)](#ring-kv-caches-gemma-3-and-4-inkling-2)
 * [Recurrent state (Nemotron-H, Qwen 3.5, 3.6 and 4)](#recurrent-state-nemotron-h-qwen-35-36-and-4)
 * [KV-cache prefix reuse and snapshots](#kv-cache-prefix-reuse-and-snapshots)
 * [Kernel selection](#kernel-selection)
@@ -28,11 +28,14 @@ overview; this page is the complete list. Facts here are taken from the source
   * [Qwen 3.5 and 3.6 (Gated DeltaNet hybrid)](#qwen-35-and-36-gated-deltanet-hybrid)
   * [Qwen 4 (hyper-connections, Gated DeltaNet, QSA, Engram)](#qwen-4-hyper-connections-gated-deltanet-qsa-engram)
   * [MiniCPM5](#minicpm5)
+  * [Inkling 2 Mini](#inkling-2-mini)
   * [Llama 3.2 Vision](#llama-32-vision)
   * [Images through a vision projector](#images-through-a-vision-projector)
-  * [Q4_K and Q6_K layouts](#q4_k-and-q6_k-layouts)
+  * [Weight layouts (Q4_K, Q6_K, IQ4_NL, NVFP4)](#weight-layouts-q4_k-q6_k-iq4_nl-nvfp4)
   * [Gemma 4 mixture of experts (26B-A4B)](#gemma-4-mixture-of-experts-26b-a4b)
   * [Speculative decoding with Gemma 4's draft model](#speculative-decoding-with-gemma-4s-draft-model)
+  * [Speculative decoding with Inkling 2's draft model](#speculative-decoding-with-inkling-2s-draft-model)
+  * [Draft length](#draft-length)
   * [Multi-token prediction (Nemotron 3.5)](#multi-token-prediction-nemotron-35)
   * [Multi-token prediction (Qwen 3.5 and 3.6)](#multi-token-prediction-qwen-35-and-36)
   * [Sampling on the GPU](#sampling-on-the-gpu)
@@ -253,7 +256,7 @@ User-facing:
 | `OLLAMA_KEEP_ALIVE` | `serve` | duration | Default `--keep-alive`. |
 | `OLLAMA_ORIGINS` | `serve` | comma list | Extra allowed CORS origins; `*` allows all, a trailing `*` is a prefix match. Localhost, `127.0.0.1`, `0.0.0.0`, `[::1]` and `app://`, `file://`, `tauri://`, `vscode-webview://`, `vscode-file://` origins are always allowed; a request carrying any other `Origin` header gets 403. |
 | `OLLAMA_MODELS` | all commands | directory | An Ollama store searched read-only (as are `~/.ollama/models` and `/usr/share/ollama/.ollama/models`). |
-| `VKLLM_VISION` | `run`, `serve` | `0` | Don't load the [vision projector](#images-through-a-vision-projector) beside a model (Qwen 3.5, 3.6 and 4, Gemma 3 and 4, LLaVA; saves its VRAM; requests with images or audio are then refused and `/api/show` drops `vision` and `audio`). Any other value or unset: load it when the model has one. |
+| `VKLLM_VISION` | `run`, `serve` | `0` | Don't load the [vision projector](#images-through-a-vision-projector) beside a model (Qwen 3.5, 3.6 and 4, Gemma 3 and 4, LLaVA, Inkling 2; saves its VRAM; requests with images or audio are then refused and `/api/show` drops `vision` and `audio`). Any other value or unset: load it when the model has one. |
 | `VKLLM_CROSS_IMAGES` | `run`, `serve` | positive integer, default `2` | [Llama 3.2 Vision](#llama-32-vision): room in the cross-attention caches for this many images in a row (image tokens next to each other, seen together), counted as full-size 4-tile images (a 1-tile image takes a quarter). Each costs about 210 MB of VRAM (11b); a group that doesn't fit is an error. |
 
 Performance switches (read when a model loads; they apply per device):
@@ -267,7 +270,7 @@ Performance switches (read when a model loads; they apply per device):
 | `VKLLM_GEMV_ROWS` | `1`, `2`, `4` | Fix the matrix-vector rows per subgroup for every format (skips tuning). Any other value fails the load. |
 | `VKLLM_SMALL_MATMUL` | integer | Largest batch that uses the 32-token-tile matmul (default 32; `0` turns it off). Also the cut-off below which the 8-bit path is not used. |
 | `VKLLM_PIPELINE_CHUNK` | integer | Micro-batch size for [pipelined prompts](#pipelined-prompts-across-devices) on 2+ devices (default 128, or 256 for mixture-of-experts models; capped at `--batch`; `0` turns pipelining off). Read once per process. |
-| `VKLLM_DRAFT` | integer | [Speculative decoding](#speculative-decoding-with-gemma-4s-draft-model) with Gemma 4's draft model or a multi-token prediction head ([Nemotron 3.5](#multi-token-prediction-nemotron-35), [Qwen 3.5 and 3.6](#multi-token-prediction-qwen-35-and-36)): tokens drafted per round (at most 8 with a draft model, 4 with a head). Wins over the request's `draft_num_predict` option. Unset and without the option: 3 at temperature ≤ 0.5, off above. `0` loads neither the draft model nor a head. Qwen 3.5/3.6's head is loaded unless this is `0`; Nemotron 3.5's only when it is 1 or more. |
+| `VKLLM_DRAFT` | integer | [Speculative decoding](#speculative-decoding-with-gemma-4s-draft-model) with a draft model ([Gemma 4's](#speculative-decoding-with-gemma-4s-draft-model), [Inkling 2's](#speculative-decoding-with-inkling-2s-draft-model)) or a multi-token prediction head ([Nemotron 3.5](#multi-token-prediction-nemotron-35), [Qwen 3.5 and 3.6](#multi-token-prediction-qwen-35-and-36)): a fixed number of tokens drafted per round (at most 8 with Gemma 4's draft model, 7 with Inkling 2's, 4 with a head). Wins over the request's `draft_num_predict` option, which is instead the most a round drafts (the [draft length](#draft-length) tuner picks each round's count). Unset and without the option: up to 3 at temperature ≤ 0.5, off above. `0` loads neither the draft model nor a head. Qwen 3.5/3.6's head is loaded unless this is `0`; Nemotron 3.5's only when it is 1 or more. |
 
 Diagnostics:
 
@@ -277,7 +280,7 @@ Diagnostics:
 | `VKLLM_LOG_REQUESTS` | `serve`: print each request's method, path and first 4,000 characters of its body. |
 | `VKLLM_CPU_SAMPLING` | Any value but `0`: read back every logit and sample on the CPU (normally only the top-k candidates cross to the host). |
 | `VKLLM_PROFILE_SHAPES` | With `--profile`: name matrix products by `m×k×n` as well as kernel. |
-| `VKLLM_DRAFT_TIMING` | `run` and `serve` with a draft model or prediction head: print the time spent drafting and verifying. |
+| `VKLLM_DRAFT_TIMING` | `run` and `serve` with a draft model or prediction head: print the time spent drafting and verifying, and the [draft length](#draft-length) tuner's step times and acceptance counts. |
 | `VKLLM_PROFILE_PROMPT` | With `--profile`: also count prompt batches, which `--profile` otherwise skips. The "per generated token" averages then cover every batch (plain path only, not pipelined prompts). |
 | `VKLLM_IMAGE_SYNC` | Image models: wait for each piece of GPU work, print per-stage submissions, total and slowest time, and name the stage that fails. Slower. |
 | `VKLLM_VERBOSE` | Print total load time (LLM and image models); for Z-Image also the placement and each device's weights in VRAM and host memory; for models with a vision projector each image's token grid and encoder time (and each sound file's tokens and encoder time); for Llama 3.2 Vision each image's tokens and encoder time. |
@@ -291,7 +294,7 @@ Build, UI and tests:
 | `VKLLM_UI_SCREENSHOTS=<dir>` | `vkllm-ui` screenshot mode: visit every tab, save screenshots to `<dir>`, exit. |
 | `VKLLM_UI_START` | In screenshot mode: start the server on the Server tab and wait for it. |
 | `VKLLM_UI_PROMPT`, `VKLLM_UI_MODEL` | In screenshot mode: send this prompt (to this model) on the Chat tab and wait for the reply. |
-| `VKLLM_TEST_DEVICE=<index>` | Kernel, image-kernel, Qwen 4 (and 3.5) kernel (`qwen4_kernels`), image- and audio-encoder (`vision`, `mllama`, `audio`) and bandwidth tests: run on this device. |
+| `VKLLM_TEST_DEVICE=<index>` | Kernel, image-kernel, Qwen 4 (and 3.5) kernel (`qwen4_kernels`), Inkling 2 kernel (`inkling_kernels`), image- and audio-encoder (`vision`, `mllama`, `audio`) and bandwidth tests: run on this device. |
 | `VKLLM_VALIDATION` | Kernel tests: enable the validation layer. |
 | `VKLLM_Q8_SHAPE=ty,m,k,n` | `matmul_q8_formats` test: one shape only (e.g. `q4_k,2048,1024,64`). |
 | `VKLLM_TEST_MODELS=a.gguf,b.gguf` | `moe` test: GGUFs to check against the CPU reference. |
@@ -307,21 +310,25 @@ Build, UI and tests:
 | `VKLLM_TEST_QWEN35_REF=<dir>` | `qwen35` test: a reference folder laid out like `VKLLM_TEST_QWEN4_REF`'s (`ids.txt`, `logits.bin`, optionally `prompt.txt`, `greedy.txt` and the `_long` variants for a second, longer prompt). Logits must have the same best token, every one within a tenth of the logit range and the mean difference within a fiftieth. |
 | `VKLLM_TEST_MINICPM5=<file.gguf>` | `minicpm5` tests: MiniCPM5's GGUF, whole; with `VKLLM_TEST_MINICPM5_REF`, its tokenizer (no GPU) and, loaded with the 8-bit and the float prompt matmuls, its logits and greedy continuations against llama.cpp, and one batch, batches of 16 and single tokens against each other. |
 | `VKLLM_TEST_MINICPM5_REF=<dir>` | `minicpm5` tests: a reference folder like `VKLLM_TEST_QWEN35_REF`'s, all files required (`prompt.txt`, `ids.txt`, `logits.bin`, `greedy.txt` and their `_long` variants). Logits must have the same best token, every one within a tenth of the logit range and the mean difference within a fiftieth. |
-| `VKLLM_TEST_VISION_PROJECTOR=<file.gguf>` | `vision` test: a [vision projector](#images-through-a-vision-projector) (Qwen, Gemma 3 or 4, LLaVA) whose image embeddings are checked against `VKLLM_TEST_VISION_REF`. |
+| `VKLLM_TEST_INKLING=<file.gguf>` | `inkling` tests: Inkling 2 Mini's GGUF, whole; with `VKLLM_TEST_INKLING_REF`, its tokenizer (no GPU) and, loaded with the 8-bit and the float prompt matmuls, its logits and greedy continuations against llama.cpp, and one batch, batches of 16, single tokens and a rewind against each other. |
+| `VKLLM_TEST_INKLING_REF=<dir>` | `inkling` tests: a reference folder like `VKLLM_TEST_QWEN35_REF`'s, all files required (`prompt.txt`, `ids.txt`, `logits.bin`, `greedy.txt` and their `_long` variants, the long prompt past the 1024-position window). Logits must have the same best token, every one within a tenth of the logit range (the long prompt a fifth) and the mean difference within a fifth of that. |
+| `VKLLM_TEST_INKLING_DRAFT=<file.gguf>` | `inkling` tests: the tag's [draft model](#speculative-decoding-with-inkling-2s-draft-model) (with `VKLLM_TEST_INKLING`): greedy output with 1, 4 and 7 drafts, and with up to 7 as the [draft length](#draft-length) tuner picks them, must equal plain greedy output, with some drafts accepted. |
+| `VKLLM_TEST_INKLING_DRAFT_REF=<dir>` | `inkling` tests: `short.log`, the output of a small program on llama.cpp's API that runs its `draft-dspark` driver (the prompt's `IDS`, one `ROUND <k> pos <p> last <token> DRAFTS <ids> ACCEPTED <a> NEXT <token>` line per block of 4 drafts, the greedy `GEN` tokens), and `short.r<k>.base.bin`, round k's block logits before the Markov head. While vkllm's rounds start where llama.cpp's did, the block logits must be within a tenth of their range (mean a fiftieth) and three blocks in four must be llama.cpp's. |
+| `VKLLM_TEST_VISION_PROJECTOR=<file.gguf>` | `vision` test: a [vision projector](#images-through-a-vision-projector) (Qwen, Gemma 3 or 4, LLaVA, Inkling 2) whose image embeddings are checked against `VKLLM_TEST_VISION_REF`. |
 | `VKLLM_TEST_VISION=<file.gguf>` | `vision` test: the text model that goes with `VKLLM_TEST_VISION_PROJECTOR`: its logits and greedy continuation after a prompt holding the image, in one batch and in small ones (for Gemma, one batch for the image), and, if the model has a multi-token prediction head, that drafting leaves that continuation as it is. |
-| `VKLLM_TEST_VISION_REF=<dir>` | `vision` test: llama.cpp's results for one image: `image.png`, `embd.bin` (its f32 embeddings), `prompt.txt` (a rendered prompt with `[img-0]`), `ids.txt` (the ids it evaluated, 4294967295 per image embedding), `logits.bin` and `greedy.txt`; optionally encoder states to compare layer by layer: before the first layer (`inp_pos_emb.bin` for Qwen, `pos_embed.bin` for Gemma 3, `pos_embd.bin` for Gemma 4, `pre_ln.bin` for LLaVA) and `layer_out-N.bin`. Embeddings must be within 5% (worst row) and 1% (mean), logits as for `VKLLM_TEST_QWEN35_REF` (Qwen 4: as in its `qwen4` test) once a shift common to all logits is taken out. |
+| `VKLLM_TEST_VISION_REF=<dir>` | `vision` test: llama.cpp's results for one image: `image.png`, `embd.bin` (its f32 embeddings), `prompt.txt` (a rendered prompt with `[img-0]`), `ids.txt` (the ids it evaluated, 4294967295 per image embedding), `logits.bin` and `greedy.txt`; optionally encoder states to compare layer by layer: before the first layer (`inp_pos_emb.bin` for Qwen, `pos_embed.bin` for Gemma 3, `pos_embd.bin` for Gemma 4, `pre_ln.bin` for LLaVA and Inkling 2) and `layer_out-N.bin`. Embeddings must be within 5% (worst row) and 1% (mean), logits as for `VKLLM_TEST_QWEN35_REF` (Qwen 4: as in its `qwen4` test) once a shift common to all logits is taken out. |
 | `VKLLM_TEST_VISION_TOL=<fraction>` | `vision` test: how far logits may be from llama.cpp's, as a share of their range (default 0.1, Qwen 4 0.2; the mean difference may be a fifth of that). qwen3.6:27b needs 0.15. |
 | `VKLLM_TEST_DUMP=<file>` | `vision` and `audio` tests: also write vkllm's embeddings (f32) to this file, each compared encoder state next to it (`<file>.<name>.bin`) and the text model's logits after the prompt (`<file>.logits-<n_batch>.bin`). |
 | `VKLLM_TEST_GEMMA4_E4B=<file.gguf>` | `gemma4_e4b` test: a Gemma 4 E2B or E4B GGUF, whole: one batch, batches of 16 and single tokens must agree (with the float matmuls), also split over two devices with the boundary before and among the layers that reuse another layer's cache; with `VKLLM_TEST_GEMMA4_E4B_REF` the logits and greedy continuation must match llama.cpp's. |
 | `VKLLM_TEST_GEMMA4_E4B_REF=<dir>` | `gemma4_e4b` test: a reference folder laid out like `VKLLM_TEST_QWEN4_REF`'s (`ids.txt`, `logits.bin`, optionally `prompt.txt`, `greedy.txt` and the `_long` variants, the long prompt past the 512-token window plus a batch). |
-| `VKLLM_TEST_GEMMA4_E4B_DRAFT=<file.gguf>` | `gemma4_e4b` test: the model's [draft model](#speculative-decoding-with-gemma-4s-draft-model): greedy output with 1, 3 and 6 drafts must equal plain greedy output (it works for gemma4:26b and 31b with their drafts too). |
+| `VKLLM_TEST_GEMMA4_E4B_DRAFT=<file.gguf>` | `gemma4_e4b` test: the model's [draft model](#speculative-decoding-with-gemma-4s-draft-model): greedy output with 1, 3 and 6 drafts, and with up to 6 as the [draft length](#draft-length) tuner picks them, must equal plain greedy output (it works for gemma4:26b and 31b with their drafts too). |
 | `VKLLM_TEST_GEMMA4_E4B_DRAFT_REF=<dir>` | `gemma4_e4b` test: llama.cpp's draft runs (`<name>.log` with `IDS n: <ids>`, `NEXT <id>` and `DRAFTS: <ids>` lines, `<name>.draft_logits.bin` the f32 logits of each draft step); the draft's tokens must be llama.cpp's except at a near-tie, its logits within a tenth of their range. |
 | `VKLLM_TEST_AUDIO_PROJECTOR=<file.gguf>` | `audio` test: a projector with Gemma 4's [audio encoder](#gemma-4-audio) (gemma4:e4b's) whose embeddings are checked against `VKLLM_TEST_AUDIO_REF`. |
 | `VKLLM_TEST_AUDIO=<file.gguf>` | `audio` test: the text model that goes with `VKLLM_TEST_AUDIO_PROJECTOR`: its logits after a prompt holding the audio (in one batch, in batches of 16 and the last tokens one at a time) and greedy continuation. |
 | `VKLLM_TEST_AUDIO_REF=<dir>` | `audio` test: llama.cpp's results for one sound file: `media0.<ext>`, `pcm0.bin` (its decoded f32 samples at 16 kHz, which vkllm's decoding must give to within 1e-5 of full scale, MP3 1e-4), `embd<j>.bin` (its f32 embeddings of each 30-second segment: within 1% on average, at most one row in a hundred over 5%), `prompt.txt` (a rendered prompt with `[img-0]` where the audio goes), `ids.txt`, `logits.bin` and `greedy.txt` (logits as for `VKLLM_TEST_VISION_REF`). |
 | `VKLLM_TEST_QWEN35_MTP=<file.gguf>` | `qwen35_mtp` test: a Qwen 3.6 GGUF with a multi-token prediction block (qwen3.6:27b or 35b), whole: with `VKLLM_TEST_QWEN35_MTP_REF`, the trunk's pick and the head's three drafts and their logits against llama.cpp (prompts in batches of 16 and of 512); greedy output with 1, 2 and 4 drafts against plain; and drafts with one wrong token at every place, after which the recurrent states and the head's cache must match a fresh run's. |
 | `VKLLM_TEST_QWEN35_MTP_REF=<dir>` | `qwen35_mtp` test: `ref.log` from llama.cpp's head run as its `draft-mtp` driver does (lines `IDS n: <ids>`, `NEXT <id>`, `DRAFTS: <ids>`) and `draft_logits.bin`, the head's f32 logits for each draft. Drafts must be llama.cpp's, logits within a tenth of their range (mean within a fiftieth). |
-| `VKLLM_TEST_GREEDY_MIN=<n>` | `qwen35`, `minicpm5`, `vision`, `audio` and `gemma4_e4b` tests: how many of llama.cpp's greedy tokens vkllm's continuation must repeat before it may part (default: all of them). A near-tie between two tokens, such as 0.06 apart in a logit range of 38, can flip with rounding. |
+| `VKLLM_TEST_GREEDY_MIN=<n>` | `qwen35`, `minicpm5`, `inkling`, `vision`, `audio` and `gemma4_e4b` tests: how many of llama.cpp's greedy tokens vkllm's continuation must repeat before it may part (default: all of them). A near-tie between two tokens, such as 0.06 apart in a logit range of 38, can flip with rounding. |
 | `VKLLM_TEST_DEVICES=<i,j>` | `qwen4`, `qwen35`, `vision`, `audio`, `gemma4_e4b` and `qwen35_mtp` tests: the devices to load on (default: every usable one). |
 | `VKLLM_TEST_WINDOW=<n>` | Loading: overrides the sliding-window size of every windowed layer (tests use it to make Gemma 3's and 4's ring caches wrap on short inputs; it changes the model's output, so not for real use). |
 | `VKLLM_GPTOSS_OLD`, `VKLLM_GPTOSS_NEW` | `gptoss_compat` test: the two gpt-oss conversions to compare. |
@@ -458,7 +465,7 @@ Per device, in allocation order:
   tensors are split into chunks of whole experts of at most one
   [allocation block](#allocation-blocks) (64 MiB). Some formats
   are repacked on upload (unaligned blocks unpadded; Q4_K and Q6_K widened with
-  pre-multiplied scales, see [Q4_K and Q6_K layouts](#q4_k-and-q6_k-layouts)).
+  pre-multiplied scales, see [weight layouts](#weight-layouts-q4_k-q6_k-iq4_nl-nvfp4)).
   Layer placement counts the widened sizes. Uploads go straight into mapped memory, or through a 32 MB
   staging buffer. If they don't fit in VRAM they go to host-visible system
   memory (computed on the GPU, slower) with a warning, unless `serve
@@ -472,7 +479,7 @@ Per device, in allocation order:
   sliding-window ones). `slots` is `n_ctx`, except for Gemma 3's and 4's
   sliding-window layers, which keep a ring of `window + n_batch` slots
   (position p in slot p mod slots) when that is smaller; see
-  [ring caches](#ring-kv-caches-gemma-3-and-4). Nemotron-H's Mamba2 blocks
+  [ring caches](#ring-kv-caches-gemma-3-and-4-inkling-2). Nemotron-H's Mamba2 blocks
   have no KV cache but a fixed-size f32 state instead (`(d_conv − 1) ×
   (d_inner + 2 × n_group × d_state)` convolution inputs plus `d_inner ×
   d_state` scan values: 4.3 MB per block for nemotron-3-nano:4b, whatever
@@ -540,7 +547,7 @@ cards, GTX 1070 and 1660 SUPER, driver 581.80), loading 20 GB models
 (gemma4:31b, deepseek-r1:32b) across all four cards then killed a card on the
 first copy into a fresh block, sometimes taking Windows down with it (bugcheck
 0x10E, video memory manager). 256 MiB blocks loaded them cleanly until the
-Q4_K/Q6_K blocks were widened on upload ([layouts](#q4_k-and-q6_k-layouts)),
+Q4_K/Q6_K blocks were widened on upload ([layouts](#weight-layouts-q4_k-q6_k-iq4_nl-nvfp4)),
 which changed the block sizes and brought the failure back for gemma4:31b;
 64 MiB blocks load it cleanly again, at the same speed, so 64 is the default
 now. `VKLLM_BLOCK_MB=<MiB>` sets another size, e.g. `VKLLM_BLOCK_MB=1024`
@@ -604,16 +611,18 @@ of the rest is dropped and the remainder is recomputed at its new positions
 (Ollama's context shift); generation then continues. `num_predict` ends it with
 reason `length`.
 
-## Ring KV caches (Gemma 3 and 4)
+## Ring KV caches (Gemma 3 and 4, Inkling 2)
 
 Gemma 4's sliding-window layers only ever look 1,024 positions back (Gemma 3's
-512 for 270M and 1B, 1,024 from 4B up), so their caches hold
+512 for 270M and 1B, 1,024 from 4B up, Inkling 2's 1,024), so their caches hold
 `min(n_ctx, window + n_batch)` positions as a ring: each batch writes
 its keys before attending, and the extra `n_batch` slots keep every query's
 window intact. For gemma4:31b at 32K context that is about 1.3 GB for the 50
 sliding layers instead of 27 GB. Global layers keep the full context.
 (Gemma 4 E2B and E4B: windows of 512, and their last layers have no cache
-of their own, see [Gemma 4 E2B and E4B](#gemma-4-e2b-and-e4b).)
+of their own, see [Gemma 4 E2B and E4B](#gemma-4-e2b-and-e4b). Inkling 2's
+short convolutions keep their inputs in rings too, 64 positions per layer
+run, which limits rewinding further, see [Inkling 2 Mini](#inkling-2-mini).)
 
 The ring has two consequences:
 
@@ -668,8 +677,8 @@ tag and follow-up requests):
   prompt than the current cache does;
 * snapshots covered by a longer one are dropped; past 4, the least recently
   used goes; each lives in VRAM, else system memory, else isn't kept;
-* models with [ring caches](#ring-kv-caches-gemma-3-and-4) (Gemma 3 and 4)
-  keep no snapshots and reuse a prefix only within the ring's reach; models
+* models with [ring caches](#ring-kv-caches-gemma-3-and-4-inkling-2) (Gemma 3 and 4,
+  Inkling 2) keep no snapshots and reuse a prefix only within the ring's reach; models
   with a [recurrent state](#recurrent-state-nemotron-h-qwen-35-36-and-4) (Nemotron-H, Qwen 3.5, 3.6 and 4) keep no
   snapshots and reuse a prefix only when the prompt continues the whole cache;
 * with [images through a projector](#images-through-a-vision-projector), a
@@ -698,6 +707,15 @@ variants are only used for products with at least 64 workgroups; smaller ones
 run one row. Without GPU timestamps nothing is tuned (one row).
 `VKLLM_GEMV_ROWS` fixes the count instead.
 
+IQ4_NL's 16 non-linear levels are looked up in workgroup memory: every
+matmul kernel first calls its format's `quant_init` (empty for the other
+formats), which fills a 16-float table and waits at a barrier. With the
+levels picked out of a packed constant instead, the expert products of
+inkling-2-mini read IQ4_NL weights at 106 GB/s on a Tesla P40 against
+Q4_0's 204 (same layout, the arithmetic was the limit); with the table, at
+202 GB/s, and generation went from 18.5 to 21.5 tok/s. With 16 entries in
+16 banks, a subgroup's lookups never conflict.
+
 ### Prompt matmuls: large, small and 8-bit
 
 For `n` tokens in a batch:
@@ -705,7 +723,7 @@ For `n` tokens in a batch:
 | condition | kernel |
 |---|---|
 | `n = 1` | matrix-vector (above) |
-| 8-bit path on, `n > small_tokens`, `k % 32 = 0`, format in Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K, Q6_K, MXFP4, Q8_A | `quantize_q8` (activations to int8, one scale pair per 32 values, like llama.cpp's Q8_1) then `mul_mat_q8` (64-row × 128-token tiles, packed int8 dot products) |
+| 8-bit path on, `n > small_tokens`, `k % 32 = 0`, format in Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K, Q6_K, IQ4_NL, MXFP4, NVFP4, Q8_A | `quantize_q8` (activations to int8, one scale pair per 32 values, like llama.cpp's Q8_1) then `mul_mat_q8` (64-row × 128-token tiles, packed int8 dot products) |
 | `n ≤ small_tokens` (default 32, `VKLLM_SMALL_MATMUL`) | `mul_mat_small`, 128×32 tiles (a new chat turn after the cached prefix isn't padded to 128) |
 | otherwise | `mul_mat`, 128×128 tiles with register prefetching |
 
@@ -861,7 +879,7 @@ the vision projector beside the model, see
 
 * five sliding-window layers per global one (layer l is global when
   `(l + 1) % 6 = 0`, or every n-th for a numeric `sliding_window_pattern`, or
-  as listed by a boolean one), with [ring caches](#ring-kv-caches-gemma-3-and-4)
+  as listed by a boolean one), with [ring caches](#ring-kv-caches-gemma-3-and-4-inkling-2)
   on the windowed layers;
 * windowed layers use RoPE base `rope.freq_base_swa` (Ollama's older files:
   `rope.local.freq_base`; default 10,000) and no rope scaling; global layers
@@ -1235,6 +1253,117 @@ supported.)
   layers on one card): 5,090 tokens/s prompt processing (pp512) and 150
   tokens/s generation (tg128); loading takes about 3 s.
 
+### Inkling 2 Mini
+
+Ollama's `inkling-2-mini` (`latest` is `26b-a5b-iq4_NL`) is a GGUF of arch
+`inkling2_loop` (17.6 GB: the experts of layers 0–19 in IQ4_NL, those of
+20–23 and the attention and convolution projections in Q8_0), a vision
+projector (`clip`, projector type `inkling2v`, 0.64 GB BF16, see
+[Inkling 2 images](#inkling-2-images)), a DSpark draft model (`dflash`,
+750 MB BF16, see [speculative decoding with Inkling 2's draft
+model](#speculative-decoding-with-inkling-2s-draft-model)) and the params
+`draft_num_predict` 4. Robit's conversions (`robit/inkling-2-mini:q4-k-m`)
+keep the experts in NVFP4 with a scale per expert; they load too. The code
+is in `engine/src/model/inkling.rs`, after llama.cpp's
+`src/models/inkling2.cpp` and `inkling2-loop.cpp`:
+
+* **Layers**: 24, 2304 wide, 24 query and 8 key/value heads of 128. Layers
+  6–17 (the loop core) run three times in a row, so a token makes 48 layer
+  runs, each with its own KV cache and convolution history. Every pass over
+  the core starts again from the prelude's output; in the later passes each
+  core layer first mixes the previous pass's later block outputs and final
+  stream (four learned queries) into messages for its Q, K, V and FFN
+  inputs, blended in by a low-rank controller (`x − tanh(forget)·x +
+  tanh(gain)·m`, both gates projected from the normed `[x | m]`).
+* **Depth mixing** replaces the plain residual stream: layers come in
+  blocks of 6, the first layer of a block starts a new stream (its
+  attention output replaces the stream, which joins the list of finished
+  block outputs), and every sub-block input, and the final output, is a
+  softmax-weighted mix of the finished block outputs and the current
+  stream, each RMS-normed, weighted by their dot products with a learned
+  query. Between layers (and between devices) a token's state is the
+  current stream plus up to four block outputs.
+* **Attention** has no positional encoding. Queries are scaled per channel
+  and capped to an L2 norm of 22.63 per head, keys capped the same way,
+  values RMS-normed. Each query head also projects 16 relative-position
+  features whose product with a learned table gives a bias per distance (0
+  past 1024), and a sink logit per token and head joins the softmax's
+  denominator; the output is gated by a sigmoid. Five layers of six attend
+  over a 1024-position sliding window ([ring caches](#ring-kv-caches-gemma-3-and-4-inkling-2));
+  the sixth (layers 5, 11, 17, 23) attends over everything, with its own Q,
+  K and V inputs, and from position 8191 on scales queries and relative
+  features by `1 + 0.1·ln((pos + 1) / 8192)`.
+* **Short convolutions** (4 causal taps plus the input, then a fixed
+  rescale) follow the key and value projections (the full-attention layers
+  add per-token taps projected from the input) and both sub-blocks'
+  outputs. Their inputs from earlier positions live in a ring of 64
+  positions per layer run.
+* **Experts**: 8 of 128, picked by sigmoid weight plus a selection bias,
+  renormalised and scaled by 8, with the SITU activation (β 4, linear β 25)
+  on fused gate/up rows. Output softcap 30; the 201,024-row output matrix
+  is cut to the 200,058-token vocabulary.
+* **Placement**: the loop core must sit on one device (a device boundary
+  that would fall inside it moves to its nearer end); with the draft model
+  the whole model must (the draft reads states from inside the core and
+  after the last layer), and goes onto the last device when it fits, see
+  [its draft model](#speculative-decoding-with-inkling-2s-draft-model).
+  On a 24 GB Tesla P40 the model takes 17.1 GB of weights, so one card
+  holds it.
+* **Rewinding**: the sliding-window rings reach back `n_batch` positions and
+  the convolution rings 61 (64 minus 3 taps), so a prompt that diverges
+  from the cache more than 61 tokens before its end is recomputed from
+  position 0, and no snapshots are kept. Chat turns usually diverge where
+  the client drops the earlier turn's reasoning, so each turn re-reads the
+  conversation. Rejected drafts are always within reach.
+* **Prompt** (`engine/src/prompt/inkling2.rs`): a port of Ollama's built-in
+  `inkling2` renderer, which the tag names. Each message is a run of frames
+  `{role}{content kind}{body}<|end_message|>` (`<|message_user|>`,
+  `<|message_system|>`, `<|message_model|>`, `<|message_tool|>{name}`;
+  `<|content_text|>`, `<|content_thinking|>` for an assistant's reasoning,
+  `<|content_image|>`). Tools come first as
+  `<|message_system|>tool_declare<|content_xml|>{specs}<|end_message|>`
+  (compact JSON, sorted keys). Before the first non-system message comes
+  `Thinking effort level: {effort}` as a system frame: `think` false or
+  `none` → 0, `minimal` 0.1, `low` 0.2, `medium` 0.7, true, unset or `high`
+  0.9, `xhigh` and `max` 0.99. An assistant's tool calls follow its text
+  as `<|message_model|>{name}<|content_invoke_tool_json|>{"name":…,"args":{…}}<|end_message|>`,
+  and every assistant message ends with `<|content_model_end_sampling|>`.
+  Differences from Ollama: vkllm's messages carry no tool-call ids, so a
+  tool result without a name stays unnamed (Ollama looks the name up from
+  the call with the result's id), and argument values keep their keys
+  sorted at every level (Ollama sorts the top level only).
+* **Output** (`engine/src/output.rs`, `OutputFormat::Inkling2`): a port of
+  Ollama's `inkling2` parser over the output with special tokens shown:
+  `<|content_thinking|>` bodies are reasoning (dropped when thinking is
+  off), `<|content_invoke_tool_json|>` bodies tool calls (their name must
+  match the frame header's, if it has one), `<|content_tool_error|>`
+  bodies are dropped, and text frames, raw tool text and text outside any
+  frame are the answer. Differences: a call that doesn't parse, or names
+  another tool than its header, is shown as text instead of failing the
+  request.
+* **Tokenizer**: the GPT-4o split regex with the GGUF's `ignore_merges`
+  (pre-tokenizer `inkling2`), no BOS.
+* **Checked** against llama.cpp on the CPU (`engine/tests/inkling.rs`): the
+  tokenizer gives llama.cpp's ids for a 32-token chat prompt and a
+  2,341-token one (past the window); the logits after them have llama.cpp's
+  best token, within a tenth of the logit range for the short prompt (a
+  fifth for the long one: over 2,341 tokens and 48 layer runs of 8-of-128
+  routing, near-ties in the routing flip with any change of rounding;
+  llama.cpp's own logits move by 1.7 of a range of 51 between batches of 64
+  and 512, vkllm's float path lands 2.1 from them and its 8-bit path 8.7),
+  and greedy decoding gives llama.cpp's 32 tokens for both, with the 8-bit
+  and the float prompt matmuls. One batch, batches of 16, single tokens and
+  a rewind within the convolutions' reach agree. The kernels are checked
+  against CPU math (`engine/tests/inkling_kernels.rs`).
+* **Speed** (Tesla P40, `vkllm bench inkling-2-mini --gpu 1,2`, the whole
+  model and its draft on one card): 308 tokens/s prompt processing (pp512)
+  and 20.5 tokens/s generation (tg128); loading takes about 30 s with the
+  file in the page cache (70 s from disk). Each token runs 48 layers' worth
+  of 8-of-128 experts, so generation reads about 1.9 GB of expert weights
+  per token. Before IQ4_NL's levels moved to a table in workgroup memory
+  (see [matrix-vector kernels](#matrix-vector-kernels-and-rows-per-subgroup)),
+  generation ran at 18.5 tokens/s.
+
 ### Llama 3.2 Vision
 
 Architecture `mllama` (llama3.2-vision:11b), following Meta's reference
@@ -1543,6 +1672,46 @@ After llama.cpp's `tools/mtmd/models/llava.cpp` (`PROJECTOR_TYPE_MLP`).
   and the class token (Transformers: all 576 patches).
 * **Speed**: 151 ms per image on a Tesla P40.
 
+#### Inkling 2 images
+
+The projector (`engine/src/inkling_vision.rs`, after llama.cpp's
+`tools/mtmd/models/inkling2v.cpp`) is a 23-layer vision transformer with a
+class token, learned position embeddings and 2-D rotary embeddings, then a
+2×2 merge to the text model's width:
+
+* **Preprocessing**: an image keeps its size unless, with both sides
+  rounded up to multiples of 40 (a 20-pixel patch times the 2×2 merge), it
+  holds more than 1024 merged tokens; then it is resized keeping its aspect
+  ratio (Pillow's bicubic filter) to sides that are multiples of 40 within
+  that. Its sides are then padded to multiples of 40 at the right and
+  bottom, pixels scaled to −1…1 (the padding a raw −1 put through the same
+  scaling, as llama.cpp does), and cut into 20×20 patches. A 500×375 photo
+  becomes 130 tokens, a 2000×1125 one 1008.
+* **Encoder**: the patch embedding (a 20×20 stride-20 convolution without
+  bias) plus the learned 32×32 position embedding resized to the patch
+  grid (bilinear, half-pixel centres); a class row goes first and every
+  row through a LayerNorm. Each layer: LayerNorm, attention over every row
+  (q, k, v with bias, rotary angles from the row's column for the first
+  quarter of each head's pairs and its row for the rest), output projection
+  times the layer scale, residual; LayerNorm, an MLP with exact GELU times
+  its layer scale, residual.
+* **Projector**: the class row is dropped and each 2×2 window's four patch
+  states go side by side through `mm.1`, GELU and `mm.2`. The patches run
+  in merge order from the start (a row's place comes from its position
+  embedding and rotary angles), so the merge needs no shuffle.
+* **Prompt**: an image is its run of embeddings inside the renderer's
+  `<|message_user|><|content_image|>…<|end_message|>` frame, as the model's
+  own template lays it out (with its `<|unused_200054|>` placeholder
+  expanded) and Ollama's runner does.
+* **Checked** with a 2000×1125 photo (`engine/tests/vision.rs`): the
+  embeddings are within 0.7% of llama.cpp's (worst row; the reference made
+  with the projector converted to F32), and the greedy answer about the
+  image matches llama.cpp's for 25 tokens, up to a near-tie 0.03 apart in
+  llama.cpp's own logits (26.49 against 26.46).
+* **Speed** (Tesla P40): the encoder takes 0.11 s for a 500×375 image (130
+  tokens) and 1.27 s for a 2000×1125 one (1008 tokens); with its 1,034-token
+  prompt, the latter's answer starts after 5.6 s.
+
 ### Gemma 4 audio
 
 Gemma 4 E2B and E4B take speech: their projector (`clip.has_audio_encoder`,
@@ -1619,7 +1788,7 @@ the image encoder. vkllm runs it as llama.cpp's `mtmd` does (code in
   tokens; the MP3 (a reading about a 1969 newspaper) the same 24. Not yet: `/v1/audio/transcriptions` and `/v1/audio/translations`
   (Ollama's speech-to-text routes).
 
-### Q4_K and Q6_K layouts
+### Weight layouts (Q4_K, Q6_K, IQ4_NL, NVFP4)
 
 The matrix-vector kernels for the K-quants were limited by their decoding
 arithmetic, not by memory (on a GTX 1070, Q4_K read at 170 GB/s and Q6_K at
@@ -1639,6 +1808,12 @@ step). Measured with the `bandwidth` test: GTX 1070 Q4_K 170 → 193 GB/s, Q6_K
 bytes, so per-weight speed). qwen2.5:7b on the 1660 SUPER generated 41.5
 tok/s instead of 38.0. VRAM for those tensors grows by 11% (Q4_K) and 7%
 (Q6_K).
+
+IQ4_NL is repacked like Q4_0 (block bodies first, then the f16 scales
+packed two per word). NVFP4 (64-element blocks: four unsigned E4M3 scales,
+one per 16 elements, then 32 bytes of e2m1 codes, 36 bytes in all) is
+uploaded unchanged; robit's Inkling 2 conversions add an F32 scale per
+expert (`ffn_*_exps.scale`), applied to each expert's product.
 
 ### Gemma 4 mixture of experts (26B-A4B)
 
@@ -1681,8 +1856,8 @@ in `engine/src/model/draft.rs`, after llama.cpp's `gemma4-assistant.cpp` and
   draft's own tied embedding (no softcap). `h` is the main model's
   final-normed hidden state for the first step and the draft's
   `nextn.post_projection(output_norm(x))` after that.
-* A round drafts `VKLLM_DRAFT` tokens, runs the previous token
-  plus the drafts through the main model in one batch, and samples every row
+* A round drafts some tokens (see [draft length](#draft-length)), runs the
+  previous token plus the drafts through the main model in one batch, and samples every row
   as usual (`Model::verify_rows`, penalties applied on the host by
   `Sampler::penalize_top` to the top `k` + `repeat_last_n` candidates, which
   is exact). Drafts are kept up to the first one that differs from the
@@ -1697,11 +1872,13 @@ in `engine/src/model/draft.rs`, after llama.cpp's `gemma4-assistant.cpp` and
   the batched matmul, a 4-token verify on gemma4:31b took 1.1 s, now 0.36 s;
   one token takes 0.125 s).
 * `run` and `serve` keep room for the draft on the last device when placing
-  layers (`LoadOptions::reserve_last`, from `draft_reserve`).
+  layers (`LoadOptions::draft`: its weights, about 5% for layout and 64 MiB
+  of buffers).
 
-Default: with `VKLLM_DRAFT` unset it drafts 3 tokens at temperature ≤ 0.5
-and is off above that. Measured on gemma4:31b over 4 GTX 10/16-series cards
-(power-capped), 150 tokens:
+Default: with `VKLLM_DRAFT` unset it drafts up to 3 tokens at temperature
+≤ 0.5 and is off above that. Measured with fixed counts on gemma4:31b over
+4 GTX 10/16-series cards (power-capped), 150 tokens, before the
+[draft length](#draft-length) tuner:
 
 | drafts | greedy code | acceptance | prose, temperature 1 | acceptance |
 |---|---|---|---|---|
@@ -1721,6 +1898,130 @@ code) 3 drafts give 42.9 tok/s against 37.4 without (60% accepted; 2 drafts
 41.5, 1 draft 37.1); on a short poem they cost time (64 tokens in 2.2 s
 against 1.7 s). `run -v` prints the acceptance rate, and
 `VKLLM_DRAFT_TIMING=1` prints the time spent drafting and verifying.
+
+### Speculative decoding with Inkling 2's draft model
+
+inkling-2-mini's tag carries a DSpark draft model (llama.cpp's name; the
+GGUF arch is `dflash`, with a Markov head): 3 layers 2304 wide (24 query
+and 8 key/value heads of 128, a 9216-wide SwiGLU MLP), 750 MB of BF16
+weights. `run` and `serve` load it onto the last device
+(`Model::load_draft`, code in `engine/src/model/spark.rs`, after llama.cpp's
+`src/models/dflash.cpp`, `dspark.cpp` and the `draft-dspark` driver in
+`common/speculative.cpp`):
+
+* **Features**: the draft reads four of the main model's states per token
+  (`dflash.target_layers` 5, 23, 41 and 48, counting layer runs as llama.cpp
+  does: the stream going into run 5, in the prelude, and into runs 23 and
+  41, in the second and third passes over the loop core, and the
+  final-normed output). Every batch the main model runs (prompts, images,
+  verify batches, plain steps) is passed on: per draft layer, a learned
+  weighted sum of the four, RMS-normed, is projected to keys (RMS-normed per
+  head, then rotated, NeoX-style with base 10⁶, at the token's position)
+  and values in the draft's own KV cache. The Markov head's own mix of the
+  four (`f_rnn`) is kept for the last 16 positions. So the layers it reads
+  must be on the last device: with the loop core, the whole model. With
+  the draft, and without `--split`, every layer goes to the last device
+  when the model, its cache and the draft fit in 95% of its free memory
+  (the share layers are otherwise dealt by stops at 85%); a 24 GB card
+  holds them at a 32K context (`--gpu 1,2` on two Tesla P40s puts all of it
+  on the second). When they don't fit, or with `--split`, the layers are
+  shared out without room for the draft, which isn't used (`draft model not
+  used: the draft model reads layer 5, which isn't on the last device …`).
+* **A block** drafts up to 7 tokens at once (`dflash.block_size` 8): its
+  first row is the sampled token that the cache doesn't hold yet (the main
+  model's embedding of it, RMS-normed with the draft's `token_embd_norm`),
+  the others learned mask embeddings, at the positions they will take. The
+  three layers (a 1025-position sliding window, full attention, a sliding
+  window) attend over the cache and the whole block without a causal mask,
+  every row with the first row's window, and the final-normed rows go
+  through the main model's output matrix (no softcap).
+* **The Markov head** then picks the drafts in order: from a 256-wide state
+  (zeros at first), the previous token's `markov_w1` row (the block's first
+  token, then each draft), the row's hidden state and the `f_rnn` of the
+  token before the block, a joint projection gives a gate, a candidate and
+  an output; the state becomes `cand + gate·(state − cand)`, and
+  `markov_w2 · tanh(output) + bias`, added to the row's logits and
+  softcapped at 30, picks the draft (argmax). The whole block, the head's
+  token choices included, runs on the GPU in one submission: on a Tesla P40
+  about 6 ms for one draft and 11 ms for four.
+* The main model verifies the first token plus the drafts in one batch as
+  with the other draft models (see [Gemma 4's](#speculative-decoding-with-gemma-4s-draft-model)),
+  so the output has exactly the plain distribution. Keys and values that
+  rejected drafts left in the draft's cache sit at positions the next block
+  overwrites before reading them.
+* `run` and `serve` keep room on the last device for the draft's weights,
+  KV cache (two sliding-window rings and one full-length cache, for the
+  context chosen) and scratch when placing the model (`LoadOptions::draft`).
+* The tag's `draft_num_predict` (4) is the most drafted per round; how many
+  are, the [draft length](#draft-length) tuner picks.
+* **Checked** against llama.cpp's driver on the CPU (`engine/tests/inkling.rs`,
+  rounds of 4 drafts on a chat prompt, while both runs start a round at the
+  same place): 16 of 18 blocks drafted exactly llama.cpp's tokens (the other
+  two part at their second and third drafts), the block rows' logits before the Markov head
+  are within 5% of their range (mean 1.3%), and vkllm accepted 54 of 156
+  drafts where llama.cpp accepted 57. Greedy output with 1, 4 and 7 drafts
+  is the same as without.
+
+On a Tesla P40 the draft barely pays. A step costs 47 ms without drafts
+and 70, 87, 105 and 121 ms with 1 to 4 (each token of the verify batch
+reads its own 8 experts in each of 48 layer runs), and about half of the
+first drafts are accepted, so one draft yields about 1.5 tokens for 1.49×
+the time. Over four prompts of 200 tokens (greedy, and at the model's
+default temperature of 1): the tag's 4 drafts per round run at 16.2–16.6
+tokens/s against 21.1–21.6 without the draft, one draft per round at
+21.5–22.0, and the [draft length](#draft-length) tuner, which settles on 0
+or 1, at 21.2–22.1 (through `serve`, where its measurements carry over
+between requests, 21.1–21.5 against 21.2–21.3 without the draft and
+21.2–21.8 with one). The draft costs about 1 GB of VRAM on the last device.
+
+### Draft length
+
+How many tokens pay to draft depends on the model, the hardware and the
+text: a verify batch costs more per extra token where the weights are read
+once per token (each token of a mixture of experts reads its own experts:
+on a Tesla P40, inkling-2-mini's verify batch of 1 + 4 tokens costs 2.6×
+one token), and acceptance drops with temperature. So unless
+`VKLLM_DRAFT` fixes the count, each round's count is picked
+(`DraftTuner` in `engine/src/generate.rs`) as the one expected to give the
+most tokens per second, up to the most allowed (the request's or the
+model's `draft_num_predict`, else 3 at temperature ≤ 0.5):
+
+* each count's step time (drafting plus verifying) is measured as a moving
+  average, and each draft's chance of being accepted once the ones before
+  it were is counted (with a prior worth two tries at the previous draft's
+  chance, so drafts rarely tried are expected to do about as well as the
+  last one tried);
+* expected tokens per step with `n` drafts are `1 + p₁ + p₁p₂ + …`;
+* it drafts the most until the first draft has been tried 8 times, then
+  uses the best count it has timed, first timing an untimed neighbour of
+  it, and every 32nd step re-times a neighbour;
+* what it measured stays with the loaded model, so the next request starts
+  from it (the acceptance counts at reduced weight, at most 16 tries' worth:
+  the next text may be different, or at another temperature).
+
+`VKLLM_DRAFT_TIMING=1` prints the step times and acceptance counts after
+each response. Measured over four prompts (code, a story, an explanation, a
+script; 200 tokens each) on Tesla P40s (`--gpu 1,2`):
+
+| Model (devices) | Sampling | No drafts | Fixed count | Tuned (up to it) |
+|---|---|---|---|---|
+| gemma4:e4b (one P40) | greedy | 36.9 | 34.7 (3) | 39.9 |
+| gemma4:26b (one P40) | greedy | 36.5 | 42.4 (3) | 43.6 |
+| gemma4:31b (two P40s) | greedy | 8.6 | 11.1 (3) | 11.2 |
+| qwen3.6:35b (two P40s) | greedy | 40.1 | 49.4 (2) | 49.6 |
+| qwen3.6:35b (two P40s) | the tag's (temperature 1) | 40.0 | 49.5 (2) | 49.4 |
+| inkling-2-mini (one P40) | greedy | 21.2 | 16.2 (4), 22.0 (1) | 21.3 |
+| inkling-2-mini (one P40) | default (temperature 1) | 21.4 | 16.5 (4), 21.5 (1) | 21.8 |
+
+Tokens per second, means of two to four runs, interleaved in both orders,
+with `run` (so each prompt starts without measurements); the fixed counts are the defaults
+before the tuner (Gemma 4's 3 and the tags' `draft_num_predict`). Gemma 4
+drafts only at temperature ≤ 0.5 by default. The tuner gains most where the
+text drafts poorly: on gemma4:e4b's story prompt 36.0 tokens/s against
+25.1 with 3 drafts. Where the count it may use is the best one, it is
+within 1% of it; on inkling-2-mini, greedy, it ran 3% under one fixed
+draft, mostly its first steps at 4 drafts on each new prompt (through
+`serve`, 1% under).
 
 ### Multi-token prediction (Nemotron 3.5)
 

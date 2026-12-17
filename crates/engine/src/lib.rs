@@ -11,6 +11,7 @@ pub mod chat;
 pub mod clip_vision;
 pub mod gemma_audio;
 pub mod gemma_vision;
+pub mod inkling_vision;
 pub mod model;
 pub mod output;
 pub mod prompt;

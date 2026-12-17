@@ -45,6 +45,9 @@ const SCAN_WG: usize = 128;
 const SCAN_MAX_STATE: usize = 128;
 /// Widest convolution `ssm_conv` handles.
 const CONV_MAX: usize = 8;
+/// The smallest sum Nemotron-H's expert weights are divided by (llama.cpp
+/// clamps it to the smallest normal f16).
+const SIGMOID_ROUTE_FLOOR: f32 = 6.103515625e-5;
 
 /// A Mamba2 mixer's weights and its recurrent state.
 pub(super) struct Mamba {
@@ -514,7 +517,7 @@ impl Shard {
         let pairs = (n * kx) as u32;
         let crate::arch::Gating::Sigmoid { norm, scale } = hp.gating else { bail!("Nemotron-H experts need sigmoid gating") };
         Self::matmul(rec, k, dummy, q8, sg, &m.router, &act.cur, &ma.router, n, hp.n_expert, None, false)?;
-        let rp = SigmoidRouteParams { n_tok: n as u32, n_expert: hp.n_expert as u32, k: kx as u32, norm: norm as u32, scale };
+        let rp = SigmoidRouteParams { n_tok: n as u32, n_expert: hp.n_expert as u32, k: kx as u32, norm: norm as u32, scale, floor: SIGMOID_ROUTE_FLOOR };
         rec.dispatch(
             &k.moe_route_sigmoid,
             &[ma.router.whole(), m.sel_bias.whole(), ma.ids.whole(), ma.wts.whole()],

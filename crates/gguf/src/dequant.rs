@@ -17,7 +17,7 @@ fn f16_at(b: &[u8], i: usize) -> f32 {
 /// Can [`dequantize`] decode this type?
 pub fn supported(ty: GgmlType) -> bool {
     use GgmlType::*;
-    matches!(ty, F32 | F16 | BF16 | Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q8_0 | Q2_K | Q3_K | Q4_K | Q5_K | Q6_K | MXFP4 | Q8_A)
+    matches!(ty, F32 | F16 | BF16 | Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q8_0 | Q2_K | Q3_K | Q4_K | Q5_K | Q6_K | IQ4_NL | MXFP4 | NVFP4 | Q8_A)
 }
 
 /// Decodes `out.len()` elements from `src` (which must hold exactly that many).
@@ -209,6 +209,16 @@ pub fn dequantize(ty: GgmlType, src: &[u8], out: &mut [f32]) -> Result<()> {
                 }
             }
         }
+        GgmlType::IQ4_NL => {
+            for (y, b) in out.chunks_exact_mut(32).zip(blocks) {
+                let d = f16_at(b, 0);
+                for j in 0..16 {
+                    let q = b[2 + j];
+                    y[j] = IQ4_NL_VALUES[(q & 0xF) as usize] as f32 * d;
+                    y[j + 16] = IQ4_NL_VALUES[(q >> 4) as usize] as f32 * d;
+                }
+            }
+        }
         GgmlType::MXFP4 => {
             const KV: [f32; 16] = [0., 1., 2., 3., 4., 6., 8., 12., 0., -1., -2., -3., -4., -6., -8., -12.];
             for (y, b) in out.chunks_exact_mut(32).zip(blocks) {
@@ -217,6 +227,19 @@ pub fn dequantize(ty: GgmlType, src: &[u8], out: &mut [f32]) -> Result<()> {
                     let q = b[1 + j];
                     y[j] = KV[(q & 0xF) as usize] * d;
                     y[j + 16] = KV[(q >> 4) as usize] * d;
+                }
+            }
+        }
+        GgmlType::NVFP4 => {
+            const KV: [f32; 16] = [0., 1., 2., 3., 4., 6., 8., 12., 0., -1., -2., -3., -4., -6., -8., -12.];
+            for (y, b) in out.chunks_exact_mut(64).zip(blocks) {
+                for s in 0..4 {
+                    let d = ue4m3_half(b[s]);
+                    let (q, y) = (&b[4 + 8 * s..12 + 8 * s], &mut y[16 * s..16 * s + 16]);
+                    for j in 0..8 {
+                        y[j] = KV[(q[j] & 0xF) as usize] * d;
+                        y[j + 8] = KV[(q[j] >> 4) as usize] * d;
+                    }
                 }
             }
         }
@@ -231,6 +254,23 @@ pub fn dequantize(ty: GgmlType, src: &[u8], out: &mut [f32]) -> Result<()> {
         other => bail!("dequantize: {other} is not supported"),
     }
     Ok(())
+}
+
+/// IQ4_NL's 16 non-linear levels (ggml's `kvalues_iq4nl`): a 4-bit code
+/// stands for this value times the block's f16 scale.
+pub const IQ4_NL_VALUES: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
+
+/// ggml's `ggml_ue4m3_to_fp32`: half the value of an unsigned E4M3 byte
+/// (the FP4 table holds doubled values), 0 for the codes 0 and 0x7F (NaN).
+/// The sign bit is ignored, as in ggml.
+#[inline]
+pub fn ue4m3_half(x: u8) -> f32 {
+    if x == 0 || x == 0x7f {
+        return 0.0;
+    }
+    let (e, m) = ((x >> 3) & 0xf, x & 7);
+    let raw = if e == 0 { m as f32 * (2f32).powi(-9) } else { (1.0 + m as f32 / 8.0) * (2f32).powi(e as i32 - 7) };
+    raw * 0.5
 }
 
 /// ggml's GGML_E8M0_TO_FP32_HALF: 2^(e - 128).

@@ -48,6 +48,8 @@ fn bandwidth() {
         (gguf::GgmlType::F32, MemoryKind::Host),
         (gguf::GgmlType::Q8_0, MemoryKind::Device),
         (gguf::GgmlType::Q5_0, MemoryKind::Device),
+        (gguf::GgmlType::Q4_0, MemoryKind::Device),
+        (gguf::GgmlType::IQ4_NL, MemoryKind::Device),
         (gguf::GgmlType::Q4_K, MemoryKind::Device),
     ] {
         let kk = 4096u64;

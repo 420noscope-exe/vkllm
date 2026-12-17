@@ -80,3 +80,29 @@ fn gemma4_template() {
     println!("===== gemma4 (tools, think)\n{tools}");
     assert!(tools.contains("<|tool>declaration:get_weather{") && tools.contains("<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|>"), "{tools}");
 }
+
+/// MiniCPM5's GGUF template (`tests/data/minicpm5.jinja`), which Ollama
+/// prefers to its own plain ChatML template and renders through llama.cpp:
+/// the expected prompts are llama.cpp's (`common_chat_templates_apply`, with
+/// `enable_thinking` unset, false, and with tools).
+#[test]
+fn minicpm5_template() {
+    let jinja = include_str!("data/minicpm5.jinja");
+    let go = "<s>{{ if .System }}<|im_start|>system\n{{ .System }}<|im_end|>\n{{ end }}{{ range .Messages }}<|im_start|>{{ .Role }}\n{{ .Content }}<|im_end|>\n{{ end }}<|im_start|>assistant\n";
+    assert!(engine::prompt::minicpm5_template(jinja));
+    assert!(engine::prompt::prefers_gguf_template(Some(go), Some(jinja), None, None));
+    assert!(!engine::prompt::prefers_gguf_template(Some(go), Some(jinja), None, Some("qwen3")));
+    assert!(!engine::prompt::prefers_gguf_template(Some(go), Some("{{ bos_token }}{% for m in messages %}{{ m.content }}{% endfor %}"), None, None));
+    let f = PromptFormat::new(None, Some(jinja), "<s>", "</s>").unwrap();
+    assert!(f.minicpm5);
+    let msgs = conversation();
+    // llama.cpp's server passes enable_thinking=true unless told otherwise.
+    assert_eq!(f.chat(&msgs[..2], None, None).unwrap(), "<s><|im_start|>system\nYou are helpful.<|im_end|>\n<|im_start|>user\nHi!<|im_end|>\n<|im_start|>assistant\n<think>\n");
+    assert_eq!(f.chat(&msgs[..2], None, Some(&Think::On)).unwrap(), "<s><|im_start|>system\nYou are helpful.<|im_end|>\n<|im_start|>user\nHi!<|im_end|>\n<|im_start|>assistant\n<think>\n");
+    assert_eq!(f.chat(&msgs[..2], None, Some(&Think::Off)).unwrap(), "<s><|im_start|>system\nYou are helpful.<|im_end|>\n<|im_start|>user\nHi!<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
+    assert_eq!(f.chat(&msgs, Some(&tools()), None).unwrap(), "<s><|im_start|>system\nYou are helpful.\n\n# Tools\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather\", \"parameters\": {\"type\": \"object\", \"required\": [\"city\"], \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}}}}}\n</tools>\n\nTool usage guidelines:\n- You may call zero or more functions. If no function calls are needed, just answer normally and do not include any <function ... </function>.\n- When calling a function, return an XML object within <function ... </function> using:\n<function name=\"function-name\"><param name=\"param-name\">param-value</param></function>\n- param-value may be multi-line. If it contains <, & or newline characters, wrap it in a CDATA block: <param name=\"param-name\"><![CDATA[...multi-line value...]]></param><|im_end|>\n<|im_start|>user\nHi!<|im_end|>\n<|im_start|>assistant\nHello! How can I help?<|im_end|>\n<|im_start|>user\nWeather in Paris?<|im_end|>\n<|im_start|>assistant\n<function name=\"get_weather\"><param name=\"city\">Paris</param></function><|im_end|>\n<|im_start|>user\n<tool_response>\n{\"temp\": 21}\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n");
+    // tojson(ensure_ascii=False): non-ASCII text kept, floats as Python writes them.
+    let uni = serde_json::json!([{"type": "function", "function": {"name": "wetter", "description": "Wetter für Zürich — ✓ \"quoted\"",
+        "parameters": {"type": "object", "properties": {"t": {"type": "number", "description": "Temp 1.5e-7"}}}}}]);
+    assert_eq!(f.chat(&[Message::new("user", "Hi")], Some(&uni), None).unwrap(), "<s><|im_start|>system\n# Tools\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"wetter\", \"description\": \"Wetter für Zürich — ✓ \\\"quoted\\\"\", \"parameters\": {\"type\": \"object\", \"properties\": {\"t\": {\"type\": \"number\", \"description\": \"Temp 1.5e-7\"}}}}}\n</tools>\n\nTool usage guidelines:\n- You may call zero or more functions. If no function calls are needed, just answer normally and do not include any <function ... </function>.\n- When calling a function, return an XML object within <function ... </function> using:\n<function name=\"function-name\"><param name=\"param-name\">param-value</param></function>\n- param-value may be multi-line. If it contains <, & or newline characters, wrap it in a CDATA block: <param name=\"param-name\"><![CDATA[...multi-line value...]]></param><|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n");
+}

@@ -1,6 +1,7 @@
 //! Post-processing of generated text: splitting `<think>` reasoning from the
 //! answer, pulling tool calls out of the common formats models use,
-//! gpt-oss's "harmony" channels and Gemma 4's channels and tool calls.
+//! gpt-oss's "harmony" channels, Gemma 4's channels and tool calls, and
+//! MiniCPM5's XML tool calls.
 
 use crate::chat::{ToolCall, ToolCallFunction};
 use serde_json::Value;
@@ -274,6 +275,204 @@ fn xml_function_calls(body: &str) -> Vec<ToolCall> {
         }
     }
     calls
+}
+
+/// MiniCPM5's tool calls, read as llama.cpp's MiniCPM5 chat format does:
+/// text up to the first `<function` is content, then one or more
+/// `<function name="NAME"><param name="ARG">value</param>...</function>`
+/// (whitespace between tags allowed). A value may be wrapped in
+/// `<![CDATA[...]]>` to hold `<`, `&` or `</param>`; its inner text is used.
+/// A parameter whose schema allows a string (llama.cpp's `may_be_string`:
+/// type `string`, a string `const` or `enum` value, or an `anyOf`/`oneOf`
+/// branch that allows one) keeps its text as is, other parameters are read
+/// as JSON (text that isn't JSON stays a string). Where llama.cpp would
+/// reject output with a grammar (unknown tools or parameters, text after
+/// the calls), this keeps what it can: unknown parameters are read as
+/// JSON when they parse, trailing text and anything that doesn't parse as
+/// a call go to the content.
+pub struct MiniCpm5Tools {
+    buf: String,
+    /// A `<function` was seen: everything from there is held back.
+    calls: bool,
+    /// The request's tool definitions (Ollama/OpenAI `{"type": "function", "function": {...}}`).
+    schemas: Vec<Value>,
+}
+
+const MINICPM5_CALL: &str = "<function";
+
+impl MiniCpm5Tools {
+    /// A splitter for a request with these tool definitions.
+    pub fn new(schemas: Vec<Value>) -> Self {
+        MiniCpm5Tools { buf: String::new(), calls: false, schemas }
+    }
+
+    /// Returns content that is safe to emit now.
+    pub fn push(&mut self, s: &str) -> String {
+        self.buf.push_str(s);
+        if self.calls {
+            return String::new();
+        }
+        if let Some(i) = self.buf.find(MINICPM5_CALL) {
+            self.calls = true;
+            let out = self.buf[..i].to_owned();
+            self.buf.drain(..i);
+            return out;
+        }
+        let cut = self.buf.len() - partial_suffix(&self.buf, MINICPM5_CALL);
+        let out = self.buf[..cut].to_owned();
+        self.buf.drain(..cut);
+        out
+    }
+
+    /// Parses the held-back calls. Returns (remaining content, calls).
+    pub fn finish(&mut self) -> (String, Vec<ToolCall>) {
+        let text = std::mem::take(&mut self.buf);
+        if !self.calls {
+            return (text, Vec::new());
+        }
+        let mut calls = Vec::new();
+        let mut rest = text.as_str();
+        while let Some((call, after)) = self.parse_call(rest.trim_start()) {
+            calls.push(call);
+            rest = after;
+        }
+        if calls.is_empty() {
+            return (text, calls);
+        }
+        let rest = rest.trim_start();
+        (rest.to_owned(), calls)
+    }
+
+    /// One `<function ...>...</function>` at the start of `s`, and the text after it.
+    fn parse_call<'a>(&self, s: &'a str) -> Option<(ToolCall, &'a str)> {
+        let s = s.strip_prefix("<function name=\"")?;
+        let q = s.find("\">")?;
+        let name = &s[..q];
+        let mut s = &s[q + 2..];
+        let params = self.parameters(name);
+        let mut args = serde_json::Map::new();
+        loop {
+            s = s.trim_start();
+            if let Some(after) = s.strip_prefix("</function>") {
+                let call = ToolCall { function: ToolCallFunction { name: name.to_owned(), arguments: Value::Object(args) } };
+                return Some((call, after));
+            }
+            s = s.strip_prefix("<param name=\"")?;
+            let q = s.find("\">")?;
+            let key = &s[..q];
+            s = &s[q + 2..];
+            let raw = if let Some(inner) = s.strip_prefix("<![CDATA[") {
+                let end = inner.find("]]></param>")?;
+                s = &inner[end + "]]></param>".len()..];
+                &inner[..end]
+            } else {
+                let end = s.find("</param>")?;
+                let raw = &s[..end];
+                s = &s[end + "</param>".len()..];
+                raw
+            };
+            let schema = params.and_then(|p| p.get(key));
+            let value = match schema {
+                Some(sc) if may_be_string(sc, self.root(name), 0) => Value::String(raw.to_owned()),
+                _ => serde_json::from_str(raw.trim()).unwrap_or_else(|_| Value::String(raw.to_owned())),
+            };
+            args.insert(key.to_owned(), value);
+        }
+    }
+
+    /// The `parameters` schema of tool `name`.
+    fn root(&self, name: &str) -> Option<&Value> {
+        self.schemas
+            .iter()
+            .map(|t| t.get("function").unwrap_or(t))
+            .find(|f| f.get("name").and_then(Value::as_str) == Some(name))
+            .and_then(|f| f.get("parameters"))
+    }
+
+    /// The `properties` of tool `name`'s parameters.
+    fn parameters(&self, name: &str) -> Option<&serde_json::Map<String, Value>> {
+        self.root(name)?.get("properties")?.as_object()
+    }
+}
+
+/// llama.cpp's `may_be_string`: whether a JSON schema admits a string, so
+/// that a MiniCPM5 parameter value is taken as raw text. `root` resolves
+/// local `$ref`s (`#/$defs/...`, `#/definitions/...`).
+fn may_be_string(s: &Value, root: Option<&Value>, depth: usize) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    let Some(o) = s.as_object() else { return false };
+    let any_branch = |v: &Value| v.as_array().is_some_and(|a| a.iter().any(|c| may_be_string(c, root, depth + 1)));
+    if let Some(r) = o.get("$ref").and_then(Value::as_str) {
+        let target = r.strip_prefix("#/").and_then(|path| path.split('/').try_fold(root?, |v, k| v.get(k)));
+        return target.is_some_and(|t| may_be_string(t, root, depth + 1));
+    }
+    if !o.contains_key("properties") {
+        if let Some(alts) = o.get("oneOf").or_else(|| o.get("anyOf")) {
+            return any_branch(alts);
+        }
+    }
+    let ty = o.get("type");
+    if let Some(Value::Array(types)) = ty {
+        return types.iter().any(|t| {
+            let mut alt = o.clone();
+            alt.insert("type".into(), t.clone());
+            may_be_string(&Value::Object(alt), root, depth + 1)
+        });
+    }
+    if let Some(c) = o.get("const") {
+        return c.is_string();
+    }
+    if let Some(e) = o.get("enum") {
+        return e.as_array().is_some_and(|a| a.iter().any(Value::is_string));
+    }
+    let all_of = || {
+        // Every branch must allow a string; one that constrains nothing doesn't count.
+        let mut any = false;
+        for c in o.get("allOf").and_then(Value::as_array).into_iter().flatten() {
+            if schema_is_any(c) {
+                continue;
+            }
+            if !may_be_string(c, root, depth + 1) {
+                return false;
+            }
+            any = true;
+        }
+        any
+    };
+    let has_properties = o.contains_key("properties") || o.get("additionalProperties").is_some_and(|a| a != &Value::Bool(true));
+    match ty.and_then(Value::as_str).unwrap_or("") {
+        "" => {
+            if has_properties {
+                false
+            } else if o.contains_key("allOf") {
+                all_of()
+            } else if o.contains_key("items") || o.contains_key("prefixItems") {
+                false
+            } else {
+                ["pattern", "minLength", "maxLength", "format"].iter().any(|k| o.contains_key(*k))
+            }
+        }
+        "string" => !o.contains_key("allOf") || all_of(),
+        "object" => !has_properties && o.contains_key("allOf") && all_of(),
+        _ => false,
+    }
+}
+
+/// Whether a schema constrains nothing (llama.cpp builds it as "any").
+fn schema_is_any(s: &Value) -> bool {
+    match s {
+        Value::Bool(b) => *b,
+        Value::Object(o) => {
+            const KEYS: &[&str] = &[
+                "$ref", "oneOf", "anyOf", "allOf", "type", "const", "enum", "properties", "items", "prefixItems", "pattern", "minLength",
+                "maxLength", "format",
+            ];
+            !KEYS.iter().any(|k| o.contains_key(*k)) && o.get("additionalProperties").is_none_or(|a| a == &Value::Bool(true))
+        }
+        _ => false,
+    }
 }
 
 /// Parses gpt-oss "harmony" output (generated with special tokens shown):
@@ -557,6 +756,11 @@ pub enum OutputFormat {
     /// except that those tags are control tokens in its vocabulary, so the
     /// generated text must keep control tokens' text.
     Qwen4,
+    /// MiniCPM5 through its own GGUF template (see
+    /// [`PromptFormat::minicpm5`](crate::prompt::PromptFormat::minicpm5)):
+    /// `<think>` blocks and [`MiniCpm5Tools`] calls, whose `<function`
+    /// tag is a control token.
+    MiniCpm5,
 }
 
 impl OutputFormat {
@@ -568,6 +772,12 @@ impl OutputFormat {
             (_, "qwen4") | ("qwen4exp", _) => OutputFormat::Qwen4,
             _ => OutputFormat::Plain,
         }
+    }
+
+    /// The format for a model whose prompts come from `format`: MiniCPM5's
+    /// for its GGUF template, else [`Self::for_model`].
+    pub fn for_prompt(architecture: &str, parser: Option<&str>, format: &crate::prompt::PromptFormat) -> Self {
+        if format.minicpm5 { OutputFormat::MiniCpm5 } else { Self::for_model(architecture, parser) }
     }
 
     /// Whether the parser needs special tokens in the generated text.
@@ -582,6 +792,7 @@ pub struct OutputParser {
     gemma4: Option<Gemma4>,
     think: Option<ThinkSplitter>,
     tools: Option<ToolSplitter>,
+    minicpm5: Option<MiniCpm5Tools>,
 }
 
 impl OutputParser {
@@ -597,16 +808,29 @@ impl OutputParser {
     /// formats split reasoning and tool calls themselves).
     pub fn with_format(format: OutputFormat, think: bool, think_open: bool, tools: bool) -> Self {
         match format {
-            OutputFormat::Harmony => return OutputParser { harmony: Some(Harmony::new()), gemma4: None, think: None, tools: None },
-            OutputFormat::Gemma4 => return OutputParser { harmony: None, gemma4: Some(Gemma4::new()), think: None, tools: None },
-            OutputFormat::Plain | OutputFormat::Qwen4 => {}
+            OutputFormat::Harmony => {
+                return OutputParser { harmony: Some(Harmony::new()), gemma4: None, think: None, tools: None, minicpm5: None };
+            }
+            OutputFormat::Gemma4 => return OutputParser { harmony: None, gemma4: Some(Gemma4::new()), think: None, tools: None, minicpm5: None },
+            OutputFormat::Plain | OutputFormat::Qwen4 | OutputFormat::MiniCpm5 => {}
         }
+        let minicpm5 = format == OutputFormat::MiniCpm5;
         OutputParser {
             harmony: None,
             gemma4: None,
             think: think.then(|| ThinkSplitter::new(think_open)),
-            tools: tools.then(ToolSplitter::new),
+            tools: (tools && !minicpm5).then(ToolSplitter::new),
+            minicpm5: (tools && minicpm5).then(|| MiniCpm5Tools::new(Vec::new())),
         }
+    }
+
+    /// Gives the request's tool definitions (a JSON array) to a parser
+    /// whose format reads arguments by their schemas ([`OutputFormat::MiniCpm5`]).
+    pub fn with_tool_schemas(mut self, tools: Option<&Value>) -> Self {
+        if let (Some(m), Some(Value::Array(t))) = (&mut self.minicpm5, tools) {
+            m.schemas = t.clone();
+        }
+        self
     }
 
     /// Returns (thinking, content).
@@ -621,9 +845,10 @@ impl OutputParser {
             Some(t) => t.push(s),
             None => (String::new(), s.to_owned()),
         };
-        let content = match &mut self.tools {
-            Some(t) => t.push(&content),
-            None => content,
+        let content = match (&mut self.tools, &mut self.minicpm5) {
+            (Some(t), _) => t.push(&content),
+            (_, Some(m)) => m.push(&content),
+            _ => content,
         };
         (thinking, content)
     }
@@ -644,6 +869,12 @@ impl OutputParser {
         if let Some(t) = &mut self.tools {
             let mut c = t.push(&content);
             let (rest, found) = t.finish();
+            c.push_str(&rest);
+            content = c;
+            calls = found;
+        } else if let Some(m) = &mut self.minicpm5 {
+            let mut c = m.push(&content);
+            let (rest, found) = m.finish();
             c.push_str(&rest);
             content = c;
             calls = found;
@@ -795,5 +1026,116 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].function.name, "get_weather");
         assert_eq!(calls[0].function.arguments["city"], "Oslo");
+    }
+
+    /// Runs `text` through a parser in 3-byte pieces; returns (thinking, content, calls).
+    fn parse_stream(mut p: OutputParser, text: &str) -> (String, String, Vec<ToolCall>) {
+        let (mut th, mut co) = (String::new(), String::new());
+        let mut i = 0;
+        while i < text.len() {
+            let mut j = (i + 3).min(text.len());
+            while !text.is_char_boundary(j) {
+                j += 1;
+            }
+            let (a, b) = p.push(&text[i..j]);
+            th.push_str(&a);
+            co.push_str(&b);
+            i = j;
+        }
+        let (a, b, calls) = p.finish();
+        th.push_str(&a);
+        co.push_str(&b);
+        (th, co, calls)
+    }
+
+    /// MiniCPM5 outputs parsed as llama.cpp's MiniCPM5 format does (the
+    /// expected values are its `common_chat_parse` results; the prompt
+    /// ended with `<think>\n`).
+    #[test]
+    fn minicpm5_tool_calls() {
+        let tools = serde_json::json!([
+            {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "required": ["city"], "properties": {
+                "city": {"type": "string"}, "days": {"type": "integer"}, "zip": {"type": "string"}, "opts": {"type": "object"}, "flag": {"type": "boolean"}}}}},
+            {"type": "function", "function": {"name": "note", "parameters": {"type": "object", "properties": {"text": {"type": "string"}}}}}
+        ]);
+        let parser = |tools_on: bool| {
+            OutputParser::with_format(OutputFormat::MiniCpm5, true, true, tools_on).with_tool_schemas(tools_on.then_some(&tools))
+        };
+        let args = |c: &ToolCall| (c.function.name.clone(), c.function.arguments.clone());
+        use serde_json::json;
+
+        let (th, co, calls) = parse_stream(parser(true), "The user wants weather.\n</think>\n\n<function name=\"get_weather\"><param name=\"city\">Oslo</param><param name=\"days\">3</param></function>");
+        assert_eq!((th.as_str(), co.as_str()), ("The user wants weather.\n", ""));
+        assert_eq!(calls.iter().map(args).collect::<Vec<_>>(), [("get_weather".into(), json!({"city": "Oslo", "days": 3}))]);
+
+        let text = "Thinking here.\n</think>\n\nLet me check.\n<function name=\"get_weather\"><param name=\"city\">New York</param><param name=\"zip\">10001</param><param name=\"opts\">{\"units\": \"metric\"}</param><param name=\"flag\">true</param></function>\n<function name=\"note\"><param name=\"text\"><![CDATA[a < b & c\nline2 </param>]]></param></function>";
+        let (th, co, calls) = parse_stream(parser(true), text);
+        assert_eq!((th.as_str(), co.as_str()), ("Thinking here.\n", "Let me check.\n"));
+        assert_eq!(
+            calls.iter().map(args).collect::<Vec<_>>(),
+            [
+                ("get_weather".into(), json!({"city": "New York", "zip": "10001", "opts": {"units": "metric"}, "flag": true})),
+                ("note".into(), json!({"text": "a < b & c\nline2 </param>"}))
+            ]
+        );
+
+        // String values are kept as written, newlines included.
+        let (_, co, calls) = parse_stream(parser(true), "Hmm.\n</think>\n\n<function name=\"get_weather\"><param name=\"city\">\nOslo\n</param></function>");
+        assert_eq!(co, "");
+        assert_eq!(calls[0].function.arguments, json!({"city": "\nOslo\n"}));
+
+        // Without tools in the request, `<function` is plain content.
+        let (th, co, calls) = parse_stream(parser(false), "Short.\n</think>\n\nParis");
+        assert_eq!((th.as_str(), co.as_str(), calls.len()), ("Short.\n", "Paris", 0));
+        let (_, co, calls) = parse_stream(parser(false), "x</think><function name=\"note\"></function>");
+        assert_eq!((co.as_str(), calls.len()), ("<function name=\"note\"></function>", 0));
+
+        // A call that doesn't parse stays content; text after the calls is content.
+        let (_, co, calls) = parse_stream(parser(true), "x</think>Hi <function name=\"note\"><param name=\"text\">y");
+        assert_eq!((co.as_str(), calls.len()), ("Hi <function name=\"note\"><param name=\"text\">y", 0));
+        let (_, co, calls) = parse_stream(parser(true), "x</think><function name=\"note\"><param name=\"text\">y</param></function>\nDone.");
+        assert_eq!((co.as_str(), calls.len()), ("Done.", 1));
+    }
+
+    /// Which schemas keep a MiniCPM5 parameter's text (llama.cpp's `may_be_string`).
+    #[test]
+    fn minicpm5_string_schemas() {
+        use serde_json::json;
+        let root = json!({"$defs": {"s": {"type": "string"}, "n": {"type": "integer"}}});
+        let yes = [
+            json!({"type": "string"}),
+            json!({"type": ["integer", "string"]}),
+            json!({"anyOf": [{"type": "null"}, {"type": "string"}]}),
+            json!({"oneOf": [{"type": "integer"}, {"enum": [1, "a"]}]}),
+            json!({"const": "x"}),
+            json!({"enum": ["a", "b"]}),
+            json!({"$ref": "#/$defs/s"}),
+            json!({"maxLength": 3}),
+            json!({"allOf": [{}, {"type": "string"}]}),
+        ];
+        let no = [
+            json!({}),
+            json!({"type": "integer"}),
+            json!({"type": ["integer", "null"]}),
+            json!({"type": "object"}),
+            json!({"type": "array", "items": {"type": "string"}}),
+            json!({"enum": [1, 2]}),
+            json!({"const": 3}),
+            json!({"$ref": "#/$defs/n"}),
+            json!({"$ref": "#/$defs/missing"}),
+            json!({"allOf": [{}, {}]}),
+        ];
+        for s in &yes {
+            assert!(may_be_string(s, Some(&root), 0), "{s}");
+        }
+        for s in &no {
+            assert!(!may_be_string(s, Some(&root), 0), "{s}");
+        }
+        let f = crate::prompt::PromptFormat::new(None, Some("{{ bos_token }}Tool usage guidelines: <function name=\"x\"><param name=\"y\">"), "", "")
+            .unwrap();
+        assert_eq!(OutputFormat::for_prompt("llama", None, &f), OutputFormat::MiniCpm5);
+        assert!(OutputFormat::MiniCpm5.needs_special());
+        let plain = crate::prompt::PromptFormat::new(None, Some("{{ bos_token }}"), "", "").unwrap();
+        assert_eq!(OutputFormat::for_prompt("llama", None, &plain), OutputFormat::Plain);
     }
 }

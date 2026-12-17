@@ -98,10 +98,20 @@ pub struct Manager {
 /// What a model can do, from its templates and vocabulary (Ollama's
 /// `capabilities`), plus what its Ollama output parser handles (`parser`:
 /// `nemotron-3-nano`, `nemotron-3.5-nano`, `qwen3.5` and `qwen4` read reasoning and tool calls).
-pub fn capabilities(jinja: Option<&str>, go: Option<&str>, tok: Option<&engine::tokenizer::Tokenizer>, parser: Option<&str>) -> Vec<&'static str> {
+/// `renderer` is the config's renderer, which with `parser` decides whether
+/// the GGUF's template replaces Ollama's ([`engine::prompt::prefers_gguf_template`]).
+pub fn capabilities(
+    jinja: Option<&str>,
+    go: Option<&str>,
+    tok: Option<&engine::tokenizer::Tokenizer>,
+    renderer: Option<&str>,
+    parser: Option<&str>,
+) -> Vec<&'static str> {
     // Like Ollama: the template in use decides (Ollama's, else the GGUF's).
     // A bare `{{ .Prompt }}` (Gemma 4's tags, which Ollama renders in code)
     // leaves it to the GGUF's, as `PromptFormat::for_model` does.
+    let gguf_preferred = engine::prompt::prefers_gguf_template(go, jinja, renderer, parser);
+    let go = go.filter(|_| !gguf_preferred);
     let t = go.filter(|g| !g.trim().is_empty() && g.trim() != "{{ .Prompt }}").or(jinja).unwrap_or("");
     let mut caps = vec!["completion"];
     let parsed = matches!(parser, Some("nemotron-3-nano" | "nemotron-3.5-nano" | "qwen3.5" | "qwen4"));
@@ -111,10 +121,11 @@ pub fn capabilities(jinja: Option<&str>, go: Option<&str>, tok: Option<&engine::
     if t.contains("<think>") || t.contains("enable_thinking") || t.contains(".Thinking") || t.contains("reasoning_content") || parsed {
         caps.push("thinking");
     }
-    // Ollama reports insert when the prompt template handles a suffix.
+    // Ollama reports insert when the prompt template handles a suffix (not
+    // through llama.cpp's server, which it uses for a preferred GGUF template).
     let insert = match go {
         Some(g) => g.contains(".Suffix"),
-        None => tok.is_some_and(|t| fim_tokens(t).is_some()),
+        None => !gguf_preferred && tok.is_some_and(|t| fim_tokens(t).is_some()),
     };
     if insert {
         caps.push("insert");
@@ -234,14 +245,16 @@ impl Manager {
     fn describe(&self, name: ModelName, local: LocalModel, model: Model) -> Result<Loaded, ApiError> {
         let go_template = local.template(&self.store)?;
         let config = local.config(&self.store);
-        let format = PromptFormat::for_model(&model, go_template.as_deref(), config.renderer.as_deref()).map_err(|e| ApiError::internal(format!("{e:#}")))?;
+        let format = PromptFormat::for_model(&model, go_template.as_deref(), config.renderer.as_deref(), config.parser.as_deref())
+            .map_err(|e| ApiError::internal(format!("{e:#}")))?;
         let parser = config.parser;
-        let output = engine::output::OutputFormat::for_model(&model.info.architecture, parser.as_deref());
+        let output = engine::output::OutputFormat::for_prompt(&model.info.architecture, parser.as_deref(), &format);
         let mut defaults = GenerateParams::default();
         if let Some(p) = local.params(&self.store)? {
             apply_options(&mut defaults, &Value::Object(p));
         }
-        let mut caps = capabilities(model.info.chat_template.as_deref(), go_template.as_deref(), Some(&model.tokenizer), parser.as_deref());
+        let mut caps =
+            capabilities(model.info.chat_template.as_deref(), go_template.as_deref(), Some(&model.tokenizer), config.renderer.as_deref(), parser.as_deref());
         for c in format.renderer_capabilities() {
             if !caps.contains(c) {
                 caps.push(c);

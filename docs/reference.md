@@ -27,6 +27,7 @@ overview; this page is the complete list. Facts here are taken from the source
   * [Nemotron-H (Mamba2 hybrid)](#nemotron-h-mamba2-hybrid)
   * [Qwen 3.5 and 3.6 (Gated DeltaNet hybrid)](#qwen-35-and-36-gated-deltanet-hybrid)
   * [Qwen 4 (hyper-connections, Gated DeltaNet, QSA, Engram)](#qwen-4-hyper-connections-gated-deltanet-qsa-engram)
+  * [MiniCPM5](#minicpm5)
   * [Llama 3.2 Vision](#llama-32-vision)
   * [Images through a vision projector](#images-through-a-vision-projector)
   * [Q4_K and Q6_K layouts](#q4_k-and-q6_k-layouts)
@@ -304,6 +305,8 @@ Build, UI and tests:
 | `VKLLM_TEST_QWEN4_REF=<dir>` | `qwen4` test: a folder with `ids.txt` (comma-separated token ids) and `logits.bin` (llama.cpp's f32 logits after them), optionally `ids_long.txt` / `logits_long.bin` for a prompt past 2048 tokens (QSA's block selection), `prompt.txt` / `prompt_long.txt`, the text behind the ids, to check the tokenizer too, and `greedy.txt` / `greedy_long.txt`, llama.cpp's greedy continuation (comma-separated ids), which vkllm's must equal. Logits must have the same best token, every one within a fifth of the logit range and the mean difference within a twenty-fifth: this model amplifies rounding, and vkllm's own 8-bit and float runs differ by about as much. |
 | `VKLLM_TEST_QWEN35=<file.gguf>` | `qwen35` test: a Qwen 3.5 or 3.6 (`qwen35` or `qwen35moe`) GGUF, whole, loaded twice like `VKLLM_TEST_QWEN4`'s: with the float matmuls one batch, batches of 16 and single tokens must agree, and with `VKLLM_TEST_QWEN35_REF` both runs must match llama.cpp. |
 | `VKLLM_TEST_QWEN35_REF=<dir>` | `qwen35` test: a reference folder laid out like `VKLLM_TEST_QWEN4_REF`'s (`ids.txt`, `logits.bin`, optionally `prompt.txt`, `greedy.txt` and the `_long` variants for a second, longer prompt). Logits must have the same best token, every one within a tenth of the logit range and the mean difference within a fiftieth. |
+| `VKLLM_TEST_MINICPM5=<file.gguf>` | `minicpm5` tests: MiniCPM5's GGUF, whole; with `VKLLM_TEST_MINICPM5_REF`, its tokenizer (no GPU) and, loaded with the 8-bit and the float prompt matmuls, its logits and greedy continuations against llama.cpp, and one batch, batches of 16 and single tokens against each other. |
+| `VKLLM_TEST_MINICPM5_REF=<dir>` | `minicpm5` tests: a reference folder like `VKLLM_TEST_QWEN35_REF`'s, all files required (`prompt.txt`, `ids.txt`, `logits.bin`, `greedy.txt` and their `_long` variants). Logits must have the same best token, every one within a tenth of the logit range and the mean difference within a fiftieth. |
 | `VKLLM_TEST_VISION_PROJECTOR=<file.gguf>` | `vision` test: a [vision projector](#images-through-a-vision-projector) (Qwen, Gemma 3 or 4, LLaVA) whose image embeddings are checked against `VKLLM_TEST_VISION_REF`. |
 | `VKLLM_TEST_VISION=<file.gguf>` | `vision` test: the text model that goes with `VKLLM_TEST_VISION_PROJECTOR`: its logits and greedy continuation after a prompt holding the image, in one batch and in small ones (for Gemma, one batch for the image), and, if the model has a multi-token prediction head, that drafting leaves that continuation as it is. |
 | `VKLLM_TEST_VISION_REF=<dir>` | `vision` test: llama.cpp's results for one image: `image.png`, `embd.bin` (its f32 embeddings), `prompt.txt` (a rendered prompt with `[img-0]`), `ids.txt` (the ids it evaluated, 4294967295 per image embedding), `logits.bin` and `greedy.txt`; optionally encoder states to compare layer by layer: before the first layer (`inp_pos_emb.bin` for Qwen, `pos_embed.bin` for Gemma 3, `pos_embd.bin` for Gemma 4, `pre_ln.bin` for LLaVA) and `layer_out-N.bin`. Embeddings must be within 5% (worst row) and 1% (mean), logits as for `VKLLM_TEST_QWEN35_REF` (Qwen 4: as in its `qwen4` test) once a shift common to all logits is taken out. |
@@ -318,7 +321,7 @@ Build, UI and tests:
 | `VKLLM_TEST_AUDIO_REF=<dir>` | `audio` test: llama.cpp's results for one sound file: `media0.<ext>`, `pcm0.bin` (its decoded f32 samples at 16 kHz, which vkllm's decoding must give to within 1e-5 of full scale, MP3 1e-4), `embd<j>.bin` (its f32 embeddings of each 30-second segment: within 1% on average, at most one row in a hundred over 5%), `prompt.txt` (a rendered prompt with `[img-0]` where the audio goes), `ids.txt`, `logits.bin` and `greedy.txt` (logits as for `VKLLM_TEST_VISION_REF`). |
 | `VKLLM_TEST_QWEN35_MTP=<file.gguf>` | `qwen35_mtp` test: a Qwen 3.6 GGUF with a multi-token prediction block (qwen3.6:27b or 35b), whole: with `VKLLM_TEST_QWEN35_MTP_REF`, the trunk's pick and the head's three drafts and their logits against llama.cpp (prompts in batches of 16 and of 512); greedy output with 1, 2 and 4 drafts against plain; and drafts with one wrong token at every place, after which the recurrent states and the head's cache must match a fresh run's. |
 | `VKLLM_TEST_QWEN35_MTP_REF=<dir>` | `qwen35_mtp` test: `ref.log` from llama.cpp's head run as its `draft-mtp` driver does (lines `IDS n: <ids>`, `NEXT <id>`, `DRAFTS: <ids>`) and `draft_logits.bin`, the head's f32 logits for each draft. Drafts must be llama.cpp's, logits within a tenth of their range (mean within a fiftieth). |
-| `VKLLM_TEST_GREEDY_MIN=<n>` | `qwen35`, `vision`, `audio` and `gemma4_e4b` tests: how many of llama.cpp's greedy tokens vkllm's continuation must repeat before it may part (default: all of them). A near-tie between two tokens, such as 0.06 apart in a logit range of 38, can flip with rounding. |
+| `VKLLM_TEST_GREEDY_MIN=<n>` | `qwen35`, `minicpm5`, `vision`, `audio` and `gemma4_e4b` tests: how many of llama.cpp's greedy tokens vkllm's continuation must repeat before it may part (default: all of them). A near-tie between two tokens, such as 0.06 apart in a logit range of 38, can flip with rounding. |
 | `VKLLM_TEST_DEVICES=<i,j>` | `qwen4`, `qwen35`, `vision`, `audio`, `gemma4_e4b` and `qwen35_mtp` tests: the devices to load on (default: every usable one). |
 | `VKLLM_TEST_WINDOW=<n>` | Loading: overrides the sliding-window size of every windowed layer (tests use it to make Gemma 3's and 4's ring caches wrap on short inputs; it changes the model's output, so not for real use). |
 | `VKLLM_GPTOSS_OLD`, `VKLLM_GPTOSS_NEW` | `gptoss_compat` test: the two gpt-oss conversions to compare. |
@@ -1157,6 +1160,80 @@ prediction block (`blk.{n_layer}`) is left on disk.
   tokens/s generation (tg128); loading takes about 45 s.
 * See [recurrent state](#recurrent-state-nemotron-h-qwen-35-36-and-4) for what the
   recurrent layers mean for prompt caching.
+
+### MiniCPM5
+
+Ollama's openbmb/minicpm5 is MiniCPM5 1B (Q4_K_M, 688 MB), a plain `llama`
+model: 24 layers, 16 query and 2 key/value heads 128 wide (wider than
+`n_embd / n_head` = 96, from `attention.key_length`), RoPE base 5,000,000,
+a 130,560-token `llama-bpe` vocabulary and an untied output matrix. It
+ships no vision projector, audio encoder or draft head. (The 15B-A2.5B
+mixture of experts, `minicpm5_moe` with its DSpark draft model, is not
+supported.)
+
+* **Prompt** (`engine/src/prompt.rs`): Ollama's template for it is ChatML
+  without tools or thinking, but Ollama prefers a GGUF chat template that
+  can do more than its own template (`shouldPreferChatTemplate`: more of
+  tools, thinking and insert, by the same text checks; vkllm doesn't read
+  Ollama's `OLLAMA_GO_TEMPLATE`, which overrides the choice) when the
+  model's config names no renderer or parser, and
+  then runs the model through llama.cpp's server, which renders the
+  template and parses the output with a format it picks for the template.
+  vkllm does the same where it has that parser: for MiniCPM5's template,
+  recognised as llama.cpp does (the text `Tool usage guidelines:` with
+  `<function name="` and `<param name="`; `prefers_gguf_template`). Other
+  models Ollama switches this way (deepseek-r1:14b and 32b,
+  llama3.2-vision:11b) keep their Ollama template in vkllm.
+* **Thinking**: llama.cpp's server passes `enable_thinking` (true unless
+  the request says otherwise) and Ollama asks thinking models to think
+  when `think` is absent, so without `think` the prompt ends
+  `<|im_start|>assistant\n<think>\n`; `think: false` ends it with an empty
+  block, `<think>\n\n</think>\n\n`. Effort levels count as `true`.
+* **Tools**: the template writes each tool with
+  `tojson(ensure_ascii=False)`. vkllm's `tojson` (`engine/src/chat.rs`)
+  writes what Python's `json.dumps` writes, as llama.cpp's template engine
+  does: `", "` and `": "` separators, floats as Python prints them, and
+  the arguments `ensure_ascii` (non-ASCII as `\uXXXX`; off unless given,
+  as in `transformers` and llama.cpp),
+  `indent`, `separators` and `sort_keys`, by position or name. Tools reach
+  templates with their keys in the order of Ollama's `api.Tool` (`type`,
+  `function` with `name`, `description`, `parameters`: `type`, `$defs`,
+  `items`, `required`, `properties`; each property `anyOf`, `type`,
+  `items`, `description`, `enum`, `properties`, `required`, then any other
+  keys sorted). One difference remains: the properties themselves come in
+  alphabetical order, where Ollama keeps the client's order. Tool results
+  are sent back as `<|im_start|>user\n<tool_response>…</tool_response>`
+  turns, assistant calls as the XML below.
+* **Output** (`engine/src/output.rs`, `OutputFormat::MiniCpm5`): `<function`
+  is a control token, so text is generated with special tokens visible.
+  `<think>…</think>` is reasoning (keeping its last newline, as llama.cpp
+  does). With tools in the request, text before the first `<function` is
+  content, then come calls `<function name="NAME"><param
+  name="ARG">value</param>…</function>`, one or more; a value in
+  `<![CDATA[…]]>` may hold `<`, `&` or `</param>`. A parameter whose schema
+  allows a string (llama.cpp's `may_be_string`: type `string`, a string
+  `const` or `enum` value, an `anyOf`/`oneOf` branch or `$ref` that allows
+  one) keeps its text as written, newlines included; any other is read as
+  JSON. llama.cpp constrains the output with a grammar from `<function` on
+  (only the request's tools and parameters, nothing after the calls);
+  vkllm doesn't, and keeps what parses: an unknown parameter is JSON if it
+  parses and text otherwise, text after the calls and a call that doesn't
+  parse are content. Without tools, `<function…` is content.
+* `/api/show` reports `completion`, `tools` and `thinking`, as Ollama does
+  for it (no `insert`: that would need Ollama's template).
+* **Checked** against llama.cpp (`engine/tests/minicpm5.rs`): the rendered
+  prompts (thinking unset, on and off, tools with a tool round trip,
+  non-ASCII tool descriptions) and parsed outputs (reasoning, content,
+  string and JSON parameters, CDATA, two calls) equal llama.cpp's, and
+  the tokenizer gives llama.cpp's ids for a 2,869-token prompt (a README
+  excerpt, Chinese text, numbers, code and runs of spaces). On the GPU the
+  logits after that prompt and after a 21-token one have llama.cpp's best
+  token and differ from its CPU run by at most 3.2% of the logit range (0.4%
+  on average), and greedy decoding gives llama.cpp's 32 tokens for both,
+  with the 8-bit and the float prompt matmuls; no near-ties came up.
+* **Speed** (Tesla P40, `vkllm bench openbmb/minicpm5 --gpu 1,2`, all 24
+  layers on one card): 5,090 tokens/s prompt processing (pp512) and 150
+  tokens/s generation (tg128); loading takes about 3 s.
 
 ### Llama 3.2 Vision
 

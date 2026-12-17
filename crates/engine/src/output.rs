@@ -699,6 +699,187 @@ impl Default for Gemma4 {
     }
 }
 
+/// Inkling 2's frame markers (see [`Inkling2`]).
+const INK_MODEL: &str = "<|message_model|>";
+const INK_TEXT: &str = "<|content_text|>";
+const INK_THOUGHT: &str = "<|content_thinking|>";
+const INK_TOOL: &str = "<|content_invoke_tool_json|>";
+const INK_TOOL_TEXT: &str = "<|content_invoke_tool_text|>";
+const INK_TOOL_ERROR: &str = "<|content_tool_error|>";
+const INK_END: &str = "<|end_message|>";
+const INK_END_SAMPLE: &str = "<|content_model_end_sampling|>";
+const INK_MARKERS: [&str; 8] = [INK_MODEL, INK_TEXT, INK_THOUGHT, INK_TOOL, INK_TOOL_TEXT, INK_TOOL_ERROR, INK_END, INK_END_SAMPLE];
+
+/// Where an [`Inkling2`] parser is: before any frame, in text outside the
+/// frames, or after a marker (the frame it opened, or the end of one).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum InkMode {
+    Start,
+    Unframed,
+    After(&'static str),
+}
+
+/// Parses Inkling 2 output (generated with special tokens shown), as
+/// Ollama's `inkling2` parser does (`model/parsers/inkling2.go`, MIT
+/// licence): frames `<|message_model|>{name}{kind}{body}<|end_message|>`,
+/// where `<|content_thinking|>` bodies are reasoning (dropped when thinking
+/// is off), `<|content_invoke_tool_json|>` bodies tool calls
+/// (`{"name":…,"args":{…}}`, the name matching the header's if it has one),
+/// `<|content_tool_error|>` bodies dropped, and everything else (text
+/// frames, raw tool text, text outside any frame) the answer.
+///
+/// Differences from Ollama: a tool call that doesn't parse, or names
+/// another tool than its header, is shown as text instead of failing the
+/// request, and integers past 2^53 in arguments keep their digits only as
+/// far as JSON numbers do.
+pub struct Inkling2 {
+    buf: String,
+    mode: InkMode,
+    name: String,
+    suppress_thinking: bool,
+    calls: Vec<ToolCall>,
+}
+
+impl Inkling2 {
+    /// A parser at the start of the output; `think` false drops reasoning.
+    pub fn new(think: bool) -> Self {
+        Inkling2 { buf: String::new(), mode: InkMode::Start, name: String::new(), suppress_thinking: !think, calls: Vec::new() }
+    }
+
+    /// Returns (thinking, content) ready to show.
+    pub fn push(&mut self, s: &str) -> (String, String) {
+        self.buf.push_str(s);
+        let (mut thinking, mut content) = (String::new(), String::new());
+        self.run(false, &mut thinking, &mut content);
+        (thinking, content)
+    }
+
+    /// Flushes held-back text as (thinking, content) and returns the tool calls.
+    pub fn finish(&mut self) -> (String, String, Vec<ToolCall>) {
+        let (mut thinking, mut content) = (String::new(), String::new());
+        self.run(true, &mut thinking, &mut content);
+        (thinking, content, std::mem::take(&mut self.calls))
+    }
+
+    fn run(&mut self, done: bool, thinking: &mut String, content: &mut String) {
+        while !self.buf.is_empty() {
+            let at_boundary = matches!(self.mode, InkMode::Start | InkMode::After(INK_END) | InkMode::After(INK_END_SAMPLE));
+            let in_tool = self.mode == InkMode::After(INK_TOOL);
+            let in_header = self.mode == InkMode::After(INK_MODEL);
+            let mut markers: &[&'static str] = &INK_MARKERS;
+            let mut search_from = 0;
+            if in_tool {
+                // Control-token spellings may appear inside the call's JSON
+                // strings: look for the frame's end after the object only.
+                markers = &[INK_END, INK_END_SAMPLE];
+                match json_end(&self.buf) {
+                    Some(i) => search_from = i + 1,
+                    None if !done => break,
+                    None => {
+                        // Out of tokens inside a call: nothing to show.
+                        let t = self.buf.trim_start();
+                        if t.is_empty() || t.starts_with('{') {
+                            self.buf.clear();
+                            break;
+                        }
+                    }
+                }
+            }
+            let (mut marker, mut index, mut keep) = ("", self.buf.len(), 0);
+            for &m in markers {
+                // A raw tool-text or error opener starts a frame by itself or
+                // follows a header; elsewhere its spelling is text.
+                if (m == INK_TOOL_TEXT || m == INK_TOOL_ERROR) && !in_header && (!at_boundary || !(self.buf.starts_with(m) || m.starts_with(self.buf.as_str()))) {
+                    continue;
+                }
+                if let Some(i) = self.buf[search_from..].find(m)
+                    && search_from + i < index
+                {
+                    (marker, index) = (m, search_from + i);
+                }
+                keep = keep.max(partial_suffix(&self.buf, m));
+            }
+            if marker.is_empty() && !done {
+                if in_tool || in_header {
+                    break;
+                }
+                index -= keep;
+            }
+            let body: String = self.buf[..index].to_owned();
+            self.buf.drain(..index + marker.len());
+            match self.mode {
+                InkMode::After(INK_MODEL) => self.name = body.clone(),
+                InkMode::After(INK_THOUGHT) => {
+                    if !self.suppress_thinking {
+                        thinking.push_str(&body);
+                    }
+                }
+                InkMode::After(INK_TOOL_ERROR) => {}
+                InkMode::After(INK_TOOL) => match self.tool_call(&body) {
+                    Some(c) => self.calls.push(c),
+                    None => content.push_str(&body),
+                },
+                _ => content.push_str(&body),
+            }
+            if marker.is_empty() {
+                if at_boundary && !body.is_empty() {
+                    self.mode = InkMode::Unframed;
+                }
+                break;
+            }
+            if marker != INK_TOOL {
+                self.name.clear();
+            }
+            self.mode = InkMode::After(marker);
+        }
+    }
+
+    /// A `{"name":…,"args":{…}}` invocation, if it is one (and names the
+    /// header's tool, if the header names one).
+    fn tool_call(&self, body: &str) -> Option<ToolCall> {
+        let v: Value = serde_json::from_str(body.trim()).ok()?;
+        let name = v.get("name")?.as_str()?;
+        if !self.name.is_empty() && self.name != name {
+            return None;
+        }
+        let arguments = match v.get("args") {
+            Some(a @ Value::Object(_)) => a.clone(),
+            None | Some(Value::Null) => Value::Object(Default::default()),
+            Some(_) => return None,
+        };
+        Some(ToolCall { function: ToolCallFunction { name: name.to_owned(), arguments } })
+    }
+}
+
+/// The byte index of the end of the first complete JSON object or array in
+/// `s` (Ollama's `findJSONEnd`), if it is complete.
+fn json_end(s: &str) -> Option<usize> {
+    let (mut depth, mut in_str, mut esc) = (0i32, false, false);
+    for (i, c) in s.char_indices() {
+        if in_str {
+            match c {
+                _ if esc => esc = false,
+                '\\' => esc = true,
+                '"' => in_str = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '"' => in_str = true,
+            '{' | '[' => depth += 1,
+            '}' | ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Converts Gemma 4's tool-call arguments to JSON: bare keys, strings between
 /// `<|"|>` markers, and JSON numbers, booleans, null, objects and arrays, e.g.
 /// `{city:<|"|>Paris<|"|>,days:3}` → `{"city":"Paris","days":3}`.
@@ -756,6 +937,8 @@ pub enum OutputFormat {
     /// except that those tags are control tokens in its vocabulary, so the
     /// generated text must keep control tokens' text.
     Qwen4,
+    /// Inkling 2's frames (Ollama's `inkling2` parser, see [`Inkling2`]).
+    Inkling2,
     /// MiniCPM5 through its own GGUF template (see
     /// [`PromptFormat::minicpm5`](crate::prompt::PromptFormat::minicpm5)):
     /// `<think>` blocks and [`MiniCpm5Tools`] calls, whose `<function`
@@ -770,6 +953,7 @@ impl OutputFormat {
             (_, "harmony") | ("gpt-oss" | "gptoss", _) => OutputFormat::Harmony,
             (_, "gemma4") | ("gemma4", _) => OutputFormat::Gemma4,
             (_, "qwen4") | ("qwen4exp", _) => OutputFormat::Qwen4,
+            (_, "inkling2") | ("inkling2" | "inkling2_loop", _) => OutputFormat::Inkling2,
             _ => OutputFormat::Plain,
         }
     }
@@ -790,6 +974,7 @@ impl OutputFormat {
 pub struct OutputParser {
     harmony: Option<Harmony>,
     gemma4: Option<Gemma4>,
+    inkling2: Option<Inkling2>,
     think: Option<ThinkSplitter>,
     tools: Option<ToolSplitter>,
     minicpm5: Option<MiniCpm5Tools>,
@@ -809,15 +994,21 @@ impl OutputParser {
     pub fn with_format(format: OutputFormat, think: bool, think_open: bool, tools: bool) -> Self {
         match format {
             OutputFormat::Harmony => {
-                return OutputParser { harmony: Some(Harmony::new()), gemma4: None, think: None, tools: None, minicpm5: None };
+                return OutputParser { harmony: Some(Harmony::new()), gemma4: None, inkling2: None, think: None, tools: None, minicpm5: None };
             }
-            OutputFormat::Gemma4 => return OutputParser { harmony: None, gemma4: Some(Gemma4::new()), think: None, tools: None, minicpm5: None },
+            OutputFormat::Gemma4 => {
+                return OutputParser { harmony: None, gemma4: Some(Gemma4::new()), inkling2: None, think: None, tools: None, minicpm5: None };
+            }
+            OutputFormat::Inkling2 => {
+                return OutputParser { harmony: None, gemma4: None, inkling2: Some(Inkling2::new(think)), think: None, tools: None, minicpm5: None };
+            }
             OutputFormat::Plain | OutputFormat::Qwen4 | OutputFormat::MiniCpm5 => {}
         }
         let minicpm5 = format == OutputFormat::MiniCpm5;
         OutputParser {
             harmony: None,
             gemma4: None,
+            inkling2: None,
             think: think.then(|| ThinkSplitter::new(think_open)),
             tools: (tools && !minicpm5).then(ToolSplitter::new),
             minicpm5: (tools && minicpm5).then(|| MiniCpm5Tools::new(Vec::new())),
@@ -841,6 +1032,9 @@ impl OutputParser {
         if let Some(g) = &mut self.gemma4 {
             return g.push(s);
         }
+        if let Some(p) = &mut self.inkling2 {
+            return p.push(s);
+        }
         let (thinking, content) = match &mut self.think {
             Some(t) => t.push(s),
             None => (String::new(), s.to_owned()),
@@ -860,6 +1054,9 @@ impl OutputParser {
         }
         if let Some(g) = &mut self.gemma4 {
             return g.finish();
+        }
+        if let Some(p) = &mut self.inkling2 {
+            return p.finish();
         }
         let (thinking, mut content) = match &mut self.think {
             Some(t) => t.finish(),
@@ -1046,6 +1243,82 @@ mod tests {
         th.push_str(&a);
         co.push_str(&b);
         (th, co, calls)
+    }
+
+    /// Every split of `text` into two pushes (at character boundaries) parses
+    /// like the whole: returns that parse.
+    fn inkling_splits(think: bool, text: &str) -> (String, String, Vec<ToolCall>) {
+        let mut whole = Inkling2::new(think);
+        let (t0, c0) = whole.push(text);
+        let (t1, c1, calls) = whole.finish();
+        let want = (t0 + &t1, c0 + &c1, calls);
+        for split in (0..=text.len()).filter(|&i| text.is_char_boundary(i)) {
+            let mut p = Inkling2::new(think);
+            let (a, b) = p.push(&text[..split]);
+            let (c, d) = p.push(&text[split..]);
+            let (e, f, calls) = p.finish();
+            assert_eq!((a + &c + &e, b + &d + &f, calls), want, "split at {split}");
+        }
+        want
+    }
+
+    /// Ollama's inkling2 parser tests, ported (`model/parsers/inkling2_test.go`).
+    #[test]
+    fn inkling2_frames_and_calls() {
+        let text = "<|message_model|><|content_thinking|>check the source 🦉<|end_message|>\
+<|message_model|>lookup<|content_invoke_tool_json|>{\"name\":\"lookup\",\"args\":{\"id\":17,\"parts\":[true,null,\"café\"]}}<|end_message|>\
+<|message_model|>save<|content_invoke_tool_json|>{\"name\":\"save\",\"args\":{}}<|end_message|>\
+<|message_model|><|content_text|>The answer is 17.<|end_message|><|content_model_end_sampling|>";
+        let (thinking, content, calls) = inkling_splits(true, text);
+        assert_eq!((thinking.as_str(), content.as_str()), ("check the source 🦉", "The answer is 17."));
+        assert_eq!(calls.len(), 2);
+        assert_eq!((calls[0].function.name.as_str(), &calls[0].function.arguments), ("lookup", &serde_json::json!({"id": 17, "parts": [true, null, "café"]})));
+        assert_eq!((calls[1].function.name.as_str(), &calls[1].function.arguments), ("save", &serde_json::json!({})));
+
+        // Control-token spellings inside a call's JSON strings, and a call without a name.
+        let text = "<|message_model|>lookup<|content_invoke_tool_json|>{\"name\":\"lookup\",\"args\":{\"text\":\"before \\\"quoted\\\" <|end_message|> <|content_model_end_sampling|> after\"}}<|end_message|>\
+<|message_model|><|content_invoke_tool_json|>{\"name\":\"\",\"args\":{}}<|end_message|>\
+<|message_model|><|content_text|>Done.<|end_message|><|content_model_end_sampling|>";
+        let (thinking, content, calls) = inkling_splits(true, text);
+        assert_eq!((thinking.as_str(), content.as_str(), calls.len()), ("", "Done.", 2));
+        assert_eq!(calls[0].function.arguments["text"], "before \"quoted\" <|end_message|> <|content_model_end_sampling|> after");
+        assert_eq!(calls[1].function.name, "");
+
+        // Thinking off drops the thought frame, not the calls.
+        let text = "<|message_model|><|content_thinking|>checking<|end_message|>\
+<|message_model|>lookup<|content_invoke_tool_json|>{\"name\":\"lookup\",\"args\":{}}<|end_message|>\
+<|message_model|><|content_text|>Tokyo<|end_message|><|content_model_end_sampling|>";
+        let (thinking, content, calls) = inkling_splits(false, text);
+        assert_eq!((thinking.as_str(), content.as_str(), calls.len()), ("", "Tokyo", 1));
+    }
+
+    #[test]
+    fn inkling2_tool_text_error_and_truncated_frames() {
+        let literal = "quote <|content_tool_error|> and <|content_invoke_tool_text|> here";
+        for (input, want) in [
+            ("<|content_invoke_tool_text|>lookup x=1<|end_message|>".to_owned(), "lookup x=1".to_owned()),
+            ("<|message_model|>lookup<|content_invoke_tool_text|>lookup x=1<|end_message|>".to_owned(), "lookup x=1".to_owned()),
+            ("<|message_model|><|content_tool_error|>failed<|end_message|><|content_invoke_tool_text|>retry".to_owned(), "retry".to_owned()),
+            (format!("<|message_model|><|content_thinking|>{literal}<|end_message|><|message_model|><|content_text|>answer"), "answer".to_owned()),
+            (format!("\n<|message_model|><|content_thinking|>{literal}<|end_message|><|content_invoke_tool_text|>answer"), "\nanswer".to_owned()),
+            (literal.to_owned(), literal.to_owned()),
+            (format!("<|message_model|><|content_text|>{literal}<|end_message|>"), literal.to_owned()),
+            (format!("<|content_invoke_tool_text|>{literal}<|end_message|>"), literal.to_owned()),
+        ] {
+            let (thinking, content, calls) = inkling_splits(false, &input);
+            assert_eq!((thinking.as_str(), content.as_str(), calls.len()), ("", want.as_str(), 0), "{input}");
+        }
+        // A call cut off by the token limit shows nothing; a complete one before it stays.
+        let complete = "<|message_model|>save<|content_invoke_tool_json|>{\"name\":\"save\",\"args\":{}}<|end_message|>";
+        let payload = "{\"name\":\"lookup\",\"args\":{\"text\":\"before <|end_message|> after\",\"id\":[17]}}";
+        for end in 0..=payload.len() {
+            let mut p = Inkling2::new(true);
+            let (_, c) = p.push(&format!("{complete}<|message_model|>lookup<|content_invoke_tool_json|>{}", &payload[..end]));
+            let (t, c2, calls) = p.finish();
+            assert_eq!((c.as_str(), t.as_str(), c2.as_str()), ("", "", ""), "offset {end}");
+            let names: Vec<&str> = calls.iter().map(|c| c.function.name.as_str()).collect();
+            assert_eq!(names, if end == payload.len() { vec!["save", "lookup"] } else { vec!["save"] }, "offset {end}");
+        }
     }
 
     /// MiniCPM5 outputs parsed as llama.cpp's MiniCPM5 format does (the

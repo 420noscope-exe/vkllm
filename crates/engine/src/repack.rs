@@ -1,7 +1,7 @@
 //! GPU weight layouts.
 //!
 //! Shaders read weights as 32-bit words. Formats whose blocks are a multiple
-//! of 4 bytes are uploaded unchanged. The rest (Q4_0, Q5_0, Q8_0, Q3_K
+//! of 4 bytes are uploaded unchanged. The rest (Q4_0, Q5_0, Q8_0, IQ4_NL, Q3_K
 //! each carry one 2-byte f16 scale, MXFP4 a 1-byte exponent, that breaks the
 //! alignment) are split into the aligned block bodies followed by all the
 //! scales packed into words. This adds no padding, so VRAM use matches the
@@ -19,7 +19,7 @@ use gguf::GgmlType;
 /// (offset, size) of the scale in the original block, for formats we split.
 fn split_scale(ty: GgmlType) -> Option<(usize, usize)> {
     match ty {
-        GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q8_0 => Some((0, 2)),
+        GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q8_0 | GgmlType::IQ4_NL => Some((0, 2)),
         GgmlType::Q3_K => Some((108, 2)),
         GgmlType::MXFP4 => Some((0, 1)),
         _ => None,

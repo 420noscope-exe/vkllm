@@ -139,7 +139,7 @@ fn qwen35_mtp_speculative_matches_plain() {
     let mut model = Model::load(&inst, &path, &LoadOptions { n_ctx: 1024, n_batch: 64, devices: devices.clone(), ..Default::default() }).unwrap();
     let tokens = prompt(&model, &r);
     let run = |model: &mut Model, draft: usize| {
-        let mut p = GenerateParams { num_predict: Some(64), draft: Some(draft), ..Default::default() };
+        let mut p = GenerateParams { num_predict: Some(64), draft: Some(draft), draft_fixed: true, ..Default::default() };
         p.sampler.temperature = 0.0;
         p.sampler.repeat_penalty = 1.0;
         model.truncate(0);

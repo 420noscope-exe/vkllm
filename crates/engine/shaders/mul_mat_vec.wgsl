@@ -34,7 +34,9 @@ fn main(
     @builtin(num_subgroups) nsg: u32,
     @builtin(subgroup_invocation_id) lane: u32,
     @builtin(subgroup_size) sgs: u32,
+    @builtin(local_invocation_index) li: u32,
 ) {
+    quant_init(li);
     let bpr = P.k / QK;
     let upr = bpr * UNITS;
     let k4 = P.k / 4u;

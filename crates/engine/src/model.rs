@@ -27,14 +27,16 @@ mod draft;
 mod gated_attn;
 mod gdn;
 mod hybrid;
+mod inkling;
 mod mtp;
 mod qwen35;
 mod qwen4;
+mod spark;
 mod images;
 mod ple;
 
 pub use images::{IMAGE_EMBD, ProjectorKind, projector_kind};
-pub use draft::{MAX_DRAFT, draft_reserve};
+pub use draft::MAX_DRAFT;
 pub use cross::cross_images;
 pub use mtp::{MTP_MAX_DRAFT, Nextn, nextn_from_env};
 
@@ -56,8 +58,12 @@ pub struct LoadOptions {
     pub allow_host_memory: bool,
     /// Record per-kernel GPU timings.
     pub profile: bool,
-    /// Bytes to leave free on the last device (for a draft model loaded after).
+    /// Bytes to leave free on the last device (besides room for `draft`).
     pub reserve_last: u64,
+    /// The draft model to be loaded after the model ([`Model::load_draft`]):
+    /// room is kept on the last device for its weights and buffers (with
+    /// Inkling 2's, a KV cache of the chosen context).
+    pub draft: Option<std::path::PathBuf>,
     /// Which multi-token prediction head to load for speculative decoding,
     /// if the model has one (Nemotron 3.5 Lightning, Qwen 3.6 27b and 35b;
     /// see `model/mtp.rs`). A head costs its weights (~1.1 GB for Nemotron,
@@ -70,7 +76,7 @@ pub struct LoadOptions {
     pub nextn: Nextn,
     /// The model's vision projector (a separate GGUF in Ollama's store, layer
     /// `application/vnd.ollama.image.projector`): the image encoder of Qwen
-    /// 3.5/3.6, Qwen 4, Gemma 3 and 4 or LLaVA (see [`projector_kind`]),
+    /// 3.5/3.6, Qwen 4, Gemma 3 and 4, LLaVA or Inkling 2 (see [`projector_kind`]),
     /// loaded onto the last device so the model takes images (see
     /// [`Model::set_images`]). Ignored for other models and projectors.
     pub projector: Option<std::path::PathBuf>,
@@ -86,6 +92,7 @@ impl Default for LoadOptions {
             allow_host_memory: true,
             profile: false,
             reserve_last: 0,
+            draft: None,
             nextn: Nextn::On,
             projector: None,
         }
@@ -321,6 +328,8 @@ struct Shard {
     qwen4: Option<qwen4::Qwen4>,
     /// Qwen 3.5/3.6's layers (`layers` is empty for them).
     qwen35: Option<qwen35::Qwen35>,
+    /// Inkling 2's layers, output head and kernels (`layers` is empty for it).
+    inkling: Option<inkling::Inkling>,
     /// Gemma 4 E2B/E4B: the per-layer inputs of this device's layers.
     ple: Option<ple::PerLayer>,
     output_norm: Option<Tensor>,
@@ -334,6 +343,8 @@ struct Shard {
     top: Option<TopBufs>,
     /// Last device only: the multi-token prediction head, if loaded.
     mtp: Option<mtp::Mtp>,
+    /// Last device only: Inkling 2's DSpark draft model, if loaded.
+    spark: Option<spark::Spark>,
     /// Mamba2 state snapshot to restore before the next batch (after drafts
     /// were rejected; see `hybrid`).
     restore: Option<usize>,
@@ -406,6 +417,12 @@ pub struct Model {
     /// only be rewound to where the window doesn't reach below it.
     ring: Option<(usize, usize)>,
     ring_floor: usize,
+    /// Inkling 2's convolution history rings: (earlier positions a step
+    /// reads, ring rows). Positions below `conv_floor` have been
+    /// overwritten, so the cache can only be rewound to where the
+    /// convolutions don't reach below it.
+    conv_ring: Option<(usize, usize)>,
+    conv_floor: usize,
     /// Mamba2 states (Nemotron-H) only move forward: the cache can't be
     /// rewound, only cleared.
     recurrent: bool,
@@ -415,6 +432,8 @@ pub struct Model {
     /// The candidates after the most recent `eval_top`.
     top: Vec<(u32, f32)>,
     embd_row: Vec<f32>,
+    /// Inkling 2's token embedding norm (`token_embd_norm`), applied on the host.
+    embd_norm: Option<Vec<f32>>,
     /// GPU time per (shard, kernel name) (total ns, dispatches) over the
     /// generated tokens since the last prompt batch.
     profile: Vec<(usize, String, f64, usize)>,
@@ -426,10 +445,13 @@ pub struct Model {
     draft: Option<draft::Draft>,
     /// Rows of the last verification batch (multi-token prediction drafts).
     verify_len: usize,
+    /// What speculative decoding has measured on this model so far (see
+    /// `generate::DraftTuner`), kept from one request to the next.
+    pub(crate) draft_stats: crate::generate::DraftStats,
     /// Llama 3.2 Vision's image encoder and image state.
     image: Option<ImageState>,
     /// The image encoder of a model loaded with its projector (Qwen, Gemma,
-    /// LLaVA) and the images of the prompt (see `images.rs`).
+    /// LLaVA, Inkling 2) and the images of the prompt (see `images.rs`).
     images: Option<images::Images>,
     _instance: Arc<Instance>,
 }
@@ -554,14 +576,26 @@ fn plan_tensor(t: &TensorInfo, limits: ChunkLimits) -> Result<Planned> {
     Ok(Planned { name: t.name.clone(), ty, k: k as u32, rows_per_expert: rows_per_expert as u32, chunks })
 }
 
-/// Text models that take images through a projector: Qwen 3.5/3.6, Qwen 4,
-/// Gemma 3 and 4, and LLaVA (a LLaMA text model).
-fn images_arch(hp: &HParams) -> bool {
-    matches!(hp.arch, Arch::Qwen35 | Arch::Qwen4 | Arch::Gemma3 | Arch::Gemma4 | Arch::Llama)
+/// Keeps only the first `rows` rows of a planned tensor (no-op if it has no more).
+fn trim_rows(p: &mut Planned, rows: u32) {
+    let row_blocks = (p.k as usize) / p.ty.block_size();
+    p.chunks.retain(|c| c.0 < rows);
+    if let Some(c) = p.chunks.last_mut()
+        && c.0 + c.1 > rows
+    {
+        c.1 = rows - c.0;
+        c.2 = (repack::gpu_bytes(p.ty, row_blocks * c.1 as usize) as u64).max(16);
+    }
 }
 
-/// Positions layer `l`'s KV cache holds. Gemma 3's and 4's sliding-window
-/// layers keep a ring of the window plus one batch (enough for every query
+/// Text models that take images through a projector: Qwen 3.5/3.6, Qwen 4,
+/// Gemma 3 and 4, LLaVA (a LLaMA text model) and Inkling 2.
+fn images_arch(hp: &HParams) -> bool {
+    matches!(hp.arch, Arch::Qwen35 | Arch::Qwen4 | Arch::Gemma3 | Arch::Gemma4 | Arch::Llama | Arch::Inkling2)
+}
+
+/// Positions layer `l`'s KV cache holds. Gemma 3's and 4's and Inkling 2's
+/// sliding-window layers keep a ring of the window plus one batch (enough for every query
 /// of a batch to see its whole window) when that is less than the context;
 /// cross-attention layers hold [`cross::cross_images`] full-size images'
 /// tokens (one group of images in a row); every other layer holds the whole
@@ -571,7 +605,7 @@ fn cache_len(hp: &HParams, l: usize, n_ctx: usize, n_batch: usize) -> usize {
         return hp.n_cross_ctx * cross::cross_images();
     }
     let w = hp.attn(l).window;
-    if matches!(hp.arch, Arch::Gemma3 | Arch::Gemma4) && w > 0 { n_ctx.min(w + n_batch) } else { n_ctx }
+    if matches!(hp.arch, Arch::Gemma3 | Arch::Gemma4 | Arch::Inkling2) && w > 0 { n_ctx.min(w + n_batch) } else { n_ctx }
 }
 
 /// The rotary tables of a model and which one each layer uses, plus each
@@ -796,7 +830,7 @@ impl Model {
         }
         let tokenizer = Tokenizer::from_gguf(&gguf)?;
         // The image encoder, if a projector for it was given (Qwen 3.5/3.6,
-        // Qwen 4, Gemma 3 and 4, LLaVA).
+        // Qwen 4, Gemma 3 and 4, LLaVA, Inkling 2).
         let projector = match &opts.projector {
             Some(p) if images_arch(&hp) => {
                 let f = GgufFile::open(p).with_context(|| format!("opening the projector {}", p.display()))?;
@@ -867,6 +901,9 @@ impl Model {
         if hp.arch == Arch::Qwen35 {
             qwen35::check_shape(&hp)?;
         }
+        if hp.inkling.is_some() {
+            inkling::check_shape(&hp)?;
+        }
         let ple_layer = ple::device_bytes(&hp, 1, n_batch);
         let layer_weights: Vec<u64> = (0..hp.n_layer).map(|l| Ok(bytes_of(&layer_names(l))? + ple_layer)).collect::<Result<_>>()?;
         // Nemotron 3.5's or Qwen 3.5/3.6's multi-token prediction head (on
@@ -885,6 +922,7 @@ impl Model {
         // the projector's), which needs room but no time per token.
         let head_names: Vec<String> = match hp.arch {
             Arch::Qwen4 => qwen4::head_tensor_names().iter().map(|n| n.to_string()).collect(),
+            Arch::Inkling2 => inkling::head_tensor_names().iter().map(|n| n.to_string()).collect(),
             _ => vec!["output_norm.weight".to_owned()],
         };
         let output_weights = bytes_of(&[&[output_name.to_owned()], &head_names[..]].concat())?
@@ -895,6 +933,12 @@ impl Model {
                 Some(p) => images::gpu_bytes(p)?,
                 None => 0,
             };
+        // Inkling 2's DSpark draft reads states from across the model, so it
+        // runs only with every layer on the last device: without `--split`
+        // they go there when they fit (see `place`); when they don't, no
+        // room is kept for it.
+        let whole_on_last = hp.inkling.is_some() && opts.split.is_none() && draft::is_spark(opts.draft.as_deref());
+        let draft_room = std::cell::Cell::new(opts.draft.is_some());
         let cache_lens_for = |n_ctx: usize| -> Vec<usize> { (0..hp.n_layer).map(|l| cache_len(&hp, l, n_ctx, n_batch)).collect() };
         // Memory needs at a context of `n_ctx`: per layer its weights and KV
         // cache (or a Mamba2 block's fixed-size state), plus the fixed costs.
@@ -908,11 +952,14 @@ impl Model {
                 LayerKind::Mamba => hp.ssm.as_ref().map_or(0, |s| hybrid::state_bytes(s, snaps)),
                 LayerKind::Ffn => 0,
                 LayerKind::DeltaNet => hp.delta.as_ref().map_or(0, |d| gdn::state_bytes(d, snaps)),
-            } + qwen4::state_bytes(&hp, l, n_ctx);
+            } + qwen4::state_bytes(&hp, l, n_ctx)
+                + inkling::state_bytes(&hp, l, cache_lens[l]);
             Budget {
                 layer_weights: layer_weights.clone(),
                 layer_cache: (0..hp.n_layer).map(kv_layer).collect(),
-                output_weights: output_weights + if nextn { mtp::buffer_bytes(&hp, n_ctx, n_batch) } else { 0 },
+                output_weights: output_weights
+                    + if nextn { mtp::buffer_bytes(&hp, n_ctx, n_batch) } else { 0 }
+                    + if draft_room.get() { draft::reserve_bytes(opts.draft.as_deref(), n_ctx, n_batch) } else { 0 },
                 output_room,
                 scratch: Self::scratch_bytes(&hp, n_ctx, n_batch),
             }
@@ -946,6 +993,16 @@ impl Model {
                 None => Self::split_layers(&hp, &selected, opts.split.as_deref(), b),
             }?;
             keep_kv_sources(&hp, &mut r);
+            inkling::keep_loop_core(&hp, &mut r);
+            // Everything on the last device when it fits there (by
+            // FIT_MARGIN, not the VRAM_FILL share layers are dealt by).
+            if whole_on_last && r.iter().filter(|r| !r.is_empty()).count() > 1 {
+                let mut one = vec![0..0; r.len()];
+                *one.last_mut().unwrap() = 0..hp.n_layer;
+                if fits_vram(&one, &free, b) {
+                    r = one;
+                }
+            }
             Ok(r)
         };
         let mut budget = budget_for(n_ctx);
@@ -963,6 +1020,11 @@ impl Model {
             budget = budget_for(n_ctx);
             ranges = place(&budget)?;
             eprintln!("note: a {wanted}-token context doesn't fit in VRAM with this model; using {n_ctx} (--ctx or num_ctx sets it)");
+        }
+        if whole_on_last && ranges.iter().filter(|r| !r.is_empty()).count() > 1 {
+            draft_room.set(false);
+            budget = budget_for(n_ctx);
+            ranges = place(&budget)?;
         }
         let cache_lens = cache_lens_for(n_ctx);
 
@@ -1061,8 +1123,20 @@ impl Model {
         };
         let ring = (0..hp.n_layer).find(|&l| !hp.is_cross(l) && cache_lens[l] < n_ctx).map(|l| (hp.attn(l).window, cache_lens[l]));
         let recurrent = hp.is_recurrent();
+        let conv_ring = hp.inkling.as_ref().map(|s| (s.conv_len - 1, inkling::CONV_RING));
+        let embd_norm = match hp.arch {
+            Arch::Inkling2 => {
+                let t = tensor_info(&gguf, "token_embd_norm.weight")?;
+                ensure!(t.ty == GgmlType::F32 && t.n_elements() == hp.n_embd as u64, "token_embd_norm.weight should be {} F32 values", hp.n_embd);
+                let mut v = vec![0f32; hp.n_embd];
+                gguf::dequant::dequantize(t.ty, gguf.tensor_data(t), &mut v)?;
+                Some(v)
+            }
+            _ => None,
+        };
         let model = Model {
             embd_row: vec![0.0; hp.n_embd],
+            embd_norm,
             logits: vec![0.0; hp.n_vocab],
             top: Vec::with_capacity(TOP_K_MAX),
             hp,
@@ -1076,12 +1150,15 @@ impl Model {
             cache: Vec::new(),
             ring,
             ring_floor: 0,
+            conv_ring,
+            conv_floor: 0,
             recurrent,
             snapshots: Vec::new(),
             profile: Vec::new(),
             profile_host: [0.0; 3],
             draft: None,
             verify_len: 0,
+            draft_stats: Default::default(),
             image,
             images,
             profile_steps: 0,
@@ -1103,7 +1180,7 @@ impl Model {
         let scores = SCORES_BUDGET.min((hp.n_head * n_batch * n_ctx) as u64 * f).max((hp.n_head * hp.n_cross_ctx * cross::cross_images()) as u64 * f);
         // Qwen 4: the residual streams are `hc` rows wide (x, the hand-offs).
         let resid = ((hp.n_resid() - hp.n_embd) * 3 * n_batch) as u64 * f;
-        (per_tok * n_batch) as u64 * f + scores + (hp.n_vocab as u64 * f) * 2 + resid + qwen4::scratch_bytes(hp, n_ctx, n_batch) + qwen35::scratch_bytes(hp, n_batch)
+        (per_tok * n_batch) as u64 * f + scores + (hp.n_vocab as u64 * f) * 2 + resid + qwen4::scratch_bytes(hp, n_ctx, n_batch) + qwen35::scratch_bytes(hp, n_batch) + inkling::scratch_bytes(hp, n_batch)
     }
 
     /// Splits layers over devices: by `split` if given, else by free memory.
@@ -1169,7 +1246,8 @@ impl Model {
 
     /// Forgets cached tokens after the first `n` and returns how many are
     /// left: `n`, or 0 when ring caches (see [`Model::ring_slack`]) have
-    /// already overwritten keys that position `n` would still see, or the
+    /// already overwritten keys that position `n` would still see (or, for
+    /// Inkling 2, convolution inputs it would still read), or the
     /// model keeps a recurrent state (Nemotron-H's Mamba2 blocks, which
     /// can't step back), so everything must be recomputed.
     pub fn truncate(&mut self, n: usize) -> usize {
@@ -1179,6 +1257,7 @@ impl Model {
         self.cache.truncate(n);
         if self.cache.is_empty() {
             self.ring_floor = 0;
+            self.conv_floor = 0;
         }
         if let Some(q) = &mut self.images {
             q.truncate(self.cache.len());
@@ -1195,11 +1274,18 @@ impl Model {
     }
 
     /// Whether the cache can be cut back to `n` tokens: always without ring
-    /// caches, else only while the window of position `n` stays above the
-    /// positions that were overwritten; with a recurrent state, never.
+    /// caches, else only while the window of position `n` (and the inputs
+    /// of Inkling 2's convolutions) stay above the positions that were
+    /// overwritten; with a recurrent state, never.
     fn can_rewind(&self, n: usize) -> bool {
         if self.recurrent {
             return n >= self.cache.len();
+        }
+        if let Some((back, _)) = self.conv_ring
+            && n < self.cache.len()
+            && n.saturating_sub(back) < self.conv_floor
+        {
+            return false;
         }
         match self.ring {
             Some((window, _)) => n >= self.cache.len() || (n + 1).saturating_sub(window) >= self.ring_floor,
@@ -1212,7 +1298,11 @@ impl Model {
     /// cache can be rewound and continued without recomputing: `Some(slots
     /// - window)`. `None` for models whose caches hold every position.
     pub fn ring_slack(&self) -> Option<usize> {
-        self.ring.map(|(window, slots)| slots - window)
+        let conv = self.conv_ring.map(|(back, rows)| rows - back);
+        match (self.ring.map(|(window, slots)| slots - window), conv) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// Prepares the cache for a prompt and returns how many of its first
@@ -1248,7 +1338,7 @@ impl Model {
         }
         // Ring caches can't be saved aside cheaply, and only rewind a little;
         // recurrent states don't rewind at all.
-        if self.ring.is_some() || self.recurrent {
+        if self.ring.is_some() || self.conv_ring.is_some() || self.recurrent {
             return Ok(self.truncate(cur));
         }
         let images = self.images.as_ref();
@@ -1447,7 +1537,7 @@ impl Model {
 
     /// Whether the model takes images (Llama 3.2 Vision with its image
     /// encoder, or a model loaded with its projector: Qwen 3.5/3.6, Qwen 4,
-    /// Gemma 3 and 4, LLaVA).
+    /// Gemma 3 and 4, LLaVA, Inkling 2).
     pub fn supports_images(&self) -> bool {
         self.image.is_some() || self.images.is_some()
     }
@@ -1618,7 +1708,21 @@ impl Model {
     fn fill_input(&mut self, tokens: &[u32], pos0: usize) -> Result<()> {
         let r = self.hp.n_resid();
         let input = &mut self.shards[0].io_in.mapped_mut().context("input buffer is not mapped")?[..tokens.len() * r * 4];
-        embed_rows(&self.gguf, &self.embd, self.images.as_ref(), self.hp.embd_scale, tokens, pos0, input, r)?;
+        if let Some(norm) = &self.embd_norm {
+            // Inkling 2: the stream is the first of the hidden state's
+            // stream-major rows; token embeddings are RMS-normed.
+            let e = self.hp.n_embd;
+            embed_rows(&self.gguf, &self.embd, self.images.as_ref(), self.hp.embd_scale, tokens, pos0, input, e)?;
+            for (row, _) in input.chunks_exact_mut(e * 4).zip(tokens).filter(|(_, t)| **t != IMAGE_EMBD) {
+                let v: Vec<f32> = row.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+                let inv = 1.0 / (v.iter().map(|x| x * x).sum::<f32>() / e as f32 + self.hp.rms_eps).sqrt();
+                for ((d, x), w) in row.chunks_exact_mut(4).zip(&v).zip(norm) {
+                    d.copy_from_slice(&(x * inv * w).to_le_bytes());
+                }
+            }
+        } else {
+            embed_rows(&self.gguf, &self.embd, self.images.as_ref(), self.hp.embd_scale, tokens, pos0, input, r)?;
+        }
         self.shards[0].io_in.flush(0, (tokens.len() * r * 4) as u64)
     }
 
@@ -1675,6 +1779,9 @@ impl Model {
         self.cache.extend_from_slice(tokens);
         if let Some((_, slots)) = self.ring {
             self.ring_floor = self.ring_floor.max(self.cache.len().saturating_sub(slots));
+        }
+        if let Some((_, rows)) = self.conv_ring {
+            self.conv_floor = self.conv_floor.max(self.cache.len().saturating_sub(rows));
         }
         Ok(())
     }
@@ -1774,6 +1881,9 @@ impl Model {
         if let Some((_, slots)) = self.ring {
             self.ring_floor = self.ring_floor.max((pos0 + n).saturating_sub(slots));
         }
+        if let Some((_, rows)) = self.conv_ring {
+            self.conv_floor = self.conv_floor.max((pos0 + n).saturating_sub(rows));
+        }
         Ok(())
     }
 
@@ -1872,12 +1982,20 @@ impl Shard {
         }
         if last {
             // Qwen 4's final stream mixer stands in for the output norm.
-            let head: &[&str] = if hp.arch == Arch::Qwen4 { &qwen4::head_tensor_names() } else { &["output_norm.weight"] };
+            // Inkling 2's final depth mix and norm.
+            let head: &[&str] = match hp.arch {
+                Arch::Qwen4 => &qwen4::head_tensor_names(),
+                Arch::Inkling2 => &inkling::head_tensor_names(),
+                _ => &["output_norm.weight"],
+            };
             for name in head {
                 plans.push(plan_tensor(tensor_info(gguf, name)?, limits)?);
             }
             let mut out = plan_tensor(tensor_info(gguf, output_name)?, limits)?;
             out.name = "output.weight".into();
+            // Inkling 2 pads the output matrix past the vocabulary: only its
+            // first `n_vocab` rows are loaded.
+            trim_rows(&mut out, hp.n_vocab as u32);
             plans.push(out);
         }
         // rope_freqs is folded into the rope table.
@@ -1887,6 +2005,8 @@ impl Shard {
             let is_matrix = p.chunks.iter().map(|c| c.1).sum::<u32>() > 1;
             // Mamba2's small per-channel and per-head tensors are read directly, not multiplied.
             let ssm_vector = p.name.contains(".ssm_") && !p.name.ends_with(".ssm_in.weight") && !p.name.ends_with(".ssm_out.weight");
+            // So are Inkling 2's short-convolution taps.
+            let ssm_vector = ssm_vector || (hp.arch == Arch::Inkling2 && p.name.ends_with("_conv.weight"));
             if is_matrix && float && p.k % 8 != 0 && !ssm_vector {
                 bail!("tensor {} has a row length ({}) that isn't a multiple of 8", p.name, p.k);
             }
@@ -1974,7 +2094,7 @@ impl Shard {
         } else {
             (Vec::new(), 0)
         };
-        for l in layers.clone().filter(|_| !matches!(hp.arch, Arch::NemotronH | Arch::Qwen4 | Arch::Qwen35)) {
+        for l in layers.clone().filter(|_| !matches!(hp.arch, Arch::NemotronH | Arch::Qwen4 | Arch::Qwen35 | Arch::Inkling2)) {
             let w = |n: &str| format!("blk.{l}.{n}");
             if hp.is_cross(l) {
                 let layer = cross::build(gguf, hp, l, &mut tensors, rope, &mut caches)?;
@@ -2109,7 +2229,8 @@ impl Shard {
             layer_list.push(layer);
         }
         let mtp = if nextn { Some(mtp::build(&dev, hp, hp.n_layer, &mut tensors, rope, n_ctx, n_batch).context("loading the multi-token prediction head")?) } else { None };
-        let output_norm = if last { take_t(&mut tensors, "output_norm.weight") } else { None };
+        // (Inkling 2's head takes its own.)
+        let output_norm = if last && hp.arch != Arch::Inkling2 { take_t(&mut tensors, "output_norm.weight") } else { None };
         let output = if last { take_t(&mut tensors, "output.weight") } else { None };
         let mut rope_tables = Vec::with_capacity(rope.tables.len());
         for t in rope.tables {
@@ -2151,6 +2272,12 @@ impl Shard {
         } else {
             (None, 0)
         };
+        let (inkling, inkling_state) = if hp.arch == Arch::Inkling2 {
+            let (i, b) = inkling::build(&dev, hp, layers.clone(), last, &mut tensors, &mut caches, rope, n_batch, opts.allow_host_memory)?;
+            (Some(i), b)
+        } else {
+            (None, 0)
+        };
         let n_resid = hp.n_resid() as u64;
         let mut sizes = vec![
             nb * n_resid * f,                                     // x (Qwen 4: hc streams)
@@ -2167,7 +2294,7 @@ impl Shard {
         let pairs = nb * hp.n_expert_used as u64;
         if hp.n_expert > 0 {
             // Gemma 4's (and Qwen 4's and 3.5's, if merged) fused gate/up rows produce both halves into `up`.
-            let up_rows = if gemma4_moe || matches!(hp.arch, Arch::Qwen4 | Arch::Qwen35) { 2 } else { 1 };
+            let up_rows = if gemma4_moe || matches!(hp.arch, Arch::Qwen4 | Arch::Qwen35 | Arch::Inkling2) { 2 } else { 1 };
             sizes.extend([
                 nb * hp.n_expert as u64 * f,          // router logits
                 pairs * 4,                            // expert ids
@@ -2192,13 +2319,15 @@ impl Shard {
             // the linear-attention output is value_dim wide.
             let q4_k = if hp.qwen4.is_some() { hp.n_resid() } else { 0 };
             let gdn_k = hp.delta.as_ref().map_or(0, |d| d.value_dim());
-            let max_k = hp.n_embd.max(hp.n_head * hp.head_dim).max(hp.n_ff).max(hp.n_ff_shexp).max(ssm_k).max(exp_k).max(nextn_k).max(q4_k).max(gdn_k) as u64;
+            // Inkling 2: the loop controllers read [x | message] rows.
+            let ink_k = if hp.inkling.is_some() { 2 * hp.n_embd } else { 0 };
+            let max_k = hp.n_embd.max(hp.n_head * hp.head_dim).max(hp.n_ff).max(hp.n_ff_shexp).max(ssm_k).max(exp_k).max(nextn_k).max(q4_k).max(gdn_k).max(ink_k) as u64;
             sizes.extend([nb * max_k, nb * max_k / 32 * 8]);
         }
         if let Some(s) = &hp.ssm {
             sizes.extend(hybrid::SsmAct::sizes(s, n_batch));
         }
-        let scratch_bytes: u64 = sizes.iter().sum::<u64>() + qwen4::scratch_bytes(hp, n_ctx, n_batch) + qwen35::scratch_bytes(hp, n_batch);
+        let scratch_bytes: u64 = sizes.iter().sum::<u64>() + qwen4::scratch_bytes(hp, n_ctx, n_batch) + qwen35::scratch_bytes(hp, n_batch) + inkling::scratch_bytes(hp, n_batch);
         let mut host_scratch = false;
         let mut scratch = match dev.create_buffers(&sizes, MemoryKind::Device) {
             Ok(b) => b,
@@ -2270,6 +2399,7 @@ impl Shard {
             hybrid,
             qwen4,
             qwen35,
+            inkling,
             ple,
             output_norm,
             output,
@@ -2279,6 +2409,7 @@ impl Shard {
             hidden_out,
             top,
             mtp,
+            spark: None,
             restore: None,
             dummy,
             rope_tables,
@@ -2289,7 +2420,7 @@ impl Shard {
                 layers,
                 output: last,
                 weight_bytes,
-                cache_bytes: kv_sizes.iter().sum::<u64>() + state_bytes + qwen4_state + qwen35_state,
+                cache_bytes: kv_sizes.iter().sum::<u64>() + state_bytes + qwen4_state + qwen35_state + inkling_state,
                 scratch_bytes: scratch_bytes + ple_bytes,
                 weights_in_host_memory: host_weights,
                 cache_in_host_memory: host_cache,
@@ -2547,7 +2678,7 @@ impl Shard {
         let cross_seen = self.cross.clone();
         let bidir = self.bidir;
         let Shard {
-            rec, layers, hybrid, qwen4, qwen35, ple, output_norm, output, act, io_in, io_out, hidden_out, top: top_bufs, mtp, restore, dummy, rope_tables, kernels: k, ..
+            rec, layers, hybrid, qwen4, qwen35, inkling, ple, output_norm, output, act, io_in, io_out, hidden_out, top: top_bufs, mtp, spark, restore, dummy, rope_tables, kernels: k, ..
         } = self;
         let q8 = act.q8.as_ref();
         let e = hp.n_embd;
@@ -2605,6 +2736,15 @@ impl Shard {
         if let Some(q35) = qwen35.as_ref() {
             let ctx = hybrid::Ctx { k, act, dummy, sg, q_chunk, split_len, ml_off, submit_flops };
             Self::record_qwen35(rec, &ctx, hp, q35, rope_tables, n, pos0, n_ctx, snap)?;
+        }
+        if let Some(ink) = inkling.as_ref() {
+            let ctx = hybrid::Ctx { k, act, dummy, sg, q_chunk, split_len, ml_off, submit_flops };
+            Self::record_inkling(rec, &ctx, hp, ink, n, pos0, n_ctx, spark.as_ref().map(|s| s.taps()))?;
+            // The draft model takes every row's features (see `spark`).
+            if let Some(sp) = spark.as_ref() {
+                Self::record_inkling_head(rec, &ctx, hp, ink, n, 0, n)?;
+                sp.record_inject(rec, k, dummy, sg, &act.cur, n, pos0)?;
+            }
         }
 
         // Gemma 4 E2B/E4B: layers that reuse an earlier layer's cache write
@@ -2940,8 +3080,13 @@ impl Shard {
         if let Some(m) = mtp.as_ref() {
             Self::rms(rec, k, &act.x, 0, output_norm.as_ref().unwrap(), m.hidden_rows(), n, e, hp.rms_eps)?;
         }
-        // Qwen 4's final mixer writes the normed rows to act.cur itself.
+        // Qwen 4's final mixer and Inkling 2's final depth mix and norm write
+        // the normed rows to act.cur themselves.
         let head = |rec: &mut Recorder, act: &Act, row0: usize, rows: usize| -> Result<()> {
+            if let Some(ink) = inkling.as_ref() {
+                let ctx = hybrid::Ctx { k, act, dummy, sg, q_chunk, split_len, ml_off, submit_flops };
+                return Self::record_inkling_head(rec, &ctx, hp, ink, n_all, row0, rows);
+            }
             match (qwen4.as_ref(), output_norm.as_ref()) {
                 (Some(q4), _) => {
                     let ctx = hybrid::Ctx { k, act, dummy, sg, q_chunk, split_len, ml_off, submit_flops };
@@ -3043,7 +3188,7 @@ mod tests {
     #[test]
     fn staged_pieces_fit_the_staging_buffer() {
         use gguf::GgmlType::*;
-        for ty in [F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, MXFP4, Q8_A] {
+        for ty in [F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, MXFP4, NVFP4, Q8_A] {
             let n = staging_blocks(ty, usize::MAX / 1024);
             let (body, scales) = repack::part_bytes(ty, n);
             assert!(body + scales <= STAGING_BYTES + 4096, "{ty:?}: {n} blocks, {body} + {scales} bytes");

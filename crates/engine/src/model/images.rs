@@ -1,5 +1,5 @@
 //! Images in prompts for the families that take them through a projector
-//! (Qwen 3.5/3.6 and Qwen 4, Gemma 3 and 4, LLaVA): the image encoder beside
+//! (Qwen 3.5/3.6 and Qwen 4, Gemma 3 and 4, LLaVA, Inkling 2): the image encoder beside
 //! the text model, and where each image sits in the token sequence. (Llama
 //! 3.2 Vision's cross-attention images are `cross.rs`.) Gemma 4 E2B/E4B's
 //! projector also holds an audio encoder ([`crate::gemma_audio`]): sound
@@ -13,7 +13,8 @@
 //! them out ([`crate::prompt::encode_prompt`] builds them from Ollama's
 //! `[img-N]` tags): `<|vision_start|>` … `<|vision_end|>` (Qwen),
 //! `<start_of_image>` … `<end_of_image>` (Gemma 3), `<|image>` … `<image|>`
-//! (Gemma 4), none (LLaVA). The k-th run of a prompt is the k-th image given
+//! (Gemma 4), none (LLaVA; Inkling 2, whose renderer frames the tag as an
+//! image message, `<|content_image|>[img-N]<|end_message|>`). The k-th run of a prompt is the k-th image given
 //! to [`Model::set_images`]. Where a placeholder goes into the model, its row
 //! of the image's embeddings takes the place of a token embedding
 //! (`fill_input`, unscaled). Embeddings are kept per image (by a hash of its
@@ -60,6 +61,7 @@ use crate::arch::HParams;
 use crate::clip_vision::{ClipImage, ClipVision};
 use crate::gemma_audio::{GemmaAudio, GemmaAudioClip};
 use crate::gemma_vision::{GemmaImage, GemmaKind, GemmaVision};
+use crate::inkling_vision::{InklingImage, InklingVision};
 use crate::qwen_vision::{QwenImage, QwenVision};
 use crate::tokenizer::Tokenizer;
 
@@ -76,6 +78,8 @@ pub(super) enum Encoder {
     Gemma(GemmaVision),
     /// LLaVA ([`crate::clip_vision`]).
     Clip(ClipVision),
+    /// Inkling 2 ([`crate::inkling_vision`]).
+    Inkling(InklingVision),
 }
 
 /// An image decoded and resized for its encoder (or a sound file decoded
@@ -84,6 +88,7 @@ enum Prepared {
     Qwen(QwenImage),
     Gemma(GemmaImage),
     Clip(ClipImage),
+    Inkling(InklingImage),
     Audio(GemmaAudioClip),
 }
 
@@ -93,6 +98,7 @@ pub enum ProjectorKind {
     Qwen,
     Gemma(GemmaKind),
     Clip,
+    Inkling,
 }
 
 /// The image encoder the projector file `f` holds, if this crate runs it.
@@ -101,6 +107,8 @@ pub fn projector_kind(f: &GgufFile) -> Option<ProjectorKind> {
         Some(ProjectorKind::Qwen)
     } else if crate::clip_vision::is_projector(f) {
         Some(ProjectorKind::Clip)
+    } else if crate::inkling_vision::is_projector(f) {
+        Some(ProjectorKind::Inkling)
     } else {
         crate::gemma_vision::projector_kind(f).map(ProjectorKind::Gemma)
     }
@@ -115,6 +123,7 @@ pub fn gpu_bytes(f: &GgufFile) -> Result<u64> {
             Some(ProjectorKind::Qwen) => crate::qwen_vision::gpu_bytes(f)?,
             Some(ProjectorKind::Gemma(_)) => crate::gemma_vision::gpu_bytes(f)?,
             Some(ProjectorKind::Clip) => crate::clip_vision::gpu_bytes(f)?,
+            Some(ProjectorKind::Inkling) => crate::inkling_vision::gpu_bytes(f)?,
             None => 0,
         })
 }
@@ -138,6 +147,11 @@ impl Encoder {
                 let (nx, ny) = img.grid();
                 (Prepared::Clip(img), nx, ny)
             }
+            Encoder::Inkling(e) => {
+                let img = crate::inkling_vision::preprocess(bytes, &e.cfg)?;
+                let (nx, ny) = img.grid();
+                (Prepared::Inkling(img), nx, ny)
+            }
         })
     }
 
@@ -147,6 +161,7 @@ impl Encoder {
             (Encoder::Qwen(e), Prepared::Qwen(i)) => e.encode(i),
             (Encoder::Gemma(e), Prepared::Gemma(i)) => e.encode(i),
             (Encoder::Clip(e), Prepared::Clip(i)) => e.encode(i),
+            (Encoder::Inkling(e), Prepared::Inkling(i)) => e.encode(i),
             _ => bail!("the image was prepared for another encoder"),
         }
     }
@@ -227,6 +242,11 @@ impl Images {
                 let e = ClipVision::load(dev, f).context("loading the image encoder")?;
                 crate::clip_vision::check_fits(&e.cfg, hp.n_embd)?;
                 (Encoder::Clip(e), None, false, false)
+            }
+            ProjectorKind::Inkling => {
+                let e = InklingVision::load(dev, f).context("loading the image encoder")?;
+                crate::inkling_vision::check_fits(&e.cfg, hp.n_embd)?;
+                (Encoder::Inkling(e), None, false, false)
             }
         };
         let audio = if crate::gemma_audio::is_projector(f) {
@@ -334,7 +354,7 @@ pub(super) fn image_key(bytes: &[u8]) -> u64 {
 
 impl Model {
     /// Whether prompts place images with Ollama's `[img-N]` tags (Qwen
-    /// 3.5/3.6, Qwen 4, Gemma 3 and 4, LLaVA with their image encoders; see
+    /// 3.5/3.6, Qwen 4, Gemma 3 and 4, LLaVA, Inkling 2 with their image encoders; see
     /// [`Model::set_images`]), rather than with `<|image|>` tokens (Llama 3.2
     /// Vision; see [`Model::image_token`]). Either takes any number of images.
     pub fn image_tags(&self) -> bool {

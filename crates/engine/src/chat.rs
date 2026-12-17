@@ -343,7 +343,7 @@ fn write_json(v: &Value, st: &JsonStyle, depth: usize, out: &mut String) -> Resu
 /// A float as Python's `repr` writes it: always with a fraction or an
 /// exponent (`1.0`, `1e+16`, `1.5e-07`), `NaN` and `Infinity` as
 /// `json.dumps` writes them.
-fn write_float(f: f64, out: &mut String) {
+pub(crate) fn write_float(f: f64, out: &mut String) {
     if f.is_nan() {
         out.push_str("NaN");
     } else if f.is_infinite() {
@@ -367,7 +367,7 @@ fn write_float(f: f64, out: &mut String) {
 
 /// A JSON string: `"` and `\\` escaped, `\n` `\r` `\t` `\b` `\f` by name,
 /// other control characters (and, with `ascii`, anything past `~`) as `\uXXXX`.
-fn write_json_str(s: &str, ascii: bool, out: &mut String) {
+pub(crate) fn write_json_str(s: &str, ascii: bool, out: &mut String) {
     out.push('"');
     for c in s.chars() {
         match c {

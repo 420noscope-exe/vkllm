@@ -54,6 +54,11 @@ pub enum GgmlType {
     TQ2_0,
     /// OCP microscaling FP4 (E2M1, blocks of 32 with an E8M0 scale), used by gpt-oss experts.
     MXFP4,
+    /// NVIDIA FP4: E2M1 values in blocks of 64, each 16-element sub-block
+    /// with an unsigned E4M3 scale (four scale bytes, then 32 bytes of
+    /// nibbles). Tensors of this type come with a per-tensor or per-expert
+    /// F32 `.scale` that multiplies the product (Inkling 2's experts).
+    NVFP4,
     /// vkllm's own 8-bit affine format, not a ggml type (no GGUF id, so
     /// [`GgmlType::from_id`] never returns it): blocks of 32 with an f16
     /// scale `d` and minimum `m`, then 32 signed bytes `q`; value = `q * d + m`.
@@ -100,6 +105,7 @@ impl GgmlType {
             34 => TQ1_0,
             35 => TQ2_0,
             39 => MXFP4,
+            40 => NVFP4,
             _ => return None,
         })
     }
@@ -110,6 +116,7 @@ impl GgmlType {
         match self {
             F32 | F16 | BF16 | I8 | I16 | I32 | I64 | F64 => 1,
             Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q8_0 | Q8_1 | Q8_A | IQ4_NL | MXFP4 => 32,
+            NVFP4 => 64,
             _ => 256,
         }
     }
@@ -148,6 +155,7 @@ impl GgmlType {
             TQ1_0 => 54,
             TQ2_0 => 66,
             MXFP4 => 17,
+            NVFP4 => 36,
         }
     }
 
@@ -197,6 +205,7 @@ impl GgmlType {
             TQ1_0 => "TQ1_0",
             TQ2_0 => "TQ2_0",
             MXFP4 => "MXFP4",
+            NVFP4 => "NVFP4",
             Q8_A => "Q8_A",
         }
     }

@@ -1,13 +1,16 @@
-// Nemotron-H's expert routing (llama.cpp's sigmoid gating with a selection
-// bias): p[e] = sigmoid(L[t][e]); the k experts with the highest p[e] + BIAS[e]
-// (ties: lower index) are picked, with weights p[e], divided by their sum
-// (clamped to 6.1e-5) if norm, times scale.
+// Nemotron-H's and Inkling 2's expert routing (llama.cpp's sigmoid gating
+// with a selection bias): p[e] = sigmoid(L[t][e]); the k experts with the
+// highest p[e] + BIAS[e] (ties: lower index) are picked, with weights p[e],
+// divided by their sum (at least `floor`: llama.cpp clamps it to 6.1e-5 for
+// Nemotron-H and adds 1e-20 for Inkling 2, the same for any sum above
+// 1e-13) if norm, times scale.
 struct Params {
     n_tok: u32,
     n_expert: u32,
     k: u32,
     norm: u32,
     scale: f32,
+    floor: f32,
 }
 var<immediate> P: Params;
 
@@ -51,7 +54,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     var f = P.scale;
     if (P.norm != 0u) {
-        f /= max(picked_sum, 6.103515625e-5);
+        f /= max(picked_sum, P.floor);
     }
     for (var j = 0u; j < P.k; j++) {
         WTS[t * P.k + j] *= f;

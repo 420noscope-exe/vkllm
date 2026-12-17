@@ -151,6 +151,7 @@ These models answer questions about pictures (PNG, JPEG or WebP):
 | Gemma 4 | `gemma4:e4b`, `gemma4:12b`, `gemma4:26b`, `gemma4:31b` | projector beside the model |
 | Gemma 3 | `gemma3:4b` | projector beside the model |
 | LLaVA | `llava:13b` | projector beside the model |
+| Inkling 2 Mini | `inkling-2-mini` | projector beside the model |
 | Llama 3.2 Vision | `llama3.2-vision:11b` | in the model file |
 
 These are the tags checked; gemma3:12b and 27b carry the same kind of
@@ -173,7 +174,8 @@ encoded once and its result stays cached while the chat keeps sending it.
   weights plus the encoder's working memory). Each
   image becomes a run of tokens in the prompt, as in llama.cpp, which
   Ollama runs: up to 4096 for Qwen (a 500×375 photo: 192), 70 to 280 for
-  Gemma 4, 256 for Gemma 3 and 576 for LLaVA. Outputs match llama.cpp's
+  Gemma 4, 256 for Gemma 3, 576 for LLaVA and up to 1024 for Inkling 2 (a
+  500×375 photo: 130). Outputs match llama.cpp's
   (encoder results and greedy answers). Details:
   [docs/reference.md](docs/reference.md#images-through-a-vision-projector).
 * **Llama 3.2 Vision** reads images through cross-attention layers: the
@@ -297,8 +299,9 @@ Known gaps:
   itself is not yet enforced (`"json"` is exact).
 * `options` that only make sense for llama.cpp (`num_gpu`, `num_thread`,
   `use_mmap`, …) are ignored; `num_ctx`, `num_batch` and
-  `draft_num_predict` (tokens drafted per speculative-decoding round) are
-  honoured.
+  `draft_num_predict` (the most tokens drafted per speculative-decoding
+  round; vkllm picks each round's count up to it, see the
+  [reference](docs/reference.md#draft-length)) are honoured.
 * Embedding-specific architectures (BERT, nomic-bert) are not supported yet.
 
 ## Models and formats
@@ -352,7 +355,17 @@ attention every fourth layer with QSA block selection past 2048 tokens,
 from the memory-mapped file on the host; images through the vision
 projector beside the model; the multi-token prediction block is not loaded; thinking with reasoning effort and
 Qwen3-Coder-style XML tool calls through a port of Ollama's `qwen4`
-renderer; see the [reference](docs/reference.md#qwen-4-hyper-connections-gated-deltanet-qsa-engram)), **mllama** (Llama
+renderer; see the [reference](docs/reference.md#qwen-4-hyper-connections-gated-deltanet-qsa-engram)), **inkling2_loop**
+(Inkling 2 Mini, inkling-2-mini: 24 layers whose middle 12 run three times,
+depth mixing over earlier block outputs in place of a plain residual
+stream, attention without positional encoding but with a learned
+relative-position bias, sinks and a sigmoid output gate, short
+convolutions, 1024-token sliding windows with a full-attention layer every
+sixth, 8 of 128 experts in IQ4_NL; images through the vision projector
+beside the model; the bundled DSpark draft model drafts tokens for
+speculative decoding; thinking with effort levels and JSON tool calls
+through ports of Ollama's `inkling2` renderer and parser; see the
+[reference](docs/reference.md#inkling-2-mini)), **mllama** (Llama
 3.2 Vision 11B: Llama 3.1's text layers with gated cross-attention layers
 reading an image encoder's states, any number of images; the 32+8-layer encoder with Meta's tiling
 of up to four 560-pixel tiles runs on the GPU; see the
@@ -361,9 +374,10 @@ and proportional rope frequency factors, linear and YaRN rope scaling,
 GQA/MQA, partial rotary and per-layer head shapes are handled.
 
 Weight formats with GPU kernels: F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0,
-Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, MXFP4 (all Ollama `Q*_K_M/S`, `Q4_0`, `Q8_0`,
-`F16` and gpt-oss tags), plus vkllm's own Q8_A for image models' MLX 8-bit
-weights. IQ* formats are not supported yet.
+Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, MXFP4, NVFP4 (all Ollama `Q*_K_M/S`,
+`Q4_0`, `Q8_0`, `F16` and gpt-oss tags, inkling-2-mini's IQ4_NL experts),
+plus vkllm's own Q8_A for image models' MLX 8-bit weights. Other IQ*
+formats (IQ2, IQ3, IQ4_XS) are not supported yet.
 
 qwen3moe, gpt-oss, gemma3 and both Nemotron-H variants are checked against
 the CPU reference on their real weights (a few layers, see Testing).
@@ -434,7 +448,7 @@ What the engine does for speed:
   precomputed as f16 (11% and 7% more VRAM for those weights), so the decoder
   does no scale unpacking or multiplies: their matrix-vector kernels were
   limited by that arithmetic and got 9–14% faster
-  ([details](docs/reference.md#q4_k-and-q6_k-layouts));
+  ([details](docs/reference.md#weight-layouts-q4_k-q6_k-iq4_nl-nvfp4));
 * decode uses a subgroup-per-row matrix-vector kernel with coalesced loads;
   prompts use a 128×128-tiled matmul with register prefetching, and short
   batches (up to 32 tokens, e.g. a new chat turn after the cached prefix) a
@@ -442,7 +456,7 @@ What the engine does for speed:
   (`VKLLM_SMALL_MATMUL=<n>` moves the cut-off, 0 turns it off);
 * on GPUs with hardware 8-bit dot products (NVIDIA Pascal and newer, see
   `vkllm devices -v`), prompt batches over Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K,
-  Q6_K, MXFP4 and Q8_A weights use 8-bit integer matmuls instead: the
+  Q6_K, IQ4_NL, MXFP4, NVFP4 and Q8_A weights use 8-bit integer matmuls instead: the
   activations are quantized to int8 per 32 values (like llama.cpp's Q8_1) and
   the weights decoded to int8 sub-blocks (`VKLLM_INT8=0` turns this off, `=1`
   forces it where the dot product is only emulated, which is much slower).
@@ -833,8 +847,34 @@ VKLLM_TEST_DEVICE=1 cargo test --release -p engine --test kernels   # on another
       cargo test --release -p engine --test minicpm5 -- --nocapture
   ```
 
+* `engine/tests/inkling_kernels.rs`: Inkling 2's own kernels (depth
+  mixing, the loop controller, short convolutions with their history ring,
+  the query/key caps and cache stores, the softmax with relative-position
+  bias and sinks, SITU and the output gate) and its draft model's (the
+  feature mix, the BF16 row gather and the Markov head's step) against CPU
+  math on random data (`VKLLM_TEST_DEVICE=<index>` picks the GPU);
+* `engine/tests/inkling.rs`: Inkling 2 Mini on the real GGUF in
+  `VKLLM_TEST_INKLING` against the llama.cpp reference folder in
+  `VKLLM_TEST_INKLING_REF` (two prompts, the long one past the sliding
+  window, with their ids, logits and greedy continuations): the tokenizer
+  must give llama.cpp's ids (no GPU needed); with the 8-bit and the float
+  prompt matmuls the logits (within a tenth of the range, the long prompt a
+  fifth) and greedy continuations must match llama.cpp's, and one batch,
+  batches of 16, single tokens and a rewind must agree. With
+  `VKLLM_TEST_INKLING_DRAFT` (the tag's draft model), greedy output with 1,
+  4 and 7 drafts, and with up to 7 as the draft-length tuner picks them,
+  must equal plain greedy output, and with
+  `VKLLM_TEST_INKLING_DRAFT_REF` (a run of llama.cpp's DSpark driver) the
+  drafted blocks must match llama.cpp's:
+
+  ```bash
+  VKLLM_TEST_INKLING=/path/to/model.gguf VKLLM_TEST_INKLING_REF=/path/to/ref \
+      VKLLM_TEST_INKLING_DRAFT=/path/to/draft.gguf VKLLM_TEST_INKLING_DRAFT_REF=/path/to/draft-ref \
+      VKLLM_TEST_DEVICES=1,2 cargo test --release -p engine --test inkling -- --nocapture --test-threads 1
+  ```
+
 * `engine/tests/vision.rs`: the image encoder of a vision projector (Qwen
-  3.5, 3.6 and 4, Gemma 3 and 4, LLaVA) in `VKLLM_TEST_VISION_PROJECTOR`: its
+  3.5, 3.6 and 4, Gemma 3 and 4, LLaVA, Inkling 2) in `VKLLM_TEST_VISION_PROJECTOR`: its
   embeddings of the reference folder's `image.png` must match llama.cpp's
   `mtmd` (within 5% per row, 1% on average). With `VKLLM_TEST_VISION`, the
   text model's logits after a prompt holding the image (as one batch, in
@@ -881,8 +921,10 @@ VKLLM_TEST_DEVICE=1 cargo test --release -p engine --test kernels   # on another
 * Ring KV caches for gpt-oss's sliding-window layers too (only 128 positions
   needed; Gemma 3 and 4 have them), with snapshots that can hold them.
 * Gemma 4: flash prefill for 512-wide heads, vision, E2B/E4B, and cheaper
-  verify batches for speculative decoding (it speeds up gemma4:31b's greedy
-  code by 26% but doesn't pay off at temperature 1 or on 26b yet). Also find
+  verify batches for speculative decoding (on Tesla P40s, with the
+  [draft length](docs/reference.md#draft-length) tuner, it speeds up greedy
+  text by 8% on e4b, 20% on 26b and 31% on 31b, but doesn't pay off at
+  temperature 1 yet). Also find
   why gemma4:31b's temperature-0 generation slowed from 7.4 to 5.7 tok/s on
   the four-GPU test machine between the 2026-12-02 and 2026-12-03 builds
   (same text; not bisected yet).
@@ -894,9 +936,15 @@ VKLLM_TEST_DEVICE=1 cargo test --release -p engine --test kernels   # on another
   workgroup memory, or reading them as 8-bit values with the int8 dot
   product.
 * Qwen 4's multi-token prediction block (left on disk).
+* Inkling 2: its draft model when the model is split over devices (it reads
+  hidden states from layers in the loop core and the last layer, so now
+  everything must sit on one device), and cheaper verify batches for
+  mixtures of experts (each token of a batch reads its own 8 experts, so
+  verifying 4 drafts costs 2.6× a single token on a P40, and the draft
+  gains at most 3% there).
 * More architectures (Gemma 2, Phi-3, Granite, Mistral Nemo, DeepSeek V2/V3,
   MiniCPM5's 15B-A2.5B mixture of experts with its DSpark draft model),
-  IQ* formats, KV-cache quantization.
+  the other IQ* formats, KV-cache quantization.
 * Ollama's preference for the GGUF's template also for the other models
   it applies to (deepseek-r1:14b and 32b, llama3.2-vision:11b), with
   their output parsers; and Ollama's default of thinking on for every

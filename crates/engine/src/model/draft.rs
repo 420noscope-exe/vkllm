@@ -28,11 +28,28 @@ use super::*;
 /// Most tokens drafted per step.
 pub const MAX_DRAFT: usize = 8;
 
-/// VRAM to keep free on the last device for the draft model at `path` (its
-/// weights, ~5% for layout, and 64 MiB of buffers); 0 for `None`. Pass it as
-/// [`LoadOptions::reserve_last`] when loading the main model.
-pub fn draft_reserve(path: Option<&std::path::Path>) -> u64 {
-    path.and_then(|p| std::fs::metadata(p).ok()).map_or(0, |m| m.len() + m.len() / 20 + (64 << 20))
+/// Floats from one verified row's logits to the next: the vocabulary,
+/// rounded up so each row starts at a binding offset any device allows.
+pub(super) fn logits_stride(n_vocab: usize) -> usize {
+    n_vocab.next_multiple_of(64)
+}
+
+/// VRAM to keep free on the last device for the draft model at `path` (see
+/// [`LoadOptions::draft`]): its weights, ~5% for layout, and its buffers
+/// (64 MiB, or Inkling 2's draft's KV cache and scratch for a context of
+/// `n_ctx` and batches of `n_batch`); 0 for `None`.
+pub(super) fn reserve_bytes(path: Option<&std::path::Path>, n_ctx: usize, n_batch: usize) -> u64 {
+    let Some(p) = path else { return 0 };
+    let Ok(m) = std::fs::metadata(p) else { return 0 };
+    let buffers = GgufFile::open(p).ok().and_then(|g| spark::buffer_bytes(&g, n_ctx, n_batch)).unwrap_or(64 << 20);
+    m.len() + m.len() / 20 + buffers
+}
+
+/// Whether the draft model at `path` is a DSpark draft (GGUF arch
+/// `dflash`), which reads the main model's states from layers across the
+/// model, so that it runs only with every layer on the last device.
+pub(super) fn is_spark(path: Option<&std::path::Path>) -> bool {
+    path.and_then(|p| GgufFile::open(p).ok()).is_some_and(|g| g.get_str("general.architecture") == Some("dflash"))
 }
 
 struct DraftLayer {
@@ -89,7 +106,7 @@ pub(crate) struct Draft {
 
 /// Uploads the named tensors of `gguf` to `dev` (whole tensors, row chunks
 /// within the binding limit), as `Shard::create` does for the main model.
-fn load_tensors(dev: &Device, gguf: &GgufFile, names: &[String]) -> Result<Vec<(String, Tensor)>> {
+pub(super) fn load_tensors(dev: &Device, gguf: &GgufFile, names: &[String]) -> Result<Vec<(String, Tensor)>> {
     let limits = ChunkLimits::for_device(dev)?;
     let plans: Vec<Planned> = names.iter().map(|n| plan_tensor(tensor_info(gguf, n)?, limits)).collect::<Result<_>>()?;
     let sizes: Vec<u64> = plans.iter().flat_map(|p| p.chunks.iter().map(|c| c.2)).collect();
@@ -122,23 +139,33 @@ impl Draft {
 }
 
 impl Model {
-    /// Whether a draft model (Gemma 4's) or a multi-token prediction head
-    /// (Nemotron 3.5's, see `mtp`) is loaded for speculative decoding.
+    /// Whether a draft model (Gemma 4's or Inkling 2's, see `spark`) or a
+    /// multi-token prediction head (Nemotron 3.5's and Qwen 3.5/3.6's, see
+    /// `mtp`) is loaded for speculative decoding.
     pub fn has_draft(&self) -> bool {
-        self.draft.is_some() || self.has_nextn()
+        self.draft.is_some() || self.has_nextn() || self.has_spark()
     }
 
-    /// Most tokens that can be drafted per step: [`MAX_DRAFT`], or
-    /// [`MTP_MAX_DRAFT`] with a multi-token prediction head.
+    /// Most tokens that can be drafted per step: [`MAX_DRAFT`],
+    /// [`MTP_MAX_DRAFT`] with a multi-token prediction head, or a DSpark
+    /// block's (`dflash.block_size` − 1, 7 for Inkling 2).
     pub fn max_draft(&self) -> usize {
-        if self.has_nextn() { MTP_MAX_DRAFT } else { MAX_DRAFT }
+        match self.shards.last().and_then(|s| s.spark.as_ref()) {
+            Some(sp) => sp.max_draft(),
+            None if self.has_nextn() => MTP_MAX_DRAFT,
+            None => MAX_DRAFT,
+        }
     }
 
-    /// Loads a Gemma 4 draft model (`gemma4-assistant` GGUF) onto the last device.
+    /// Loads a draft model onto the last device: Gemma 4's
+    /// (`gemma4-assistant` GGUF) or Inkling 2's (`dflash`, see `spark`).
     pub fn load_draft(&mut self, path: &std::path::Path) -> Result<()> {
         let gguf = GgufFile::open(path)?;
         let arch = gguf.get_str("general.architecture").unwrap_or_default().to_owned();
-        ensure!(arch == "gemma4-assistant", "draft model architecture is {arch}, expected gemma4-assistant");
+        if arch == "dflash" {
+            return self.load_spark(&gguf);
+        }
+        ensure!(arch == "gemma4-assistant", "draft model architecture is {arch}, expected gemma4-assistant or dflash");
         ensure!(self.hp.arch == Arch::Gemma4, "the gemma4-assistant draft needs a Gemma 4 model");
         let key = |k: &str| format!("gemma4-assistant.{k}");
         let u = |k: &str| gguf.get_u64(&key(k)).with_context(|| format!("draft model is missing {}", key(k))).map(|v| v as usize);
@@ -247,7 +274,7 @@ impl Model {
             n_ff as u64 * f,                               // gate
             n_ff as u64 * f,                               // up
             n_vocab * f,                                   // logits
-            rows * n_vocab * f,                            // vlogits
+            rows * logits_stride(n_vocab as usize) as u64 * f, // vlogits
             backbone as u64 * f,                           // h
         ];
         let mut b = dev.create_buffers(&sizes[1..], MemoryKind::Device)?.into_iter();
@@ -292,6 +319,7 @@ impl Model {
         self.check_tokens(tokens)?;
         let n = tokens.len();
         ensure!(n <= MAX_DRAFT + 1 && n <= self.n_batch, "too many rows to verify ({n})");
+        ensure!(!self.has_spark() || n <= spark::MAX_BLOCK, "too many rows to verify ({n})");
         ensure!((1..=TOP_K_MAX).contains(&k), "top-k of {k} is out of range");
         if self.has_nextn() {
             return self.nextn_verify(tokens, k);
@@ -302,30 +330,38 @@ impl Model {
         let n_vocab = self.hp.n_vocab;
         let softcap = self.hp.logit_softcap;
         let e = self.hp.n_embd;
-        let d = self.draft.as_ref().context("no draft model")?;
+        let d = self.draft.as_ref();
         let sh = self.shards.last_mut().unwrap();
         let sg = sh.sg();
-        let Shard { rec, act, output, dummy, kernels: kr, .. } = sh;
+        let Shard { rec, act, output, dummy, kernels: kr, spark, top, .. } = sh;
+        // The logits and top-k scratch: the draft model's, or the DSpark
+        // draft's rows with the shard's top-k scratch.
+        let (vlogits, top_a, top_b, top_out) = match (d, spark.as_ref(), top.as_ref()) {
+            (Some(d), _, _) => (&d.vlogits, &d.top_a, &d.top_b, &d.top_out),
+            (None, Some(sp), Some(tb)) => (&sp.vlogits, &tb.a, &tb.b, &sp.vtop_out),
+            _ => bail!("no draft model"),
+        };
         let out = output.as_ref().unwrap();
         rec.begin()?;
         // act.cur holds the n final-normed rows (forward_mode with `hidden`).
-        Shard::matmul(rec, kr, dummy, None, sg, out, &act.cur, &d.vlogits, n, n_vocab, None, false)?;
+        let stride = logits_stride(n_vocab);
+        Shard::matmul(rec, kr, dummy, None, sg, out, &act.cur, vlogits, n, stride, None, false)?;
         if softcap > 0.0 {
-            let sp = ScaleParams { n: (n * n_vocab) as u32, s: 1.0, cap: softcap };
-            rec.dispatch(&kr.scale, &[d.vlogits.slice(0, (n * n_vocab) as u64 * 4)], sp.bytes(), groups_1d((n * n_vocab) as u64, 256))?;
+            let sp = ScaleParams { n: (n * stride) as u32, s: 1.0, cap: softcap };
+            rec.dispatch(&kr.scale, &[vlogits.slice(0, (n * stride) as u64 * 4)], sp.bytes(), groups_1d((n * stride) as u64, 256))?;
         }
         let bytes = k as u64 * 8;
         for r in 0..n {
-            let row = d.vlogits.slice((r * n_vocab) as u64 * 4, n_vocab as u64 * 4);
-            let in_a = kr.top_k(rec, row, n_vocab as u32, k as u32, d.top_a.whole(), d.top_b.whole())?;
-            let src = if in_a { &d.top_a } else { &d.top_b };
-            rec.copy(src.slice(0, bytes), d.top_out.slice(r as u64 * bytes, bytes))?;
+            let row = vlogits.slice((r * stride) as u64 * 4, n_vocab as u64 * 4);
+            let in_a = kr.top_k(rec, row, n_vocab as u32, k as u32, top_a.whole(), top_b.whole())?;
+            let src = if in_a { top_a } else { top_b };
+            rec.copy(src.slice(0, bytes), top_out.slice(r as u64 * bytes, bytes))?;
         }
         rec.submit_and_wait()?;
         let _ = e;
         let mut raw = vec![0u32; 2 * k * n];
         // SAFETY: plain u32 data viewed as bytes.
-        d.top_out.read(0, unsafe { std::slice::from_raw_parts_mut(raw.as_mut_ptr() as *mut u8, raw.len() * 4) })?;
+        top_out.read(0, unsafe { std::slice::from_raw_parts_mut(raw.as_mut_ptr() as *mut u8, raw.len() * 4) })?;
         Ok(raw
             .chunks_exact(2 * k)
             .map(|row| row.chunks_exact(2).filter(|p| p[1] < n_vocab as u32).map(|p| (p[1], f32::from_bits(p[0]))).collect())
@@ -337,6 +373,10 @@ impl Model {
     pub fn draft_seed(&mut self, row: usize) -> Result<()> {
         if self.has_nextn() {
             return self.nextn_seed(row);
+        }
+        // The DSpark draft reads the main model's states from its own cache.
+        if self.has_spark() {
+            return Ok(());
         }
         let e = self.hp.n_embd as u64 * 4;
         let d = self.draft.as_ref().context("no draft model")?;
@@ -353,6 +393,7 @@ impl Model {
         if self.has_nextn() {
             return self.nextn_next(tok, pos);
         }
+        ensure!(!self.has_spark(), "the DSpark draft drafts a block at a time (draft_block)");
         let be = self.hp.n_embd;
         // Main model's embedding of `tok`, scaled as its input is.
         {
@@ -473,6 +514,23 @@ impl Model {
         // SAFETY: plain u32 data viewed as bytes.
         d.top_out.read(0, unsafe { std::slice::from_raw_parts_mut(pair.as_mut_ptr() as *mut u8, 8) })?;
         Ok(pair[1])
+    }
+
+    /// Drafts `n` tokens to follow `tok` (the sampled token after the cache,
+    /// which the cache doesn't hold yet): a DSpark block, or `n`
+    /// [`Model::draft_next`] steps.
+    pub fn draft_block(&mut self, tok: u32, n: usize) -> Result<Vec<u32>> {
+        if self.has_spark() {
+            return self.spark_draft(tok, n);
+        }
+        let pos = self.cache.len();
+        let mut out = Vec::with_capacity(n);
+        let mut t = tok;
+        for _ in 0..n {
+            t = self.draft_next(t, pos)?;
+            out.push(t);
+        }
+        Ok(out)
     }
 
     /// Drops the last `n` tokens of the cache (rejected drafts of the last

@@ -50,6 +50,7 @@ fn load_x(tok0: u32, k0: u32, g: u32, k4: u32) -> vec4<f32> {
 
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+    quant_init(li);
     let row0 = wg.x * BM;
     let tok0 = wg.y * BN;
     let tr = li % 32u; // rows row0 + 4*tr .. +4

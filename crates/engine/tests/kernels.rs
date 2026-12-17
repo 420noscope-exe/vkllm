@@ -69,6 +69,7 @@ fn random_weights(rng: &mut Rng, ty: GgmlType, n_elems: usize) -> Vec<u8> {
                 let mut put = |at: usize, v: f32| blk[at..at + 2].copy_from_slice(&h(v));
                 match ty {
                     GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q8_0 => put(0, rng.f() * 0.1),
+                    GgmlType::IQ4_NL => put(0, rng.f() * 0.01),
                     GgmlType::Q4_1 | GgmlType::Q5_1 | GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q8_A => {
                         put(0, rng.f() * 0.1);
                         put(2, rng.f() * 0.1);
@@ -80,6 +81,15 @@ fn random_weights(rng: &mut Rng, ty: GgmlType, n_elems: usize) -> Vec<u8> {
                     GgmlType::Q3_K => put(108, rng.f() * 0.1),
                     GgmlType::Q6_K => put(208, rng.f() * 0.01),
                     GgmlType::MXFP4 => blk[0] = 118 + (blk[0] % 12),
+                    // E4M3 scales between 0.5 and 2 (codes 0x30..0x3f), and one subnormal.
+                    GgmlType::NVFP4 => {
+                        for s in 0..4 {
+                            blk[s] = 0x30 + (blk[s] % 16);
+                        }
+                        if blk[4] % 4 == 0 {
+                            blk[0] = 5;
+                        }
+                    }
                     _ => unreachable!(),
                 }
             }
@@ -112,7 +122,11 @@ fn matmul_all_formats() {
     let mut rng = Rng(0x9E3779B97F4A7C15);
     let dummy = host_buf(&dev, &[0u8; 16]);
     for &ty in GPU_TYPES {
-        let k: usize = if ty.block_size() == 256 { 512 } else { 96 };
+        let k: usize = match ty.block_size() {
+            256 => 512,
+            64 => 192,
+            _ => 96,
+        };
         let m = 70usize;
         let raw = random_weights(&mut rng, ty, m * k);
         let mut wf = vec![0f32; m * k];
@@ -459,9 +473,13 @@ fn mixture_of_experts() {
     // Expert matmuls (with biases), split over two weight chunks (the second
     // recorded without a barrier), then the weighted sum.
     let gemv: Vec<Kernels> = engine::kernels::GEMV_ROWS.iter().map(|&r| Kernels::with_gemv_rows(&dev, r).unwrap()).collect();
-    let types = [GgmlType::MXFP4, GgmlType::Q4_K, GgmlType::Q5_0, GgmlType::Q8_0, GgmlType::F16];
+    let types = [GgmlType::MXFP4, GgmlType::NVFP4, GgmlType::IQ4_NL, GgmlType::Q4_K, GgmlType::Q5_0, GgmlType::Q8_0, GgmlType::F16];
     for (ty, kernels) in types.into_iter().flat_map(|t| gemv.iter().map(move |kn| (t, kn))) {
-        let k = if ty.block_size() == 256 { 256 } else { k };
+        let k = match ty.block_size() {
+            256 => 256,
+            64 => 64 * k.div_ceil(64),
+            _ => k,
+        };
         let raw = random_weights(&mut rng, ty, n_expert * m * k);
         let mut wf = vec![0f32; n_expert * m * k];
         gguf::dequant::dequantize(ty, &raw, &mut wf).unwrap();
@@ -797,7 +815,7 @@ fn matmul_q8_formats() {
         }
         Err(_) => engine::kernels::Q8_TYPES
             .iter()
-            .map(|&ty| (ty, 200, if ty.block_size() == 256 { 768 } else { 160 }, vec![33, 130, 257]))
+            .map(|&ty| (ty, 200, if ty.block_size() >= 64 { 768 } else { 160 }, vec![33, 130, 257]))
             .collect(),
     };
     for (ty, m, k, ns) in shapes {
@@ -815,12 +833,19 @@ fn matmul_q8_formats() {
         for &n in &ns {
             let x: Vec<f32> = (0..n * k).map(|_| rng.f() * 4.0).collect();
             // The activations as the GPU quantizes them (round half to even, like WGSL).
+            // `tie`: the step an activation within rounding of a half step
+            // may go the other way on the GPU (else 0).
             let mut xq = vec![0f32; n * k];
+            let mut tie = vec![0f32; n * k];
             for b in 0..n * k / 32 {
                 let blk = &x[b * 32..b * 32 + 32];
                 let d = blk.iter().fold(0f32, |a, v| a.max(v.abs())) / 127.0;
                 for i in 0..32 {
-                    xq[b * 32 + i] = if d > 0.0 { (blk[i] * (1.0 / d)).round_ties_even() * d } else { 0.0 };
+                    let q = if d > 0.0 { blk[i] * (1.0 / d) } else { 0.0 };
+                    xq[b * 32 + i] = q.round_ties_even() * d;
+                    if (q.abs().fract() - 0.5).abs() < 1e-4 {
+                        tie[b * 32 + i] = d;
+                    }
                 }
             }
             let y0: Vec<f32> = (0..n * m).map(|_| rng.f()).collect();
@@ -838,6 +863,8 @@ fn matmul_q8_formats() {
                 rec.submit_and_wait().unwrap();
                 let got = read_f32(&yb, n * m);
                 let (mut exact, mut float, mut mag) = (vec![0f32; n * m], vec![0f32; n * m], vec![0f32; n * m]);
+                // How far activations rounded the other way could move each output.
+                let mut step = vec![0f32; n * m];
                 for t in 0..n {
                     for r in 0..m {
                         let (mut s, mut f, mut a) = (0f64, 0f64, 0f64);
@@ -845,6 +872,7 @@ fn matmul_q8_formats() {
                             s += wf[r * k + c] as f64 * xq[t * k + c] as f64;
                             f += wf[r * k + c] as f64 * x[t * k + c] as f64;
                             a += (wf[r * k + c] as f64 * x[t * k + c] as f64).abs();
+                            step[t * m + r] += wf[r * k + c].abs() * tie[t * k + c];
                         }
                         if flags != 0 {
                             let e = bias[r] as f64 + y0[t * m + r] as f64;
@@ -857,8 +885,10 @@ fn matmul_q8_formats() {
                         mag[t * m + r] = a as f32;
                     }
                 }
-                // GPU division may round an activation one step differently.
-                check_tol(&format!("q8 {} n={n} flags={flags}", ty.name()), &got, &exact, &mag, 1e-3);
+                // GPU division may round an activation at a half step the
+                // other way: those steps are taken out of the difference.
+                let got_adj: Vec<f32> = got.iter().zip(&exact).zip(&step).map(|((g, e), st)| e + (g - e).signum() * ((g - e).abs() - st).max(0.0)).collect();
+                check_tol(&format!("q8 {} n={n} flags={flags}", ty.name()), &got_adj, &exact, &mag, 1e-3);
                 check_tol(&format!("q8 {} n={n} vs float", ty.name()), &got, &float, &mag, 2e-2);
             }
         }
@@ -893,7 +923,11 @@ fn mixture_of_experts_q8() {
     let ib = host_buf(&dev, &ids.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
     let route = host_buf(&dev, &vec![0u8; (n_expert + 1 + pairs) * 4]);
     for &ty in engine::kernels::Q8_TYPES {
-        let k = if ty.block_size() == 256 { 512 } else { 96 };
+        let k = match ty.block_size() {
+            256 => 512,
+            64 => 192,
+            _ => 96,
+        };
         let raw = random_weights(&mut rng, ty, n_expert * m * k);
         let mut wf = vec![0f32; n_expert * m * k];
         gguf::dequant::dequantize(ty, &raw, &mut wf).unwrap();

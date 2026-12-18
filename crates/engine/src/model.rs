@@ -17,6 +17,8 @@ use gpu::{Buffer, BufferSlice, Device, DeviceInfo, Instance, MemoryKind, Recorde
 
 use crate::arch::{Arch, HParams, LayerAttn, LayerKind};
 use crate::kernels::*;
+pub use crate::placement::AUTO_CTX_MIN;
+use crate::placement::{FIT_MARGIN, Placement};
 use crate::repack;
 use crate::sampler::Penalties;
 use crate::tokenizer::Tokenizer;
@@ -33,12 +35,14 @@ mod qwen35;
 mod qwen4;
 mod spark;
 mod images;
+mod place;
 mod ple;
 
 pub use images::{IMAGE_EMBD, ProjectorKind, projector_kind};
 pub use draft::MAX_DRAFT;
 pub use cross::cross_images;
 pub use mtp::{MTP_MAX_DRAFT, Nextn, nextn_from_env};
+pub use place::PlaceReport;
 
 /// How to load a model.
 #[derive(Debug, Clone)]
@@ -80,6 +84,9 @@ pub struct LoadOptions {
     /// loaded onto the last device so the model takes images (see
     /// [`Model::set_images`]). Ignored for other models and projectors.
     pub projector: Option<std::path::PathBuf>,
+    /// How layers are placed on two or more devices without `split` (see
+    /// [`crate::placement`]): [`Placement::Auto`] by default.
+    pub placement: Placement,
 }
 
 impl Default for LoadOptions {
@@ -95,6 +102,7 @@ impl Default for LoadOptions {
             draft: None,
             nextn: Nextn::On,
             projector: None,
+            placement: Placement::Auto,
         }
     }
 }
@@ -104,18 +112,10 @@ const SCORES_BUDGET: u64 = 64 << 20;
 /// Estimated FLOPs per GPU submission before a forward pass is split into
 /// another one (keeps each job well under driver hang timeouts, even on slow GPUs).
 const SUBMIT_FLOPS: u64 = 40_000_000_000;
-/// Share of a device's free memory that speed-based placement fills.
+/// Share of a device's free memory that speed-based placement fills (`legacy`).
 const VRAM_FILL: f64 = 0.85;
-/// Share of a device's free memory an automatically sized context may fill
-/// (the rest is headroom for block rounding and the driver); see [`fits_vram`].
-const FIT_MARGIN: f64 = 0.95;
-/// Smallest context the automatic size shrinks to so that a model fits in
-/// VRAM (Ollama's smallest default). A model that doesn't fit even then keeps
-/// this context and puts what doesn't fit in system memory.
-pub const AUTO_CTX_MIN: usize = 4096;
-/// The automatic context shrinks in steps of this many tokens.
-const AUTO_CTX_STEP: usize = 1024;
-/// Devices whose measured read rates are within this factor count as equally fast.
+/// Devices whose measured read rates are within this factor count as equally
+/// fast (`legacy` placement).
 const SAME_SPEED: f64 = 1.05;
 /// Largest piece of a weight tensor uploaded through staging at once.
 const STAGING_BYTES: usize = 32 << 20;
@@ -453,6 +453,11 @@ pub struct Model {
     /// The image encoder of a model loaded with its projector (Qwen, Gemma,
     /// LLaVA, Inkling 2) and the images of the prompt (see `images.rs`).
     images: Option<images::Images>,
+    /// Whether room was kept for a draft model on the last device (see
+    /// [`LoadOptions::draft`]): false when it doesn't fit beside the model.
+    draft_room: bool,
+    /// The planner's pick and its predicted speeds, when it placed the layers.
+    placement: Option<crate::placement::Chosen>,
     _instance: Arc<Instance>,
 }
 
@@ -662,26 +667,6 @@ fn fits_vram(ranges: &[Range<usize>], free: &[u64], b: &Budget) -> bool {
     })
 }
 
-/// The largest context below `wanted`, a multiple of [`AUTO_CTX_STEP`] from
-/// [`AUTO_CTX_MIN`] up, for which `fits` holds (a binary search: a smaller
-/// context never needs more memory); [`AUTO_CTX_MIN`] (or `wanted`, if
-/// smaller) when none does.
-fn shrink_ctx(wanted: usize, mut fits: impl FnMut(usize) -> Result<bool>) -> Result<usize> {
-    let floor = AUTO_CTX_MIN.min(wanted);
-    let mut best = floor;
-    let (mut lo, mut hi) = (floor / AUTO_CTX_STEP + 1, wanted.saturating_sub(1) / AUTO_CTX_STEP);
-    while lo <= hi {
-        let mid = (lo + hi) / 2;
-        if fits(mid * AUTO_CTX_STEP)? {
-            best = mid * AUTO_CTX_STEP;
-            lo = mid + 1;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    Ok(best)
-}
-
 /// The input rows of `tokens` at cache slots from `pos0` into `out`, `r`
 /// floats per token (Qwen 4: one copy of the embedding per residual
 /// stream): token embeddings times `scale`, and for image placeholders
@@ -819,267 +804,26 @@ fn split_by_speed(n_layer: usize, free_mem: &[u64], speeds: &[f64], b: &Budget) 
 
 impl Model {
     /// Loads a GGUF model onto the requested devices.
+    ///
+    /// With two or more devices and no explicit split, the layers go where
+    /// [`LoadOptions::placement`] says (see [`crate::placement`]): the
+    /// planner's pick, or the next candidate when something of it doesn't
+    /// fit in VRAM after all, else (and with `legacy`) by measured read rate
+    /// and free memory as before the planner.
     pub fn load(instance: &Arc<Instance>, path: &std::path::Path, opts: &LoadOptions) -> Result<Model> {
         let t_start = Instant::now();
-        let gguf = GgufFile::open(path)?;
-        let mut hp = HParams::from_gguf(&gguf)?;
-        // Tests: a small sliding window exercises the ring caches on short inputs.
-        if let Some(w) = std::env::var("VKLLM_TEST_WINDOW").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&w| w > 0) {
-            hp.sliding_window = w;
-            hp.layers.iter_mut().filter(|a| a.window > 0).for_each(|a| a.window = w);
-        }
-        let tokenizer = Tokenizer::from_gguf(&gguf)?;
-        // The image encoder, if a projector for it was given (Qwen 3.5/3.6,
-        // Qwen 4, Gemma 3 and 4, LLaVA, Inkling 2).
-        let projector = match &opts.projector {
-            Some(p) if images_arch(&hp) => {
-                let f = GgufFile::open(p).with_context(|| format!("opening the projector {}", p.display()))?;
-                if images::projector_kind(&f).is_some() {
-                    Some(f)
-                } else {
-                    if std::env::var_os("VKLLM_VERBOSE").is_some() {
-                        eprintln!("projector {} holds no image encoder this build runs: images not supported", p.display());
-                    }
-                    None
-                }
-            }
-            _ => None,
-        };
-
-        let n_batch = opts.n_batch.clamp(1, 4096);
-
-        let embd = tensor_info(&gguf, "token_embd.weight")?.clone();
+        let prep = place::Prepared::open(instance, path, opts)?;
+        let tokenizer = Tokenizer::from_gguf(&prep.gguf)?;
+        let embd = tensor_info(&prep.gguf, "token_embd.weight")?.clone();
         ensure!(gguf::dequant::supported(embd.ty), "token embedding type {} is not supported", embd.ty);
-        let output_name = if gguf.tensor("output.weight").is_some() { "output.weight" } else { "token_embd.weight" };
-
-        // Pick devices.
-        let all = instance.devices()?;
-        let selected: Vec<DeviceInfo> = if opts.devices.is_empty() {
-            let gpus: Vec<_> = all.iter().filter(|d| d.unsupported.is_none() && !d.is_cpu()).cloned().collect();
-            if gpus.is_empty() { all.iter().filter(|d| d.unsupported.is_none()).take(1).cloned().collect() } else { gpus }
-        } else {
-            let mut v = Vec::new();
-            for &i in &opts.devices {
-                let d = all.iter().find(|d| d.index == i).with_context(|| format!("no Vulkan device {i}"))?;
-                if let Some(why) = &d.unsupported {
-                    bail!("device {i} ({}) can't be used: {why}", d.name);
-                }
-                v.push(d.clone());
-            }
-            v
+        let placed = match prep.load_planned(instance, opts)? {
+            Some(p) => p,
+            None => prep.load_legacy(instance, opts)?,
         };
-        ensure!(!selected.is_empty(), "no usable Vulkan device found");
-        let auto_ctx = opts.n_ctx == 0;
-        let mut n_ctx = match opts.n_ctx {
-            0 => default_ctx(selected.iter().map(|d| d.device_local_total()).sum()).min(hp.n_ctx_train),
-            n => n,
-        }
-        .max(16);
-
-        // Memory needs.
-        // Every tensor under `blk.{l}.` belongs to layer l.
-        // (Gemma 4's layers that reuse another layer's KV cache also carry
-        // key and value projections in Ollama's files: they are not loaded.)
-        let layer_names = |l: usize| -> Vec<String> {
-            let prefix = format!("blk.{l}.");
-            let unused = |n: &str| hp.shares_kv(l) && ["attn_k.weight", "attn_v.weight", "attn_k_norm.weight"].iter().any(|s| n[prefix.len()..] == **s);
-            gguf.tensors.iter().filter(|t| t.name.starts_with(&prefix) && !unused(&t.name)).map(|t| t.name.clone()).collect()
-        };
-        let bytes_of = |names: &[String]| -> Result<u64> {
-            // GPU layout size (Q4_K is widened on upload).
-            names.iter().try_fold(0u64, |acc, n| {
-                let t = tensor_info(&gguf, n)?;
-                Ok(acc + (repack::gpu_bytes(t.ty, (t.n_bytes() / t.ty.block_bytes() as u64) as usize) as u64).max(t.n_bytes()))
-            })
-        };
-        if let Some(s) = &hp.ssm {
-            hybrid::check_shape(s)?;
-        }
-        if hp.qwen4.is_some() {
-            qwen4::check_shape(&hp)?;
-        }
-        if hp.arch == Arch::Qwen35 {
-            qwen35::check_shape(&hp)?;
-        }
-        if hp.inkling.is_some() {
-            inkling::check_shape(&hp)?;
-        }
-        let ple_layer = ple::device_bytes(&hp, 1, n_batch);
-        let layer_weights: Vec<u64> = (0..hp.n_layer).map(|l| Ok(bytes_of(&layer_names(l))? + ple_layer)).collect::<Result<_>>()?;
-        // Nemotron 3.5's or Qwen 3.5/3.6's multi-token prediction head (on
-        // the last device), and the Mamba2 or Gated DeltaNet state snapshots
-        // it needs. (Qwen 4's head is not supported yet: it is left on disk.)
-        let nextn = hp.n_nextn > 0
-            && match opts.nextn {
-                Nextn::Off => false,
-                Nextn::Auto => hp.arch == Arch::Qwen35,
-                Nextn::On => matches!(hp.arch, Arch::NemotronH | Arch::Qwen35),
-            };
-        let snaps = if nextn { MTP_MAX_DRAFT } else { 0 };
-        let nextn_weights = if nextn { bytes_of(&mtp::tensor_names(&gguf, hp.n_layer))? } else { 0 };
-        // The last device's fixed share: output weights, plus room kept
-        // for a draft model; and the image encoder (Llama 3.2 Vision's or
-        // the projector's), which needs room but no time per token.
-        let head_names: Vec<String> = match hp.arch {
-            Arch::Qwen4 => qwen4::head_tensor_names().iter().map(|n| n.to_string()).collect(),
-            Arch::Inkling2 => inkling::head_tensor_names().iter().map(|n| n.to_string()).collect(),
-            _ => vec!["output_norm.weight".to_owned()],
-        };
-        let output_weights = bytes_of(&[&[output_name.to_owned()], &head_names[..]].concat())?
-            + opts.reserve_last
-            + nextn_weights;
-        let output_room = crate::vision::gpu_bytes(&gguf)?
-            + match &projector {
-                Some(p) => images::gpu_bytes(p)?,
-                None => 0,
-            };
-        // Inkling 2's DSpark draft reads states from across the model, so it
-        // runs only with every layer on the last device: without `--split`
-        // they go there when they fit (see `place`); when they don't, no
-        // room is kept for it.
-        let whole_on_last = hp.inkling.is_some() && opts.split.is_none() && draft::is_spark(opts.draft.as_deref());
-        let draft_room = std::cell::Cell::new(opts.draft.is_some());
-        let cache_lens_for = |n_ctx: usize| -> Vec<usize> { (0..hp.n_layer).map(|l| cache_len(&hp, l, n_ctx, n_batch)).collect() };
-        // Memory needs at a context of `n_ctx`: per layer its weights and KV
-        // cache (or a Mamba2 block's fixed-size state), plus the fixed costs.
-        let budget_for = |n_ctx: usize| -> Budget {
-            let cache_lens = cache_lens_for(n_ctx);
-            let kv_layer = |l: usize| match hp.kinds[l] {
-                _ if hp.shares_kv(l) => 0,
-                LayerKind::Transformer | LayerKind::Attention | LayerKind::CrossAttention => {
-                    2 * (hp.attn(l).n_head_kv * cache_lens[l] * hp.attn(l).head_dim * 2) as u64
-                }
-                LayerKind::Mamba => hp.ssm.as_ref().map_or(0, |s| hybrid::state_bytes(s, snaps)),
-                LayerKind::Ffn => 0,
-                LayerKind::DeltaNet => hp.delta.as_ref().map_or(0, |d| gdn::state_bytes(d, snaps)),
-            } + qwen4::state_bytes(&hp, l, n_ctx)
-                + inkling::state_bytes(&hp, l, cache_lens[l]);
-            Budget {
-                layer_weights: layer_weights.clone(),
-                layer_cache: (0..hp.n_layer).map(kv_layer).collect(),
-                output_weights: output_weights
-                    + if nextn { mtp::buffer_bytes(&hp, n_ctx, n_batch) } else { 0 }
-                    + if draft_room.get() { draft::reserve_bytes(opts.draft.as_deref(), n_ctx, n_batch) } else { 0 },
-                output_room,
-                scratch: Self::scratch_bytes(&hp, n_ctx, n_batch),
-            }
-        };
-        let mut selected = selected;
-        let mut devices: Vec<Option<Device>> = selected.iter().map(|d| Device::new(instance, d).map(Some)).collect::<Result<_>>()?;
-        // Without an explicit split, place layers by measured speed: the
-        // devices run one after another, so time per token is the sum of each
-        // one's share.
-        let mut speeds = None;
-        if opts.split.is_none() && selected.len() > 1 {
-            // A device that can't be measured leaves placement to free memory.
-            let s: Vec<Option<f64>> = devices.iter().map(|d| read_bandwidth(d.as_ref().unwrap()).ok().flatten()).collect();
-            if let Some(mut s) = s.into_iter().collect::<Option<Vec<f64>>>() {
-                // The output matrix, read every token, goes to the fastest device (last).
-                let fastest = (0..s.len()).max_by(|&a, &b| s[a].total_cmp(&s[b])).unwrap();
-                let last = s.len() - 1;
-                if s[fastest] > s[last] * SAME_SPEED {
-                    selected[fastest..].rotate_left(1);
-                    devices[fastest..].rotate_left(1);
-                    s[fastest..].rotate_left(1);
-                }
-                speeds = Some(s);
-            }
-        }
-        gpu::trace::trace(|| format!("load {}: devices {:?}, read GB/s {:?}", path.display(), selected.iter().map(|d| (d.index, d.name.clone())).collect::<Vec<_>>(), speeds));
-        let free: Vec<u64> = selected.iter().map(|d| d.device_local_available()).collect();
-        let place = |b: &Budget| -> Result<Vec<Range<usize>>> {
-            let mut r = match &speeds {
-                Some(s) => split_by_speed(hp.n_layer, &free, s, b).map_or_else(|| Self::split_layers(&hp, &selected, None, b), Ok),
-                None => Self::split_layers(&hp, &selected, opts.split.as_deref(), b),
-            }?;
-            keep_kv_sources(&hp, &mut r);
-            inkling::keep_loop_core(&hp, &mut r);
-            // Everything on the last device when it fits there (by
-            // FIT_MARGIN, not the VRAM_FILL share layers are dealt by).
-            if whole_on_last && r.iter().filter(|r| !r.is_empty()).count() > 1 {
-                let mut one = vec![0..0; r.len()];
-                *one.last_mut().unwrap() = 0..hp.n_layer;
-                if fits_vram(&one, &free, b) {
-                    r = one;
-                }
-            }
-            Ok(r)
-        };
-        let mut budget = budget_for(n_ctx);
-        let mut ranges = place(&budget)?;
-        // An automatic context that would push the KV cache (or weights) into
-        // system memory shrinks instead: that memory is read every token over
-        // PCIe, which costs far more than the extra context is worth. The
-        // largest multiple of AUTO_CTX_STEP from AUTO_CTX_MIN up that fits.
-        if auto_ctx && !fits_vram(&ranges, &free, &budget) {
-            let wanted = n_ctx;
-            n_ctx = shrink_ctx(wanted, |c| {
-                let b = budget_for(c);
-                Ok(fits_vram(&place(&b)?, &free, &b))
-            })?;
-            budget = budget_for(n_ctx);
-            ranges = place(&budget)?;
-            eprintln!("note: a {wanted}-token context doesn't fit in VRAM with this model; using {n_ctx} (--ctx or num_ctx sets it)");
-        }
-        if whole_on_last && ranges.iter().filter(|r| !r.is_empty()).count() > 1 {
-            draft_room.set(false);
-            budget = budget_for(n_ctx);
-            ranges = place(&budget)?;
-        }
-        let cache_lens = cache_lens_for(n_ctx);
-
-        // LLaMA 3 frequency factors, if the model has them.
-        let freq_factors = match gguf.tensor("rope_freqs.weight") {
-            Some(t) => {
-                let mut v = vec![0f32; t.n_elements() as usize];
-                gguf::dequant::dequantize(t.ty, gguf.tensor_data(t), &mut v)?;
-                Some(v)
-            }
-            None => None,
-        };
-        // One table per distinct rotary size / base / factors; each layer points at its own.
-        let mut ropes: Vec<(Vec<f32>, f32)> = Vec::new();
-        let mut rope_of = Vec::with_capacity(hp.n_layer);
-        for l in 0..hp.n_layer {
-            let t = hp.layer_rope_table(l, freq_factors.as_deref());
-            let i = match ropes.iter().position(|r| r.0 == t.0) {
-                Some(i) => i,
-                None => {
-                    ropes.push(t);
-                    ropes.len() - 1
-                }
-            };
-            rope_of.push(i);
-        }
-        let rope = RopeTables { tables: &ropes, of_layer: &rope_of, cache_lens: &cache_lens };
-
-        gpu::trace::trace(|| format!("layer ranges {ranges:?}, n_ctx {n_ctx}"));
-        let mut shards = Vec::new();
-        for (i, (info, range)) in selected.iter().zip(&ranges).enumerate() {
-            if range.is_empty() && i + 1 != selected.len() {
-                continue;
-            }
-            let last = i + 1 == selected.len();
-            let first = shards.is_empty();
-            let dev = devices[i].take().unwrap();
-            let shard = Shard::create(
-                dev,
-                &gguf,
-                &hp,
-                range.clone(),
-                first,
-                last,
-                output_name,
-                &rope,
-                n_ctx,
-                n_batch,
-                opts,
-                &layer_names,
-                snaps,
-            )
-            .with_context(|| format!("loading onto device {} ({})", info.index, info.name))?;
-            shards.push(shard);
-        }
+        let place::Placed { shards, n_ctx, draft_room, chosen } = placed;
+        let cache_lens = prep.cache_lens(n_ctx);
+        let n_batch = prep.n_batch;
+        let place::Prepared { gguf, hp, projector, .. } = prep;
 
         // Llama 3.2 Vision's image encoder, on the device with the output.
         let image = if crate::vision::has_encoder(&gguf) {
@@ -1162,6 +906,8 @@ impl Model {
             image,
             images,
             profile_steps: 0,
+            draft_room,
+            placement: chosen,
             _instance: instance.clone(),
         };
         if std::env::var_os("VKLLM_VERBOSE").is_some() {
@@ -1237,6 +983,12 @@ impl Model {
     /// What each device holds, in pipeline order.
     pub fn shards(&self) -> Vec<ShardInfo> {
         self.shards.iter().map(|s| s.info.clone()).collect()
+    }
+
+    /// The planner's pick and its predicted speeds, when the planner placed
+    /// the layers (two or more devices, no `--split`, not `legacy`).
+    pub fn placement(&self) -> Option<&crate::placement::Chosen> {
+        self.placement.as_ref()
     }
 
     /// Tokens currently in the KV cache.
@@ -1695,9 +1447,7 @@ impl Model {
     /// +20 to +25% on qwen3-coder:30b, gpt-oss:20b and nemotron-cascade-2:30b,
     /// +3% on gemma4:26b).
     fn pipeline_chunk(&self, n_tokens: usize) -> usize {
-        static CHUNK: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-        let chunk = CHUNK.get_or_init(|| std::env::var("VKLLM_PIPELINE_CHUNK").ok().and_then(|v| v.parse().ok()));
-        let chunk = chunk.unwrap_or(if self.hp.n_expert > 0 { 256 } else { 128 }).min(self.n_batch);
+        let chunk = place::pipeline_chunk_size(&self.hp, self.n_batch);
         if self.shards.len() < 2 || chunk == 0 || n_tokens <= chunk { 0 } else { chunk }
     }
 
@@ -1938,6 +1688,109 @@ impl Model {
         }
         agg.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
         agg
+    }
+}
+
+/// A shard's scratch buffers, sized for the widest layer, in the order
+/// `Shard::create` allocates them, with the attention chunking they imply.
+/// The planner counts the same sizes ([`ScratchLayout::device_bytes`]).
+struct ScratchLayout {
+    sizes: Vec<u64>,
+    /// Queries per attention chunk (the scores buffer holds one chunk's).
+    q_chunk: usize,
+    /// Positions per split of single-query attention.
+    split_len: usize,
+    /// Offset of the (max, sum) pairs in the `part` buffer.
+    ml_off: u64,
+}
+
+impl ScratchLayout {
+    /// The layout for a context of `n_ctx`, batches of `n_batch`, on the last
+    /// device or not, with the prediction head (`nextn`) or not, the 8-bit
+    /// prompt path (`q8`) or not, and storage offsets aligned to `align`.
+    fn new(hp: &HParams, n_ctx: usize, n_batch: usize, last: bool, nextn: bool, q8: bool, align: u64) -> ScratchLayout {
+        let f = 4u64;
+        // Gemma 4's MoE layers also run a dense MLP, which needs the dense gate/up scratch.
+        let gemma4_moe = hp.arch == Arch::Gemma4 && hp.n_expert > 0;
+        // Nemotron-H's shared expert also runs through the dense scratch.
+        let dense_ffn = hp.n_expert == 0 || gemma4_moe || hp.n_ff_shexp > 0;
+        let ffn_w = hp.n_ff.max(hp.n_ff_shexp) as u64;
+        let nb = n_batch as u64;
+        let qd = (hp.n_head * hp.head_dim) as u64;
+        let kd = hp.layers.iter().map(|a| a.n_head_kv * a.head_dim).max().unwrap_or(0).max(hp.nextn_head_kv * hp.head_dim) as u64;
+        let align = align.max(1);
+        // Attention runs over query chunks; chunk boundaries must be bindable offsets.
+        let row_aligned = hp.layers.iter().all(|a| (hp.n_head * a.head_dim) as u64 * f % align == 0);
+        let q_chunk = if row_aligned {
+            (SCORES_BUDGET / (hp.n_head as u64 * n_ctx as u64 * f)).clamp(1, nb) as usize
+        } else {
+            n_batch
+        };
+        let split_len = 256usize.max(n_ctx.div_ceil(64));
+        let max_splits = n_ctx.div_ceil(split_len) as u64;
+        let ml_off = (max_splits * qd * f).div_ceil(align) * align;
+        let n_resid = hp.n_resid() as u64;
+        let mut sizes = vec![
+            nb * n_resid * f,                                     // x (Qwen 4: hc streams)
+            nb * hp.n_embd as u64 * f,                            // cur
+            nb * qd * f,                                          // q
+            nb * kd * f,                                          // k
+            nb * kd * f,                                          // v
+            nb * qd * f,                                          // att
+            (hp.n_head * (q_chunk * n_ctx).max(hp.n_cross_ctx * cross::cross_images())) as u64 * f, // scores (also one query's over the images)
+            ml_off + max_splits * hp.n_head as u64 * 2 * f,       // part: split outputs, then (max, sum)
+            if dense_ffn { nb * ffn_w * f } else { 16 },          // gate
+            if dense_ffn { nb * ffn_w * f } else { 16 },          // up
+        ];
+        let pairs = nb * hp.n_expert_used as u64;
+        if hp.n_expert > 0 {
+            // Gemma 4's (and Qwen 4's and 3.5's, if merged) fused gate/up rows produce both halves into `up`.
+            let up_rows = if gemma4_moe || matches!(hp.arch, Arch::Qwen4 | Arch::Qwen35 | Arch::Inkling2) { 2 } else { 1 };
+            sizes.extend([
+                nb * hp.n_expert as u64 * f,          // router logits
+                pairs * 4,                            // expert ids
+                pairs * f,                            // expert weights
+                pairs * hp.n_ff_exp as u64 * f,       // expert gate
+                pairs * hp.n_ff_exp as u64 * f * up_rows, // expert up
+                pairs * hp.n_embd as u64 * f,         // expert down
+                (hp.n_expert as u64 + 1 + pairs) * 4, // pairs by expert
+            ]);
+        }
+        if last {
+            sizes.push(hp.n_vocab as u64 * f);
+        }
+        if q8 {
+            let ssm_k = hp.ssm.map_or(0, |s| s.d_inner);
+            // Expert down products quantize every pair's row.
+            let exp_k = hp.n_expert_used * hp.n_ff_exp;
+            // The multi-token prediction head's input rows are 2·n_embd wide.
+            let nextn_k = if nextn { 2 * hp.n_embd } else { 0 };
+            // Qwen 4: the stream mixers read all hc streams. Qwen 3.5 and 4:
+            // the linear-attention output is value_dim wide.
+            let q4_k = if hp.qwen4.is_some() { hp.n_resid() } else { 0 };
+            let gdn_k = hp.delta.as_ref().map_or(0, |d| d.value_dim());
+            // Inkling 2: the loop controllers read [x | message] rows.
+            let ink_k = if hp.inkling.is_some() { 2 * hp.n_embd } else { 0 };
+            let max_k = hp.n_embd.max(hp.n_head * hp.head_dim).max(hp.n_ff).max(hp.n_ff_shexp).max(ssm_k).max(exp_k).max(nextn_k).max(q4_k).max(gdn_k).max(ink_k) as u64;
+            sizes.extend([nb * max_k, nb * max_k / 32 * 8]);
+        }
+        if let Some(s) = &hp.ssm {
+            sizes.extend(hybrid::SsmAct::sizes(s, n_batch));
+        }
+        ScratchLayout { sizes, q_chunk, split_len, ml_off }
+    }
+
+    /// Every byte of VRAM a shard allocates besides its layers' weights,
+    /// caches and recurrent states and (on the last device) the output
+    /// weights and prediction head: these scratch buffers, the
+    /// architecture's own scratch (Qwen 4, Qwen 3.5/3.6, Inkling 2), the
+    /// top-k buffers on the last device and a 16-byte placeholder. (Gemma
+    /// 4's per-layer embedding buffers grow with the layers, so they are
+    /// counted with them.)
+    fn device_bytes(hp: &HParams, n_ctx: usize, n_batch: usize, last: bool, nextn: bool, q8: bool, align: u64) -> u64 {
+        let l = ScratchLayout::new(hp, n_ctx, n_batch, last, nextn, q8, align);
+        let top = if last { 2 * topk_scratch_bytes(hp.n_vocab as u32, TOP_K_MAX as u32) } else { 0 };
+        l.sizes.iter().sum::<u64>() + qwen4::scratch_bytes(hp, n_ctx, n_batch) + qwen35::scratch_bytes(hp, n_batch) + inkling::scratch_bytes(hp, n_batch) + top + 16
     }
 }
 
@@ -2239,27 +2092,11 @@ impl Shard {
             rope_tables.push(b);
         }
 
-        // Scratch buffers, sized for the widest layer.
+        // Scratch buffers, sized for the widest layer (see `ScratchLayout`).
+        let q8 = q8_enabled(&dev);
+        let ScratchLayout { sizes, q_chunk, split_len, ml_off } = ScratchLayout::new(hp, n_ctx, n_batch, last, nextn, q8, info.min_storage_offset_alignment);
         let f = 4u64;
-        // Gemma 4's MoE layers also run a dense MLP, which needs the dense gate/up scratch.
-        let gemma4_moe = hp.arch == Arch::Gemma4 && hp.n_expert > 0;
-        // Nemotron-H's shared expert also runs through the dense scratch.
-        let dense_ffn = hp.n_expert == 0 || gemma4_moe || hp.n_ff_shexp > 0;
-        let ffn_w = hp.n_ff.max(hp.n_ff_shexp) as u64;
         let nb = n_batch as u64;
-        let qd = (hp.n_head * hp.head_dim) as u64;
-        let kd = hp.layers.iter().map(|a| a.n_head_kv * a.head_dim).max().unwrap_or(0).max(hp.nextn_head_kv * hp.head_dim) as u64;
-        let align = info.min_storage_offset_alignment;
-        // Attention runs over query chunks; chunk boundaries must be bindable offsets.
-        let row_aligned = hp.layers.iter().all(|a| (hp.n_head * a.head_dim) as u64 * f % align == 0);
-        let q_chunk = if row_aligned {
-            (SCORES_BUDGET / (hp.n_head as u64 * n_ctx as u64 * f)).clamp(1, nb) as usize
-        } else {
-            n_batch
-        };
-        let split_len = 256usize.max(n_ctx.div_ceil(64));
-        let max_splits = n_ctx.div_ceil(split_len) as u64;
-        let ml_off = (max_splits * qd * f).div_ceil(align) * align;
         let (qwen4, qwen4_state) = if hp.arch == Arch::Qwen4 {
             let (q, b) = qwen4::build(&dev, gguf, hp, layers.clone(), last, &mut tensors, &mut caches, rope, n_ctx, n_batch, q_chunk, opts.allow_host_memory)?;
             (Some(q), b)
@@ -2279,54 +2116,6 @@ impl Shard {
             (None, 0)
         };
         let n_resid = hp.n_resid() as u64;
-        let mut sizes = vec![
-            nb * n_resid * f,                                     // x (Qwen 4: hc streams)
-            nb * hp.n_embd as u64 * f,                            // cur
-            nb * qd * f,                                          // q
-            nb * kd * f,                                          // k
-            nb * kd * f,                                          // v
-            nb * qd * f,                                          // att
-            (hp.n_head * (q_chunk * n_ctx).max(hp.n_cross_ctx * cross::cross_images())) as u64 * f, // scores (also one query's over the images)
-            ml_off + max_splits * hp.n_head as u64 * 2 * f,       // part: split outputs, then (max, sum)
-            if dense_ffn { nb * ffn_w * f } else { 16 },          // gate
-            if dense_ffn { nb * ffn_w * f } else { 16 },          // up
-        ];
-        let pairs = nb * hp.n_expert_used as u64;
-        if hp.n_expert > 0 {
-            // Gemma 4's (and Qwen 4's and 3.5's, if merged) fused gate/up rows produce both halves into `up`.
-            let up_rows = if gemma4_moe || matches!(hp.arch, Arch::Qwen4 | Arch::Qwen35 | Arch::Inkling2) { 2 } else { 1 };
-            sizes.extend([
-                nb * hp.n_expert as u64 * f,          // router logits
-                pairs * 4,                            // expert ids
-                pairs * f,                            // expert weights
-                pairs * hp.n_ff_exp as u64 * f,       // expert gate
-                pairs * hp.n_ff_exp as u64 * f * up_rows, // expert up
-                pairs * hp.n_embd as u64 * f,         // expert down
-                (hp.n_expert as u64 + 1 + pairs) * 4, // pairs by expert
-            ]);
-        }
-        if last {
-            sizes.push(hp.n_vocab as u64 * f);
-        }
-        let q8 = q8_enabled(&dev);
-        if q8 {
-            let ssm_k = hp.ssm.map_or(0, |s| s.d_inner);
-            // Expert down products quantize every pair's row.
-            let exp_k = hp.n_expert_used * hp.n_ff_exp;
-            // The multi-token prediction head's input rows are 2·n_embd wide.
-            let nextn_k = if nextn { 2 * hp.n_embd } else { 0 };
-            // Qwen 4: the stream mixers read all hc streams. Qwen 3.5 and 4:
-            // the linear-attention output is value_dim wide.
-            let q4_k = if hp.qwen4.is_some() { hp.n_resid() } else { 0 };
-            let gdn_k = hp.delta.as_ref().map_or(0, |d| d.value_dim());
-            // Inkling 2: the loop controllers read [x | message] rows.
-            let ink_k = if hp.inkling.is_some() { 2 * hp.n_embd } else { 0 };
-            let max_k = hp.n_embd.max(hp.n_head * hp.head_dim).max(hp.n_ff).max(hp.n_ff_shexp).max(ssm_k).max(exp_k).max(nextn_k).max(q4_k).max(gdn_k).max(ink_k) as u64;
-            sizes.extend([nb * max_k, nb * max_k / 32 * 8]);
-        }
-        if let Some(s) = &hp.ssm {
-            sizes.extend(hybrid::SsmAct::sizes(s, n_batch));
-        }
         let scratch_bytes: u64 = sizes.iter().sum::<u64>() + qwen4::scratch_bytes(hp, n_ctx, n_batch) + qwen35::scratch_bytes(hp, n_batch) + inkling::scratch_bytes(hp, n_batch);
         let mut host_scratch = false;
         let mut scratch = match dev.create_buffers(&sizes, MemoryKind::Device) {
@@ -3156,18 +2945,6 @@ mod tests {
         // device, which holds the output whatever its layers.
         assert!(fits_vram(&[0..0, 0..4], &[0, 5 * GB], &b));
         assert!(!fits_vram(&[0..4, 4..4], &[5 * GB, GB / 2], &b));
-    }
-
-    #[test]
-    fn automatic_context_shrinks_to_the_largest_that_fits() {
-        let fits_below = |limit: usize| move |c: usize| -> Result<bool> { Ok(c <= limit) };
-        assert_eq!(shrink_ctx(32768, fits_below(17000)).unwrap(), 16384);
-        assert_eq!(shrink_ctx(32768, fits_below(32767)).unwrap(), 31744);
-        // Never below AUTO_CTX_MIN, nor above what was wanted.
-        assert_eq!(shrink_ctx(32768, fits_below(1000)).unwrap(), AUTO_CTX_MIN);
-        assert_eq!(shrink_ctx(2048, fits_below(0)).unwrap(), 2048);
-        assert_eq!(shrink_ctx(4096, fits_below(0)).unwrap(), 4096);
-        assert_eq!(shrink_ctx(6000, fits_below(5500)).unwrap(), 5120);
     }
 
     #[test]

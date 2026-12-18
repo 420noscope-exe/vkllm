@@ -28,7 +28,10 @@ pub(crate) struct DeviceShared {
 #[derive(Clone)]
 pub struct Device(pub(crate) Arc<DeviceShared>);
 
-fn cache_dir() -> Option<PathBuf> {
+/// vkllm's cache directory: `$VKLLM_CACHE`, else `%LOCALAPPDATA%\vkllm\cache`
+/// on Windows, else `$XDG_CACHE_HOME/vkllm` (`~/.cache/vkllm`). Holds the
+/// pipeline caches and the device speed profiles (`devices.json`).
+pub fn cache_dir() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("VKLLM_CACHE") {
         return Some(PathBuf::from(p));
     }

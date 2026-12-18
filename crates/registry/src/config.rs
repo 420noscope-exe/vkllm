@@ -23,6 +23,10 @@ pub struct Config {
     /// Default layer shares per device (as `--split`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub split: Option<Vec<f32>>,
+    /// Default layer placement on two or more devices without a split (as
+    /// `--placement`: `auto`, `fewest` or `legacy`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<String>,
     /// Default server address (as `serve --host`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,

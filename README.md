@@ -49,15 +49,23 @@ Every command that loads a model takes `--gpu` / `-g`:
 | `all` | every GPU |
 
 With several devices the model is split by layers. The devices run one after
-another, so by default vkllm measures each one's read speed at load, moves the
-fastest last (it also holds the output matrix) and fills the fastest devices
-first, up to 85% of their free memory. Only as many devices as the model needs
-are used: a small model runs on the fastest GPU alone, with no hand-offs.
-`--split 3,1` sets the shares explicitly instead (same order as `--gpu`). For the server, `VKLLM_DEVICES` and
-`VKLLM_SPLIT` provide the same defaults:
+another, so more cards mostly add hand-offs, except on long prompts, which
+they work on at once. By default (`--placement auto`) vkllm predicts a typical
+request (a 2,000-token prompt and 200 generated tokens) on every set of the
+selected devices that holds the model, from each card's measured speeds and a
+timing of the model's own layers (both measured once and cached), and uses
+the fastest set; a set with fewer cards wins only when it is within 3% of
+it, too close for the prediction to tell apart.
+`--placement fewest` uses as few cards as hold the model; `--placement
+legacy` fills the cards that read fastest first, as older versions did.
+`vkllm place <model>` shows every set it considered, with predicted speeds
+and why it lost, without loading the model. `--split 3,1` sets the shares
+explicitly instead (same order as `--gpu`). For the server, `VKLLM_DEVICES`,
+`VKLLM_SPLIT` and `VKLLM_PLACEMENT` provide the same defaults:
 
 ```bash
 vkllm run llama3.2:1b --gpu nvidia,amd --split 2,1
+vkllm place qwen3-coder:30b --gpu all
 VKLLM_DEVICES=0,1 vkllm serve
 ```
 
@@ -79,11 +87,12 @@ is in [docs/reference.md](docs/reference.md).
 
 | command | |
 |---|---|
-| `devices [-v]` | list Vulkan devices |
+| `devices [-v] [--measure]` | list Vulkan devices, with the speeds automatic placement measured (`--measure` measures again) |
+| `place <model>` | where a model's layers would go on the selected devices, every candidate with predicted speeds, without loading it |
 | `pull <model>` | download (`qwen2.5:0.5b`, `user/model:tag`, `hf.co/org/repo:Q4_K_M`); resumes and verifies sha256 |
 | `list` | downloaded models, with their architecture (`*` marks ones not supported yet) |
 | `run <model> [prompt]` | chat (or one prompt); `--system`, `--raw`, `--think true\|false\|low\|medium\|high`, `--temperature`, `--seed`, `-n`, `--ctx`, `-v` timings, `--profile` per-kernel GPU time (`VKLLM_DEBUG_PROMPT=1` prints the rendered prompt), `--image photo.jpg` (models that [take images](#asking-about-images); `--audio speech.wav` for those that [take audio](#asking-about-audio)). Image models: `--width`, `--height`, `--steps`, `--seed`, `-o file.png` (`VKLLM_IMAGE_SYNC=1` waits for each piece of GPU work, prints the slowest per stage and names the stage that fails) |
-| `serve` | Ollama-compatible server (`--host`, `--ctx`, `--batch`, `--keep-alive`, `--gpu`, `--split`, `--no-host-memory`) |
+| `serve` | Ollama-compatible server (`--host`, `--ctx`, `--batch`, `--keep-alive`, `--gpu`, `--split`, `--placement`, `--no-host-memory`) |
 | `bench <model>` | prompt-processing and generation speed (best/median of `-r` runs) |
 | `inspect <model\|file.gguf> [--tensors]` | GGUF metadata and tensor types |
 | `rm`, `cp` | delete / copy models |
@@ -92,15 +101,16 @@ is in [docs/reference.md](docs/reference.md).
 All commands accept `--models <DIR>` to use other model directories for that run.
 
 `run` and `serve` accept `--validate` to run under the Khronos validation layer.
-`run`, `bench` and `serve` take `--gpu`/`-g`, `--split` and `--batch`.
+`run`, `bench` and `serve` take `--gpu`/`-g`, `--split`, `--placement` and `--batch`.
 
 ### Desktop UI
 
 `vkllm-ui` (built next to `vkllm`) is a small window for everything above:
 
 * **Devices**: tick the GPUs to use, enter split shares (or leave them empty
-  for the speed-aware default), measure each device's read speed, and save
-  them as the defaults that `vkllm serve` and `vkllm run` use.
+  and choose the placement: `auto`, `fewest` or `legacy`), measure each
+  device's speed, and save them as the defaults that `vkllm serve` and
+  `vkllm run` use.
 * **Server**: start and stop `vkllm serve` (address, context length,
   keep-alive) and watch its log.
 * **Models**: choose the model folders (where models are read from and
@@ -595,7 +605,9 @@ What the numbers show:
 * Gemma 4 thinks by default in Ollama but not in vkllm, so the texts differ;
   both still generate the same 256 tokens.
 * The engines also place models differently: for one-card models Ollama took
-  a GTX 1070 and vkllm the 1660 SUPER, which has faster memory.
+  a GTX 1070 and vkllm the 1660 SUPER, which has faster memory (these runs
+  predate automatic placement: vkllm then filled the card that read fastest
+  first, what `--placement legacy` still does).
 
 To separate the engine from the placement, llama3.2:1b and qwen2.5:7b also
 ran with both engines pinned to the same card, one of the GTX 1070s. For
@@ -904,6 +916,25 @@ VKLLM_TEST_DEVICE=1 cargo test --release -p engine --test kernels   # on another
   ```bash
   VKLLM_TEST_QWEN35_MTP=/path/to/qwen36.gguf VKLLM_TEST_QWEN35_MTP_REF=/path/to/ref VKLLM_TEST_DEVICES=1,2 \
       cargo test --release -p engine --test qwen35_mtp -- --nocapture --test-threads 1
+  ```
+
+* `engine/src/placement/tests.rs` (no GPU): the automatic placement
+  planner on made-up devices and models: the fastest set wins and fewer
+  devices only within 3% of it, draft models kept with the layers they read, a
+  loop core and its draft on one device, models too big for one device or
+  for all, the automatic context per set of devices, measured layer times,
+  and 300 random devices and models whose plans must keep every rule;
+* `engine/tests/placement.rs`: automatic placement of the downloaded models
+  in `VKLLM_TEST_PLACEMENT` (names in the model store, with their draft
+  models and projectors, or GGUF paths): a load with nothing allowed in
+  system memory must use what `Model::place` planned (devices, order and
+  layers, the draft where the plan kept room for it), `fewest` must use the
+  fewest devices, and a short prompt must give the same best token and
+  logits (within 2% of their range) with `auto` as with `fewest`:
+
+  ```bash
+  VKLLM_TEST_PLACEMENT=qwen2.5:7b,gemma4:26b,inkling-2-mini VKLLM_TEST_DEVICES=0,1,2 \
+      cargo test --release -p engine --test placement -- --nocapture --test-threads 1
   ```
 
 ## Next steps

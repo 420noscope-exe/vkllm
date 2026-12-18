@@ -44,8 +44,11 @@ impl From<anyhow::Error> for ApiError {
 pub struct ServerConfig {
     /// Device indices (empty: every usable GPU).
     pub devices: Vec<usize>,
-    /// Layer shares per device (`None`: speed-aware placement).
+    /// Layer shares per device (`None`: by `placement`).
     pub split: Option<Vec<f32>>,
+    /// How layers go onto two or more devices without `split` (see
+    /// [`engine::placement`]).
+    pub placement: engine::placement::Placement,
     /// Default context length (0: by VRAM); requests may override it.
     pub num_ctx: usize,
     /// Default prompt batch size; requests may override it.
@@ -205,6 +208,7 @@ impl Manager {
             // The image encoder in the vision projector, for the families that
             // have one (Qwen, Gemma, LLaVA, Inkling 2; $VKLLM_VISION=0: don't load it).
             projector: if std::env::var("VKLLM_VISION").as_deref() == Ok("0") { None } else { local.projector_path(&self.store)? },
+            placement: self.cfg.placement,
         };
         let mut model = Model::load(&self.instance, &path, &opts).map_err(|e| ApiError::internal(format!("loading {model}: {e:#}")))?;
         if let Some(dp) = &draft {

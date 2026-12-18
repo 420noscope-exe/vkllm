@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use clap::Args;
 use engine::chat::Message;
 use engine::generate::{GenerateParams, generate};
+use engine::placement::Placement;
 use engine::{LoadOptions, Model};
 use registry::{ModelName, Store};
 
@@ -20,9 +21,16 @@ pub struct RunArgs {
     /// (`auto`: the devices saved by `vkllm-ui`, else every GPU).
     #[arg(long, short = 'g', default_value = "auto")]
     pub gpu: String,
-    /// Relative share of layers per device, e.g. `3,1` (default: speed-aware placement).
+    /// Relative share of layers per device, e.g. `3,1` (default: by `--placement`).
     #[arg(long, value_delimiter = ',')]
     pub split: Option<Vec<f32>>,
+    /// How layers go onto two or more devices without `--split`: `auto` (the
+    /// set of devices predicted fastest for a 2,000-token prompt and 200
+    /// generated tokens; fewer devices when within 3% of it), `fewest`, or
+    /// `legacy` (default: $VKLLM_PLACEMENT, else the saved setting, else
+    /// `auto`; see `vkllm place`).
+    #[arg(long)]
+    pub placement: Option<Placement>,
     /// Context length (0: by VRAM, 4K under 24 GiB, 32K under 48 GiB, else 256K).
     #[arg(long, default_value_t = 0)]
     pub ctx: usize,
@@ -124,20 +132,22 @@ fn run_image(store: &Store, a: &RunArgs, local: &registry::LocalModel) -> Result
     Ok(())
 }
 
-/// Loads a model for `run`/`bench`, pulling it first if it is a name that isn't
-/// downloaded, and prints where each layer range went. `gpu` `auto` falls back
-/// to the devices (and split) saved in the config file.
-#[allow(clippy::too_many_arguments)]
-pub fn load(
-    store: &Store,
-    model: &str,
-    gpu: &str,
-    split: Option<Vec<f32>>,
-    ctx: usize,
-    batch: usize,
-    profile: bool,
-    validate: bool,
-) -> Result<(Model, Option<registry::LocalModel>)> {
+/// Where and how `run`, `bench` and `place` load a model (their flags).
+pub struct Target<'a> {
+    pub model: &'a str,
+    pub gpu: &'a str,
+    pub split: Option<Vec<f32>>,
+    pub placement: Option<Placement>,
+    pub ctx: usize,
+    pub batch: usize,
+    pub profile: bool,
+}
+
+/// The load options for `t`, pulling the model first if it is a name that
+/// isn't downloaded: `gpu` `auto` falls back to the devices (and split) saved
+/// in the config file, the placement to $VKLLM_PLACEMENT, then the saved one.
+pub fn options(store: &Store, instance: &engine::gpu::Instance, t: &Target) -> Result<(std::path::PathBuf, Option<registry::LocalModel>, LoadOptions)> {
+    let (model, split, ctx, batch, profile) = (t.model, t.split.clone(), t.ctx, t.batch, t.profile);
     let local = if std::path::Path::new(model).is_file() {
         None
     } else {
@@ -150,10 +160,10 @@ pub fn load(
         store.get(&name)?
     };
     let path = crate::resolve_gguf(store, model)?;
-    let instance = engine::gpu::Instance::new(validate)?;
     // `auto` (no --gpu) uses the devices and split saved in the config, if any.
     let saved = registry::Config::load().unwrap_or_default();
-    let (gpu, split) = match (gpu, saved.devices) {
+    let placement = Placement::resolve(t.placement, saved.placement.as_deref())?;
+    let (gpu, split) = match (t.gpu, saved.devices) {
         ("auto", Some(d)) => (d, split.or(saved.split)),
         (g, _) => (g.to_owned(), split),
     };
@@ -174,11 +184,23 @@ pub fn load(
     } else {
         local.as_ref().map(|l| l.projector_path(store)).transpose()?.flatten()
     };
-    let opts = LoadOptions { devices, split, n_ctx: ctx, n_batch: batch, profile, draft: draft.clone(), nextn, projector, ..Default::default() };
+    let opts = LoadOptions { devices, split, n_ctx: ctx, n_batch: batch, profile, draft, nextn, projector, placement, ..Default::default() };
+    Ok((path, local, opts))
+}
+
+/// Loads a model for `run`/`bench` (see [`options`]) and prints where each
+/// layer range went, with the planner's predicted speeds when it placed them.
+pub fn load(store: &Store, target: &Target, validate: bool) -> Result<(Model, Option<registry::LocalModel>)> {
+    let instance = engine::gpu::Instance::new(validate)?;
+    let (path, local, opts) = options(store, &instance, target)?;
+    let model = target.model;
     let t = std::time::Instant::now();
     let mut m = Model::load(&instance, &path, &opts)?;
     eprintln!("loaded {} in {:.1}s", model, t.elapsed().as_secs_f64());
-    if let Some(dp) = draft {
+    if let Some(c) = m.placement() {
+        eprintln!("  {}", c.summary());
+    }
+    if let Some(dp) = opts.draft.clone() {
         match m.load_draft(&dp) {
             Ok(()) => eprintln!("  draft model loaded (speculative decoding)"),
             Err(e) => eprintln!("  draft model not used: {e:#}"),
@@ -235,7 +257,8 @@ pub fn cmd_run(store: &Store, a: RunArgs) -> Result<()> {
     {
         return run_image(store, &a, &local);
     }
-    let (mut model, local) = load(store, &a.model, &a.gpu, a.split.clone(), a.ctx, a.batch, a.profile, a.validate)?;
+    let target = Target { model: &a.model, gpu: &a.gpu, split: a.split.clone(), placement: a.placement, ctx: a.ctx, batch: a.batch, profile: a.profile };
+    let (mut model, local) = load(store, &target, a.validate)?;
     if let Some(path) = &a.image {
         anyhow::ensure!(model.supports_images(), "{} does not take images", a.model);
         let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
@@ -431,6 +454,9 @@ pub struct BenchArgs {
     /// Relative share of layers per device, as for `run`.
     #[arg(long, value_delimiter = ',')]
     pub split: Option<Vec<f32>>,
+    /// Layer placement, as for `run`.
+    #[arg(long)]
+    pub placement: Option<Placement>,
     /// Prompt tokens per run.
     #[arg(long, short = 'p', default_value_t = 512)]
     pub prompt: usize,
@@ -450,7 +476,8 @@ pub struct BenchArgs {
 /// prints the best and median speeds.
 pub fn cmd_bench(store: &Store, a: BenchArgs) -> Result<()> {
     let ctx = (a.prompt + a.generate + 16).max(256);
-    let (mut model, _) = load(store, &a.model, &a.gpu, a.split.clone(), ctx, a.batch, false, false)?;
+    let target = Target { model: &a.model, gpu: &a.gpu, split: a.split.clone(), placement: a.placement, ctx, batch: a.batch, profile: false };
+    let (mut model, _) = load(store, &target, false)?;
     // Deterministic pseudo-random tokens from the normal vocabulary.
     let n_vocab = model.hp.n_vocab as u64;
     let mut x = 0x2545_F491_4F6C_DD1Du64;
@@ -492,5 +519,44 @@ pub fn cmd_bench(store: &Store, a: BenchArgs) -> Result<()> {
     let (tg_best, tg_med) = stats(&mut tg);
     println!("prompt processing (pp{}): best {pp_best:8.1} tok/s   median {pp_med:8.1} tok/s", a.prompt);
     println!("text generation   (tg{}): best {tg_best:8.1} tok/s   median {tg_med:8.1} tok/s", a.generate);
+    if let Some(c) = model.placement() {
+        println!(
+            "planner predicted (pp{}/tg{}):       {:8.1} tok/s            {:8.1} tok/s",
+            c.request.prompt, c.request.generate, c.prompt_rate, c.gen_rate
+        );
+    }
+    Ok(())
+}
+
+#[derive(Args)]
+pub struct PlaceArgs {
+    /// Model name or .gguf path.
+    pub model: String,
+    /// Devices to choose from, as for `run`.
+    #[arg(long, short = 'g', default_value = "auto")]
+    pub gpu: String,
+    /// The rule to pick by, as for `run`.
+    #[arg(long)]
+    pub placement: Option<Placement>,
+    /// Context length, as for `run` (0: automatic).
+    #[arg(long, default_value_t = 0)]
+    pub ctx: usize,
+    /// Prompt batch size, as for `run`.
+    #[arg(long, default_value_t = 512)]
+    pub batch: usize,
+}
+
+/// `vkllm place`: plans where the model would go and prints every
+/// candidate (devices, layers, context, memory per device, predicted
+/// speeds, why it lost), uploading nothing. A device without a speed
+/// profile yet is measured first.
+pub fn cmd_place(store: &Store, a: PlaceArgs) -> Result<()> {
+    let instance = engine::gpu::Instance::new(false)?;
+    let target = Target { model: &a.model, gpu: &a.gpu, split: None, placement: a.placement, ctx: a.ctx, batch: a.batch, profile: false };
+    let (path, _, opts) = options(store, &instance, &target)?;
+    let report = Model::place(&instance, &path, &opts)?;
+    for line in report.lines() {
+        println!("{line}");
+    }
     Ok(())
 }

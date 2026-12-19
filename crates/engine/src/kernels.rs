@@ -380,7 +380,12 @@ pub const GEMV_ROWS: &[u32] = &[1, 2, 4];
 /// Whether prompts on `dev` use the 8-bit products: where the integer dot
 /// product is accelerated, unless $VKLLM_INT8 says 0 (off) or 1 (on where supported).
 pub fn q8_enabled(dev: &Device) -> bool {
-    let (supported, accelerated) = dev.info().int8_dot;
+    q8_enabled_for(dev.info())
+}
+
+/// [`q8_enabled`] for a device that isn't open.
+pub fn q8_enabled_for(info: &gpu::DeviceInfo) -> bool {
+    let (supported, accelerated) = info.int8_dot;
     supported
         && match std::env::var("VKLLM_INT8").as_deref() {
             Ok("0") => false,

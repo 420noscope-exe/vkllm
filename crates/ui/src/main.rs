@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use engine::gpu::{Device, DeviceInfo, Instance};
+use engine::placement::{DeviceProfile, Placement, probe};
 use iced::widget::{button, checkbox, column, container, image, pick_list, progress_bar, row, rule, scrollable, space, text, text_input};
 use iced::{Alignment, Color, Element, Length, Subscription, Task, Theme, window};
 use registry::{Config, ModelName, Origin, Store};
@@ -52,7 +53,8 @@ enum Tab {
 
 /// Results from background threads, drained on every tick.
 enum Event {
-    Speed(usize, Option<f64>),
+    /// A device's measured speed, as the Devices tab shows it.
+    Speed(usize, String),
     SpeedDone,
     Log(String),
     ServerExited(String),
@@ -73,6 +75,7 @@ enum Message {
     Tab(Tab),
     ToggleDevice(usize, bool),
     Split(usize, String),
+    Placement(Placement),
     Measure,
     SaveDevices,
     Host(String),
@@ -151,6 +154,8 @@ struct App {
     rx: Receiver<Event>,
     instance: Option<Arc<Instance>>,
     devices: Vec<DeviceRow>,
+    /// How layers go onto two or more devices without split shares.
+    placement: Placement,
     measuring: bool,
     host: String,
     ctx: String,
@@ -201,6 +206,7 @@ impl App {
             rx,
             instance: None,
             devices: Vec::new(),
+            placement: cfg.placement.as_deref().and_then(|p| Placement::parse(p).ok()).unwrap_or_default(),
             measuring: false,
             host: cfg.host.clone().unwrap_or_else(|| "127.0.0.1:11434".into()),
             ctx: cfg.num_ctx.map(|c| c.to_string()).unwrap_or_default(),
@@ -247,7 +253,8 @@ impl App {
                             .and_then(|p| splits.get(p))
                             .map(|s| s.to_string())
                             .unwrap_or_default();
-                        DeviceRow { info, selected, split, speed: None }
+                        let speed = probe::cached(&info).map(|p| speed_text(&p));
+                        DeviceRow { info, selected, split, speed }
                     })
                     .collect();
                 app.instance = Some(instance);
@@ -293,6 +300,7 @@ impl App {
             }
             Message::ToggleDevice(i, on) => self.devices[i].selected = on,
             Message::Split(i, s) => self.devices[i].split = s,
+            Message::Placement(p) => self.placement = p,
             Message::Measure => self.measure(),
             Message::OpenSource => {
                 self.status = match open_url(SOURCE_URL) {
@@ -404,7 +412,7 @@ impl App {
             match ev {
                 Event::Speed(i, s) => {
                     if let Some(d) = self.devices.iter_mut().find(|d| d.info.index == i) {
-                        d.speed = Some(s.map_or("n/a".into(), |g| format!("{g:.0} GB/s")));
+                        d.speed = Some(s);
                     }
                 }
                 Event::SpeedDone => self.measuring = false,
@@ -520,6 +528,7 @@ impl App {
         let mut cfg = Config::load().unwrap_or_default();
         cfg.devices = spec;
         cfg.split = split;
+        cfg.placement = (self.placement != Placement::Auto).then(|| self.placement.name().to_owned());
         cfg.host = Some(self.host.trim().to_owned()).filter(|h| !h.is_empty() && h != "127.0.0.1:11434");
         cfg.num_ctx = self.ctx.parse().ok().filter(|&c| c != 0);
         cfg.keep_alive = Some(self.keep_alive.trim().to_owned()).filter(|k| !k.is_empty() && k != "5m");
@@ -534,9 +543,20 @@ impl App {
         }
         self.measuring = true;
         let tx = self.tx.clone();
+        // Measures the profile automatic placement uses (and caches it, so
+        // the next load doesn't measure again).
         std::thread::spawn(move || {
             for info in infos {
-                let s = Device::new(&instance, &info).ok().and_then(|dev| engine::kernels::read_bandwidth(&dev).ok().flatten());
+                let s = match Device::new(&instance, &info).and_then(|dev| probe::measure(&dev)) {
+                    Ok(p) => {
+                        probe::store(&info, &p);
+                        speed_text(&p)
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Event::Log(format!("[device {} not measured: {e:#}]", info.index)));
+                        "n/a".into()
+                    }
+                };
                 let _ = tx.send(Event::Speed(info.index, s));
             }
             let _ = tx.send(Event::SpeedDone);
@@ -568,6 +588,7 @@ impl App {
         if let Some(v) = split {
             cmd.arg("--split").arg(v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","));
         }
+        cmd.arg("--placement").arg(self.placement.name());
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(windows)]
         {
@@ -902,7 +923,7 @@ impl App {
                 text("Device").width(Length::Fill),
                 text("Type").width(90),
                 text("VRAM free / total").width(170),
-                text("Read speed").width(110),
+                text("Speed (read · prompt)").width(200),
                 text("Split share").width(100),
             ]
             .spacing(10)
@@ -920,7 +941,7 @@ impl App {
                     text(name).width(Length::Fill),
                     text(d.info.device_type.name()).width(90),
                     text(format!("{} / {}", human(d.info.device_local_available()), human(d.info.device_local_total()))).width(170),
-                    text(d.speed.clone().unwrap_or_else(|| "–".into())).width(110),
+                    text(d.speed.clone().unwrap_or_else(|| "–".into())).width(200),
                     text_input("auto", &d.split).on_input_maybe(d.selected.then_some(move |s| Message::Split(i, s))).width(100),
                 ]
                 .spacing(10)
@@ -928,17 +949,23 @@ impl App {
             );
         }
         let help = text(
-            "Layers are split across the selected devices. With every split share empty, vkllm measures each device's \
-             read speed at load and fills the fastest first, using only as many devices as the model needs. Shares such as \
-             3 and 1 split layers 3:1 instead.",
+            "Layers are split across the selected devices. With every split share empty, placement decides: auto predicts \
+             a 2000-token prompt and 200 generated tokens on every set of selected devices that holds the model, and uses \
+             the fastest (fewer devices when they are within 3% of it); fewest uses as few devices as hold the model; legacy fills the \
+             fastest device first, by read speed. Shares such as 3 and 1 split layers 3:1 instead. Measure speed times each \
+             selected device (read speed of 4-bit weights, and prompt speed in multiply-adds per second) for auto placement, \
+             which otherwise measures a device the first time it needs it; either way the result is kept.",
         )
         .size(13)
         .color(Color::from_rgb(0.7, 0.7, 0.75));
         let actions = row![
+            text("Placement"),
+            pick_list(Placement::ALL, Some(self.placement), Message::Placement).width(110),
             button(text(if self.measuring { "Measuring…" } else { "Measure speed" })).on_press_maybe((!self.measuring).then_some(Message::Measure)),
             button(text("Save as default")).style(button::success).on_press(Message::SaveDevices),
         ]
-        .spacing(10);
+        .spacing(10)
+        .align_y(Alignment::Center);
         column![scrollable(list).height(Length::Fill), help, actions].spacing(12).into()
     }
 
@@ -1404,4 +1431,12 @@ mod tests {
         unsafe { std::env::remove_var("VKLLM_MODELS") };
         std::fs::remove_dir_all(&dir).unwrap();
     }
+}
+
+/// A device's speed as the Devices tab shows it: how fast it reads 4-bit
+/// (Q4_K) weights for one token, and how many multiply-adds per second it
+/// does on them for a 512-token prompt.
+fn speed_text(p: &DeviceProfile) -> String {
+    let (read, prompt) = p.headline();
+    format!("{:.0} GB/s · {:.1} T/s", read / 1e9, prompt / 1e12)
 }

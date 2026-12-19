@@ -17,7 +17,7 @@ pub mod trace;
 
 pub use ash::vk;
 pub use command::Recorder;
-pub use device::Device;
+pub use device::{Device, cache_dir};
 pub use instance::{DeviceInfo, DeviceType, HeapInfo, Instance, Vendor};
 pub use kernel::{Access, Kernel, KernelDesc};
 pub use memory::{Buffer, BufferSlice, MemoryKind};

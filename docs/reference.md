@@ -12,6 +12,8 @@ overview; this page is the complete list. Facts here are taken from the source
 * [Read-only model folders](#read-only-model-folders)
 * [GPU selection (`--gpu` / `-g`)](#gpu-selection---gpu---g)
 * [Layer splitting across GPUs](#layer-splitting-across-gpus)
+  * [Automatic placement](#automatic-placement)
+  * [Legacy placement](#legacy-placement)
 * [Memory: weights, KV cache and scratch buffers](#memory-weights-kv-cache-and-scratch-buffers)
   * [Allocation blocks](#allocation-blocks)
     * [Finding a load crash](#finding-a-load-crash)
@@ -56,16 +58,23 @@ Global flags, accepted before or after any subcommand:
 | `--models <DIR>` | Model directory for this run. Repeatable; the first receives downloads, the rest are read-only. Overrides `$VKLLM_MODELS` and `vkllm config models`. |
 | `--help`, `-h` / `--version`, `-V` | Help / version (clap). |
 
-### `vkllm devices [-v]`
+### `vkllm devices [-v] [--measure]`
 
 Lists every Vulkan device: index, name, type, vendor, free / total VRAM,
 driver, and `[unusable: why]` for devices that can't run vkllm (needs Vulkan
 1.1, a compute queue, subgroup arithmetic in compute shaders and large enough
-compute limits).
+compute limits). Under each usable GPU it shows the speed profile [automatic
+placement](#automatic-placement) uses, if one was measured: read rates in GB/s
+of a one-token matrix-vector product per weight type, prompt multiply-adds per
+second per weight type at 512 tokens (matrices of 4,096 rows), the prompt
+attention rate, the GPU time a kernel launch adds, a submission's round trip,
+and copies to and from host memory. Without a profile it says `speeds: not
+measured yet`.
 
 | flag | meaning |
 |---|---|
-| `-v`, `--verbose` | Also the UUID, Vulkan version, subgroup size, max workgroup size, shared memory, max storage-buffer range, max allocation, int8 dot product support (`accelerated`, `supported, not accelerated` or `not supported`), every memory heap (size, budget, used, device-local) and every memory type. |
+| `-v`, `--verbose` | Also the UUID, Vulkan version, subgroup size, max workgroup size, shared memory, max storage-buffer range, max allocation, int8 dot product support (`accelerated`, `supported, not accelerated` or `not supported`), every memory heap (size, budget, used, device-local) and every memory type; and every measured weight type, with prompt rates at every token count (16 to 512) for dense and expert products. |
+| `--measure` | Measure every usable GPU's profile again (a few seconds each) and save it, replacing the cached one. A device without GPU timestamps can't be measured and says why. |
 
 ### `vkllm run <MODEL> [PROMPT]`
 
@@ -76,7 +85,8 @@ or a path to a `.gguf` file. A name that isn't downloaded yet is pulled first.
 | flag | default | meaning |
 |---|---|---|
 | `-g`, `--gpu <SPEC>` | `auto` | Devices to use, see [GPU selection](#gpu-selection---gpu---g). `auto` uses the devices (and split) saved in the config file, if any, else every usable GPU. |
-| `--split <A,B,…>` | speed-aware | Relative share of layers per device, in `--gpu` order. See [Layer splitting](#layer-splitting-across-gpus). |
+| `--split <A,B,…>` | by `--placement` | Relative share of layers per device, in `--gpu` order. See [Layer splitting](#layer-splitting-across-gpus). |
+| `--placement <RULE>` | `$VKLLM_PLACEMENT`, config, `auto` | How layers go onto two or more devices without `--split`: `auto`, `fewest` or `legacy`, see [Automatic placement](#automatic-placement). |
 | `--ctx <N>` | `0` | Context length in tokens. `0` picks one from total VRAM, see [Context length](#context-length-truncation-and-context-shift). |
 | `--batch <N>` | `512` | Most prompt tokens per forward pass (clamped to 1..4096). Larger batches use more scratch memory. |
 | `--temperature <T>` | model / 0.8 | Sampling temperature; 0 is greedy. |
@@ -104,6 +114,14 @@ forgets the history (keeping the system prompt), and a line starting with
 Reasoning is printed dimmed on a terminal, under `Thinking...`; tool calls
 are printed as `[tool call] name(arguments)`.
 
+With [automatic placement](#automatic-placement) on two or more devices, the
+load prints `placement auto: devices 1 > 2, predicted 2000-token prompt N
+tok/s, generation N tok/s`: the devices in pipeline order (the output device
+last) and the speeds predicted for the reference request; `(N better-ranked
+arrangements didn't fit when loaded)` follows when the first ones failed to
+allocate. With `$VKLLM_VERBOSE` set, every candidate is listed first, as by
+[`vkllm place`](#vkllm-place-model).
+
 The load line shows, per device: its index and name, its layer range
 (`+ output` on the device with the output matrix), weight, KV-cache and scratch
 bytes, `(weights, kv, scratch in system memory)` naming whichever of them
@@ -119,7 +137,8 @@ Measures prompt processing and generation speed. Runs one warm-up pass, then
 | flag | default | meaning |
 |---|---|---|
 | `-g`, `--gpu <SPEC>` | `auto` | As for `run` (including the saved config). |
-| `--split <A,B,…>` | speed-aware | As for `run`. |
+| `--split <A,B,…>` | by `--placement` | As for `run`. |
+| `--placement <RULE>` | `$VKLLM_PLACEMENT`, config, `auto` | As for `run`. |
 | `-p`, `--prompt <N>` | `512` | Prompt tokens per pass (must be at least 1). |
 | `-n`, `--gen <N>` | `128` | Generated tokens per pass. |
 | `-r`, `--reps <N>` | `5` | Measured passes (must be at least 1). |
@@ -133,6 +152,14 @@ context of `-p` tokens: `-p 6000` measures long-context decoding too. The
 context is `p + n + 16` tokens (at least 256). There is no `--validate` or
 `--profile` here; use `run -v --profile` for a breakdown.
 
+`bench` loads the model as `run` does, its draft model and prediction head
+included, so it places layers the same way; its generation never drafts (it
+measures plain decoding, one token at a time). With automatic placement on
+two or more devices it ends with `planner predicted (pp2000/tg200)`: the
+speeds the planner predicted for its reference request, which is not
+`-p`/`-n` (prompt speed depends on the prompt's length, so compare with `-p
+2000`).
+
 Single runs vary a lot on laptops and shared machines (clock scaling, other
 work on the memory bus); compare best or median of several reps.
 
@@ -145,7 +172,8 @@ for the endpoint list). One request runs at a time; others queue.
 |---|---|---|
 | `--host <ADDR>` | `$OLLAMA_HOST`, config, `127.0.0.1:11434` | Address: `host`, `host:port`, `:port`, `[v6]:port`, optional `http://`/`https://` prefix. A host without a port gets 11434; `:port` binds 127.0.0.1. |
 | `-g`, `--gpu <SPEC>` | `$VKLLM_DEVICES`, config, every GPU | Devices, see [GPU selection](#gpu-selection---gpu---g). |
-| `--split <A,B,…>` | `$VKLLM_SPLIT`, config, speed-aware | Layer shares. |
+| `--split <A,B,…>` | `$VKLLM_SPLIT`, config, by `--placement` | Layer shares. |
+| `--placement <RULE>` | `$VKLLM_PLACEMENT`, config, `auto` | How layers go onto two or more devices without a split, as for `run`. Each load prints its placement line in the log. |
 | `--ctx <N>` | `$OLLAMA_CONTEXT_LENGTH`, config, `0` | Default context length; `0` = by VRAM. A request's `options.num_ctx` overrides it for that load. |
 | `--batch <N>` | `512` | Default prompt batch; `options.num_batch` overrides it. |
 | `--keep-alive <DUR>` | `$OLLAMA_KEEP_ALIVE`, config, `5m` | How long an idle model stays loaded. Seconds (`300`), or units `h`, `m`, `s`, `ms` combined (`1h30m`, `2.5s`); `0` unloads right after each request; any negative value keeps it forever. A request's `keep_alive` overrides it. |
@@ -164,6 +192,51 @@ when a load happens anyway. A model created from another one with the same
 weights (`/api/create`) reuses the loaded GPU copy and KV cache. Loading
 another model, or an image model, unloads the current one first. A request
 that panics unloads the model so the next one starts clean.
+
+### `vkllm place <MODEL>`
+
+Shows where a model's layers would go on the selected devices, and why,
+without loading the model: the table [automatic
+placement](#automatic-placement) decides from. A device without a speed
+profile is measured first, and the model's layers are timed on a type of
+device the first time (one layer at a time is loaded for that; both are
+cached). It plans even where a load wouldn't (one device, `--placement
+legacy`), to show the numbers, and says so.
+
+| flag | default | meaning |
+|---|---|---|
+| `-g`, `--gpu <SPEC>` | `auto` | Devices to choose from, as for `run` (including the saved config). |
+| `--placement <RULE>` | `$VKLLM_PLACEMENT`, config, `auto` | The rule to pick by. |
+| `--ctx <N>` | `0` | Context length; `0` is automatic, as for `run`. |
+| `--batch <N>` | `512` | Prompt batch size, as for `run`. |
+
+The first line names the rule and the reference request (`$VKLLM_PLACE_REQUEST`)
+and whether the draft model was left out because it fits nowhere beside the
+model. Then one line per candidate, the pick first (`*`), then the order a load
+tries them in: the devices in pipeline order (`1>2`: device 1 holds the first
+layers, device 2 the rest and the output), each one's layer range, the
+context, the predicted prompt and generation speeds and the whole request's
+seconds, and why it lost (`N% slower than the fastest (fewer devices win
+within 3%)`, `N% faster than the pick, within the 3% where fewer devices
+win`, `N% slower than the pick`, `as fast as the pick (the selection order
+decides)`, or `more devices than the pick` under `fewest`). Under each, the memory it needs on each device and that device's
+free memory. Device sets that can't hold the model follow with `-` and the
+reason. A model nothing holds ends with a line saying a load would place it by
+free memory, partly in system memory.
+
+```text
+$ vkllm place qwen3-coder:30b --gpu all
+placement auto: predicted time of a 2000-token prompt and 200 generated tokens
+  *  devices 0>1>2     layers 0..5 5..26 26..48  ctx 262144  prompt    897 tok/s  gen   42.2 tok/s     6.97 s  pick
+      memory 0: 5.0 GB of 5.7 GB free, 1: 20.0 GB of 24.0 GB free, 2: 21.4 GB of 24.0 GB free
+     devices 0>2>1     layers 0..5 5..26 26..48  ctx 262144  prompt    895 tok/s  gen   42.1 tok/s     6.98 s  as fast as the pick (the selection order decides)
+     ...
+     devices 1>2       layers 0..24 24..48       ctx 251904  prompt    833 tok/s  gen   41.5 tok/s     7.22 s  4% slower than the fastest (fewer devices win within 3%)
+     ...
+     devices 1         layers 0..48              ctx  24576  prompt    664 tok/s  gen   41.6 tok/s     7.82 s  12% slower than the fastest (fewer devices win within 3%)
+     ...
+  -  devices 0         doesn't hold the model even with a 4096-token context
+```
 
 ### `vkllm pull <MODEL>`
 
@@ -201,9 +274,19 @@ directory is [read-only](#read-only-model-folders).
 
 ### `vkllm-ui`
 
-The desktop window (see README). It saves `devices`, `split`, `host`,
-`num_ctx` and `keep_alive` into the config file, and runs `vkllm serve` (the
-binary next to it) as a child process.
+The desktop window (see README). It saves `devices`, `split`, `placement`,
+`host`, `num_ctx` and `keep_alive` into the config file, and runs `vkllm
+serve` (the binary next to it) as a child process, with `--placement` set to
+the Devices tab's choice.
+
+The Devices tab lists every device with its free and total VRAM and its
+speed: the read rate of 4-bit (Q4_K) weights for one token and the
+multiply-adds per second on them for a 512-token prompt (`199 GB/s · 3.6
+T/s`), from the cached [speed profile](#automatic-placement), or `–` without
+one. **Placement** chooses `auto`, `fewest` or `legacy` for loads without
+split shares. **Measure speed** measures the selected devices' profiles again
+and saves them (as `vkllm devices --measure` does); a device that can't be
+measured shows `n/a` and the reason goes to the log.
 
 The **Model folders** section at the top of the Models tab shows and edits the
 config file's `models` list, the same setting as `vkllm config models`:
@@ -247,7 +330,10 @@ User-facing:
 |---|---|---|---|
 | `VKLLM_MODELS` | all commands, UI | path list (`;` on Windows, `:` elsewhere) | Model directories, as `--models`. Wins over the saved list, which `vkllm-ui` then shows but can't edit. |
 | `VKLLM_CONFIG` | all commands, UI | file path | Config file location. |
-| `VKLLM_CACHE` | all GPU work | directory | Pipeline cache directory (default `$XDG_CACHE_HOME/vkllm`, `~/.cache/vkllm`, `%LOCALAPPDATA%\vkllm\cache`). |
+| `VKLLM_CACHE` | all GPU work | directory | Cache directory (default `$XDG_CACHE_HOME/vkllm`, `~/.cache/vkllm`, `%LOCALAPPDATA%\vkllm\cache`): pipeline caches, the device speed profiles (`devices.json`) and the layer timings (`layers.json`) of [automatic placement](#automatic-placement). Deleting a file there only makes vkllm measure again. |
+| `VKLLM_PLACEMENT` | `run`, `bench`, `serve`, `place` | `auto`, `fewest`, `legacy` | Default `--placement` (case-insensitive; any other value is an error). |
+| `VKLLM_PLACE_REQUEST` | `run`, `bench`, `serve`, `place` | `prompt,generated`, e.g. `2000,200` | The reference request [automatic placement](#automatic-placement) predicts (default 2,000 prompt tokens and 200 generated); the prompt must be at least 1. Anything else is an error. |
+| `VKLLM_LAYER_TIMING` | `run`, `bench`, `serve`, `place` | `0` | Don't time the model's layers for automatic placement; predict from the device profiles alone (less accurate, mostly for mixture-of-experts models). |
 | `VKLLM_BLOCK_MB` | all GPU work | MiB, positive integer | Largest memory block buffers are packed into (default 64, never above the device's `maxMemoryAllocationSize`); `1024` restores the old size. Any other value fails every allocation with an error naming the variable. See [Allocation blocks](#allocation-blocks). |
 | `VKLLM_DEVICES` | `serve` | device spec | Default `--gpu`. |
 | `VKLLM_SPLIT` | `serve` | `3,1` | Default `--split`; an unparsable value is an error. |
@@ -283,7 +369,7 @@ Diagnostics:
 | `VKLLM_DRAFT_TIMING` | `run` and `serve` with a draft model or prediction head: print the time spent drafting and verifying, and the [draft length](#draft-length) tuner's step times and acceptance counts. |
 | `VKLLM_PROFILE_PROMPT` | With `--profile`: also count prompt batches, which `--profile` otherwise skips. The "per generated token" averages then cover every batch (plain path only, not pipelined prompts). |
 | `VKLLM_IMAGE_SYNC` | Image models: wait for each piece of GPU work, print per-stage submissions, total and slowest time, and name the stage that fails. Slower. |
-| `VKLLM_VERBOSE` | Print total load time (LLM and image models); for Z-Image also the placement and each device's weights in VRAM and host memory; for models with a vision projector each image's token grid and encoder time (and each sound file's tokens and encoder time); for Llama 3.2 Vision each image's tokens and encoder time. |
+| `VKLLM_VERBOSE` | Print [automatic placement](#automatic-placement)'s table of candidates at each load (as `vkllm place` shows it); total load time (LLM and image models); for Z-Image also the placement and each device's weights in VRAM and host memory; for models with a vision projector each image's token grid and encoder time (and each sound file's tokens and encoder time); for Llama 3.2 Vision each image's tokens and encoder time. |
 | `VKLLM_LOAD_TRACE=<file>` | LLM loading: append each allocation, tensor upload and copy to `<file>`, flushed to disk line by line so the last step before a system crash survives. Slower loads. See [Finding a load crash](#finding-a-load-crash). |
 
 Build, UI and tests:
@@ -329,7 +415,8 @@ Build, UI and tests:
 | `VKLLM_TEST_QWEN35_MTP=<file.gguf>` | `qwen35_mtp` test: a Qwen 3.6 GGUF with a multi-token prediction block (qwen3.6:27b or 35b), whole: with `VKLLM_TEST_QWEN35_MTP_REF`, the trunk's pick and the head's three drafts and their logits against llama.cpp (prompts in batches of 16 and of 512); greedy output with 1, 2 and 4 drafts against plain; and drafts with one wrong token at every place, after which the recurrent states and the head's cache must match a fresh run's. |
 | `VKLLM_TEST_QWEN35_MTP_REF=<dir>` | `qwen35_mtp` test: `ref.log` from llama.cpp's head run as its `draft-mtp` driver does (lines `IDS n: <ids>`, `NEXT <id>`, `DRAFTS: <ids>`) and `draft_logits.bin`, the head's f32 logits for each draft. Drafts must be llama.cpp's, logits within a tenth of their range (mean within a fiftieth). |
 | `VKLLM_TEST_GREEDY_MIN=<n>` | `qwen35`, `minicpm5`, `inkling`, `vision`, `audio` and `gemma4_e4b` tests: how many of llama.cpp's greedy tokens vkllm's continuation must repeat before it may part (default: all of them). A near-tie between two tokens, such as 0.06 apart in a logit range of 38, can flip with rounding. |
-| `VKLLM_TEST_DEVICES=<i,j>` | `qwen4`, `qwen35`, `vision`, `audio`, `gemma4_e4b` and `qwen35_mtp` tests: the devices to load on (default: every usable one). |
+| `VKLLM_TEST_DEVICES=<i,j>` | `qwen4`, `qwen35`, `vision`, `audio`, `gemma4_e4b`, `qwen35_mtp` and `placement` tests: the devices to load on (default: every usable one). |
+| `VKLLM_TEST_PLACEMENT=a,b` | `placement` test: models (names in the model store, loaded with their draft models and projectors, or GGUF paths) to place automatically on `VKLLM_TEST_DEVICES`: the load must use the planned devices and layers with nothing in system memory, and give the same logits as `fewest`. |
 | `VKLLM_TEST_WINDOW=<n>` | Loading: overrides the sliding-window size of every windowed layer (tests use it to make Gemma 3's and 4's ring caches wrap on short inputs; it changes the model's output, so not for real use). |
 | `VKLLM_GPTOSS_OLD`, `VKLLM_GPTOSS_NEW` | `gptoss_compat` test: the two gpt-oss conversions to compare. |
 | `VKLLM_TEMPLATE_DIR=<dir>` | `templates` test: directory of Ollama `*.template` files. |
@@ -345,6 +432,7 @@ Every key is optional:
   "models": ["/mnt/big/ollama"],
   "devices": "0,2",
   "split": [3, 1],
+  "placement": "auto",
   "host": "0.0.0.0:11434",
   "num_ctx": 8192,
   "keep_alive": "30m"
@@ -361,7 +449,9 @@ First match wins:
 | setting | `serve` | `run` / `bench` |
 |---|---|---|
 | devices | `--gpu`, `$VKLLM_DEVICES`, config `devices`, every GPU | `--gpu` (unless `auto`), config `devices`, every GPU |
-| split | `--split`, `$VKLLM_SPLIT`, config `split`, speed-aware | `--split`, config `split` (only with `--gpu auto` and saved devices), speed-aware |
+| split | `--split`, `$VKLLM_SPLIT`, config `split`, by placement | `--split`, config `split` (only with `--gpu auto` and saved devices), by placement |
+| placement | `--placement`, `$VKLLM_PLACEMENT`, config `placement`, `auto` | same |
+| reference request | `$VKLLM_PLACE_REQUEST`, 2,000 + 200 tokens | same |
 | context | request `num_ctx`, `--ctx`, `$OLLAMA_CONTEXT_LENGTH`, config `num_ctx`, by VRAM | `--ctx`, by VRAM (bench: fixed) |
 | address | `--host`, `$OLLAMA_HOST`, config `host`, `127.0.0.1:11434` | |
 | keep-alive | request `keep_alive`, `--keep-alive`, `$OLLAMA_KEEP_ALIVE`, config, `5m` | |
@@ -410,9 +500,11 @@ order, without duplicates (`engine/src/devices.rs`):
 | a number | the device with that index in `vkllm devices` |
 | anything else | devices whose vendor equals it (`nvidia`, `amd`, `intel`, `mesa`, case-insensitive), whose name contains it (case-insensitive: `1070`, `"arc a770"`), or whose UUID starts with it (4+ characters; stable across reboots and reordering) |
 
-A part that matches nothing, or matches an unusable device, is an error. The
-order of the spec is the order of the layer split (unless the speed-aware
-placement moves the fastest device last, below). FLUX.2 [klein] uses only the
+A part that matches nothing, or matches an unusable device, is an error. With
+`--split` the order of the spec is the order of the layer split; [automatic
+placement](#automatic-placement) picks the devices and their order itself
+(keeping the spec's order apart from the output device), and [legacy
+placement](#legacy-placement) moves the fastest device last. FLUX.2 [klein] uses only the
 first device of the spec (default: the GPU with the most free VRAM); Z-Image is
 placed across the spec's devices in order (default: every GPU, most free VRAM
 first), see [Image generation](#image-generation).
@@ -425,36 +517,201 @@ holds the output norm and output matrix. A forward pass runs the devices in
 order and hands the hidden state (`n_tokens × n_embd` f32) to the next one
 through host memory, so any mix of vendors works and nothing needs
 peer-to-peer support. Because devices run one after another, time per token
-is the sum of each device's share: spreading a model wider adds hand-offs, not
-speed. While one device computes, the next one's commands are already being
+is the sum of each device's share: spreading a model wider adds hand-offs,
+not speed. Prompts are the exception: their [micro-batches are
+pipelined](#pipelined-prompts-across-devices), so several devices compute at
+once. While one device computes, the next one's commands are already being
 recorded.
 
-How the ranges are chosen (`engine/src/model.rs`):
+How the ranges are chosen (`engine/src/placement.rs`, `engine/src/model/place.rs`):
 
 1. **Explicit `--split`**: one value per selected device, all ≥ 0, at least one
    > 0. Layers are dealt out in order so each device's share of layer bytes
    (weights + KV cache) matches its share of the values; the last device takes
    whatever is left. A device whose range comes out empty is not used, except
    the last.
-2. **Speed-aware (default with 2+ devices, no `--split`)**: at load each
-   device's read rate is measured (F16 matrix-vector products over 32 MB,
-   best of 6, at 1 and 4 rows per subgroup). If the fastest is more than 5%
-   faster than the last device, it is moved to the end, because the output
-   matrix is read every token. Then devices are filled fastest first, each up
-   to 85% of its free memory (minus scratch, and minus the output weights on
-   the last device). Devices within 5% of each other form a group; within a
-   group only as many devices as needed are used (the output device first,
-   then by free memory), sharing layers in proportion to free memory. Devices
-   that get no layers are dropped, so a small model runs on the fastest GPU
-   alone. An image encoder on the output device (a vision projector's, or
-   Llama 3.2 Vision's) must fit there too, but doesn't count when layers are
-   shared out: it costs no time per token, and moving layers for it would
-   unbalance the pipeline (gemma4:31b's prompts on two P40s ran 3.6% slower
-   when its 1.2 GB projector moved two layers off the output device).
-3. **Fallback by free memory**: if a device can't be timed (no GPU timestamps)
-   or the model doesn't fit at 85%, layers are shared in proportion to each
-   device's free memory after scratch (and the output and image encoder on the
-   last device).
+2. **[Automatic placement](#automatic-placement)** (default with 2+ devices
+   and no `--split`; `--placement auto` or `fewest`): every set of the selected
+   devices that holds the model is predicted, and one is picked.
+3. **[Legacy placement](#legacy-placement)** (`--placement legacy`, and where
+   automatic placement can't work: a device without GPU timestamps, a speed
+   test that fails, or a model that fits in no set of devices): devices filled
+   by measured read speed, else by free memory.
+
+`--split` and a single device place exactly as before automatic placement
+existed.
+
+### Automatic placement
+
+The planner predicts, for every arrangement of the selected devices that
+holds the model, the time of a **reference request**: a 2,000-token prompt
+and 200 generated tokens (`$VKLLM_PLACE_REQUEST=prompt,generated` changes
+it), close to coding and agent work. Then:
+
+* `auto` (the default) uses the **fastest arrangement**, unless one with
+  fewer devices comes within 3% of it (in requests per second): closer than
+  that, the predictions can't tell them apart, and fewer devices leave the
+  others free. So three cards 14% faster than one and 6% faster than two
+  give three; three cards 2% faster than two give two. Among arrangements
+  with that many devices, the fastest wins; within 0.5% of each other
+  (identical cards), the selection order decides. To keep a card out of
+  automatic placement, leave it out of `--gpu` (or untick it in
+  `vkllm-ui`'s Devices tab).
+* `fewest` uses as few devices as hold the model, the fastest of those.
+* `legacy` places as vkllm did before ([Legacy placement](#legacy-placement)).
+
+The setting comes from `--placement` (`run`, `bench`, `serve`, `place`), else
+`$VKLLM_PLACEMENT`, else the config file's `placement` (which `vkllm-ui`'s
+Devices tab saves), else `auto`.
+
+**Candidates.** Every non-empty subset of the selected devices, with each
+member as the output device (the one holding the output matrix, last in the
+pipeline); the others keep their order in `--gpu`. Three devices give 12
+candidates. For each, layer ranges start from three arrangements (as many
+layers as fit on each device from the front, the same from the back, and
+shares in proportion to each device's prompt speed, clamped to memory), and
+one boundary at a time moves by one layer while the predicted time improves.
+
+**Memory.** Every device's layers (weights and KV cache or recurrent state),
+its scratch buffers (counted as `Shard::create` allocates them), and on the
+output device the output weights, a prediction head, an image or audio
+encoder and the draft model's room must fit in 95% of its free memory. With
+the automatic context (no `--ctx`, no `num_ctx`), each candidate gets the
+largest context it holds: the size wanted from all selected devices' VRAM
+(see [Context length](#context-length-truncation-and-context-shift)), capped
+at the training context, shrunk in steps of 1,024 tokens down to 4,096. A
+fixed context that a candidate can't hold rules it out. A one-card
+arrangement can therefore have a much shorter automatic context than a
+two-card one (qwen3-coder:30b: 24,576 tokens on one 24 GB card, 251,904 on
+two); `place` shows each.
+
+**Rules.** Some boundaries are not allowed:
+
+* A draft model runs on the output device and reads layers there: Gemma 4's
+  [draft](#speculative-decoding-with-gemma-4s-draft-model) reads the caches of
+  the last sliding-window and the last global layer, so the output device
+  starts at or before the earlier of them; Inkling 2's
+  [DSpark draft](#speculative-decoding-with-inkling-2s-draft-model) reads
+  states from across the model, so the whole model and the draft stay on one
+  device. When no arrangement holds the model with the draft's room and rule,
+  the model is planned again without them and the draft model isn't loaded
+  (a note says so; `place` says `the draft model doesn't fit beside the
+  model`).
+* Gemma 4 E2B/E4B's layers that reuse an earlier layer's KV cache stay on the
+  device of the layers they read.
+* Inkling 2's loop core (the layers that run once per pass) stays on one device.
+
+**Device speeds.** Each GPU's speed profile is measured once (a few seconds,
+after half a second of warm-up, since an idle GPU runs at low clocks) and
+cached in `devices.json` in `$VKLLM_CACHE`, keyed by the device's UUID,
+driver, VRAM size and vkllm's version: a driver update or a new vkllm
+measures again. It is measured the first time a load of two or more devices
+needs it, or by `vkllm devices --measure` or the UI's **Measure speed**. It
+holds:
+
+* matrix-vector read rates per weight type (one token: the bytes of weights
+  read per second);
+* dense prompt products per weight type at 16, 32, 64, 128, 256 and 512
+  tokens, for matrices of 1,024, 4,096 and 16,384 rows (multiply-adds per
+  second; through the 8-bit path where the load would use it), and expert
+  products (64 experts, 4 per token) at the same token counts;
+* the prompt attention rate (`flash_prefill`);
+* the GPU time a small kernel adds, a submission's round trip, and copies
+  between VRAM and host memory (the hand-off path).
+
+**Layer timing.** The profile alone misses what dominates many layers' time:
+fixed costs per kernel (expert routing, attention set-up) and the host's time
+recording commands. So the first time a model is planned on a type of
+device, one real layer of each kind (by kind, attention type, head size and
+tensor names: e.g. Gemma 4's sliding-window and global layers) is loaded
+alone and run: the reference prompt in batches of `--batch` tokens and in
+pipeline micro-batches, then generated tokens at the prompt's end, on the
+token embeddings of a short sample of prose and code (random input would
+spread a mixture of experts' tokens over every expert, which real text
+doesn't, and runs slower). Each step's submission and host copies come off;
+a second run of two neighbouring layers of one kind measures what a device
+pays once per step, which comes off each layer too. Every layer's predicted
+times are then scaled by how far its kind's measured layer was from its own
+prediction. Identical cards share the timing. It is cached in `layers.json`
+in `$VKLLM_CACHE` (the newest 64), keyed by the model file (path, size,
+modification time), the device type (name, driver, 8-bit path), vkllm's
+version, the reference request, the batch and the micro-batch; it takes a
+few seconds per kind of layer and device type, once.
+`$VKLLM_LAYER_TIMING=0` skips it (the planner then predicts from the profile
+alone, which overrated generation on mixture-of-experts models by up to 67%).
+A device whose timing fails is predicted from its profile, with a note.
+
+**Score.** For a candidate of `k` devices, where device `d` holds layers `L_d`:
+
+```text
+T_gen    = Σ_d ( rec_d + Σ_{l∈L_d} gen(d, l) + submit_d + copies_d ) + output
+T_prompt = Σ_batches ( Σ_l prompt(d, l, batch) + submit_d )              (k = 1)
+         = Σ_waves ( max_{active d} ( start_d + stage(d, micro-batch) ) + submit )  (k ≥ 2)
+score    = T_prompt(P tokens) + G · T_gen
+```
+
+`gen(d, l)` is the layer's GPU time per token (measured, or the bytes it reads
+per token at the device's rates plus its kernel launches) and `rec_d` the host
+time recording device `d`'s commands; the engine records one device's commands
+while the one before computes, but runs on one, two and three cards showed no
+gain from that, so recording counts in full. `prompt(d, l, n)` is the layer's
+products at the device's rate for `n` tokens and its attention, scaled by the
+layer timing. Gemma 4 E2B/E4B's layers that reuse an earlier layer's KV cache
+cost one generated token per batch instead: they add nothing to a cache, so on
+the output device (where they always are) a prompt batch runs them on its last
+row alone. On two or more devices the prompt runs in micro-batches
+([pipelined](#pipelined-prompts-across-devices)); in wave `w` device `i` works
+on micro-batch `w − i`, starting once the host has recorded the devices before
+it (`start_d`), and copies its input from host memory and its output back.
+
+**Loading.** The candidates are tried in their ranked order, with nothing
+allowed in system memory: one that fails to allocate (the free memory changed,
+or the estimate was short) is skipped with a note, and the next is tried; the
+placement line then says how many were skipped. When none loads, or none
+holds the model, the model is placed by [legacy placement](#legacy-placement),
+with what doesn't fit in system memory (and a warning), as before.
+
+**How good the predictions are.** Checked with `vkllm bench -p 2000 -n 128`
+on 17 models and three cards of two kinds, on one, two and three of them: the pick's
+predicted prompt and generation speeds came within 10% of the measured ones
+for most models, and within 20% for all but two (whose predictions were up to
+28% too fast). No pick was slower on the reference request than what
+[legacy placement](#legacy-placement) chose on the same cards. The planner
+ignores speculative decoding (it predicts plain generation).
+
+**Seeing it.** `vkllm place <model>` shows the whole table without loading
+the model; `$VKLLM_VERBOSE` prints it at each load; `run`, `bench` and the
+server's log print the placement line (see [`run`](#vkllm-run-model-prompt)).
+
+### Legacy placement
+
+`--placement legacy`, and the fallback when automatic placement can't work:
+
+1. **Speed-aware**: at load each device's read rate is measured (F16
+   matrix-vector products over 32 MB, best of 6, at 1 and 4 rows per
+   subgroup). If the fastest is more than 5% faster than the last device, it
+   is moved to the end, because the output matrix is read every token. Then
+   devices are filled fastest first, each up to 85% of its free memory (minus
+   scratch, and minus the output weights on the last device). Devices within
+   5% of each other form a group; within a group only as many devices as
+   needed are used (the output device first, then by free memory), sharing
+   layers in proportion to free memory. Devices that get no layers are
+   dropped, so a small model runs on the fastest GPU alone. An image encoder
+   on the output device (a vision projector's, or Llama 3.2 Vision's) must fit
+   there too, but doesn't count when layers are shared out: it costs no time
+   per token, and moving layers for it would unbalance the pipeline
+   (gemma4:31b's prompts on two P40s ran 3.6% slower when its 1.2 GB
+   projector moved two layers off the output device). Inkling 2 with its
+   draft model goes whole onto the last device when it fits there.
+2. **By free memory**: if a device can't be timed (no GPU timestamps) or the
+   model doesn't fit at 85%, layers are shared in proportion to each device's
+   free memory after scratch (and the output and image encoder on the last
+   device).
+
+Reading speed alone misjudges mixed cards: a card can read memory faster than
+another and still compute prompts at half its speed. Legacy placement put
+models on such a card and one of the others, which ran slower than the other
+card alone (gemma4:26b: 541 tok/s prompt instead of 599, 2,000 tokens).
 
 ## Memory: weights, KV cache and scratch buffers
 
@@ -1305,7 +1562,9 @@ is in `engine/src/model/inkling.rs`, after llama.cpp's
 * **Placement**: the loop core must sit on one device (a device boundary
   that would fall inside it moves to its nearer end); with the draft model
   the whole model must (the draft reads states from inside the core and
-  after the last layer), and goes onto the last device when it fits, see
+  after the last layer), so [automatic placement](#automatic-placement) puts
+  the model and its draft on one device ([legacy](#legacy-placement): on the
+  last device, when it fits there), see
   [its draft model](#speculative-decoding-with-inkling-2s-draft-model).
   On a 24 GB Tesla P40 the model takes 17.1 GB of weights, so one card
   holds it.
@@ -1871,9 +2130,11 @@ in `engine/src/model/draft.rs`, after llama.cpp's `gemma4-assistant.cpp` and
   that reads each weight once for up to 8 tokens, 2 rows per subgroup (with
   the batched matmul, a 4-token verify on gemma4:31b took 1.1 s, now 0.36 s;
   one token takes 0.125 s).
-* `run` and `serve` keep room for the draft on the last device when placing
-  layers (`LoadOptions::draft`: its weights, about 5% for layout and 64 MiB
-  of buffers).
+* `run`, `bench` and `serve` keep room for the draft on the last device when
+  placing layers (`LoadOptions::draft`: its weights, about 5% for layout and
+  64 MiB of buffers), and [automatic placement](#automatic-placement) keeps
+  the layers whose caches it reads there too. When no arrangement holds the
+  model with that room, the draft isn't loaded.
 
 Default: with `VKLLM_DRAFT` unset it drafts up to 3 tokens at temperature
 ≤ 0.5 and is off above that. Measured with fixed counts on gemma4:31b over

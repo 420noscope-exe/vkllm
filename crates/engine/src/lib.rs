@@ -14,6 +14,7 @@ pub mod gemma_vision;
 pub mod inkling_vision;
 pub mod model;
 pub mod output;
+pub mod placement;
 pub mod prompt;
 pub mod qwen_vision;
 pub mod reference;

@@ -160,6 +160,7 @@ impl Model {
     /// Loads a draft model onto the last device: Gemma 4's
     /// (`gemma4-assistant` GGUF) or Inkling 2's (`dflash`, see `spark`).
     pub fn load_draft(&mut self, path: &std::path::Path) -> Result<()> {
+        ensure!(self.draft_room, "it doesn't fit beside the model in VRAM, so no room was kept for it");
         let gguf = GgufFile::open(path)?;
         let arch = gguf.get_str("general.architecture").unwrap_or_default().to_owned();
         if arch == "dflash" {

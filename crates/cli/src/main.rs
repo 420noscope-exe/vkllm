@@ -24,16 +24,24 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// List Vulkan devices.
+    /// List Vulkan devices, with the speeds automatic placement uses.
     Devices {
-        /// Also show memory types and limits.
+        /// Also show memory types and limits, and every measured speed.
         #[arg(short, long)]
         verbose: bool,
+        /// Measure every usable GPU's speeds again and save them (see
+        /// `vkllm place`); otherwise the cached ones are shown.
+        #[arg(long)]
+        measure: bool,
     },
     /// Chat with a model, or complete one prompt.
     Run(RunArgs),
     /// Measure prompt-processing and generation speed.
     Bench(run::BenchArgs),
+    /// Show where a model's layers would go on the selected devices, and
+    /// why: every candidate set of devices with its memory, predicted
+    /// speeds and the reason it lost (nothing is loaded).
+    Place(run::PlaceArgs),
     /// Serve the Ollama-compatible API (default 127.0.0.1:11434, or $OLLAMA_HOST).
     Serve(ServeArgs),
     /// Remove a model.
@@ -88,11 +96,12 @@ fn main() -> Result<()> {
     }
     let store = Store::open(&cli.models_dir)?;
     match cli.command {
-        Command::Devices { verbose } => cmd_devices(verbose),
+        Command::Devices { verbose, measure } => cmd_devices(verbose, measure),
         Command::Pull { model } => cmd_pull(&store, &model),
         Command::Run(args) => run::cmd_run(&store, args),
         Command::Serve(args) => cmd_serve(store, args),
         Command::Bench(args) => run::cmd_bench(&store, args),
+        Command::Place(args) => run::cmd_place(&store, args),
         Command::Config { .. } => unreachable!(),
         Command::Rm { models } => {
             for m in models {
@@ -120,9 +129,14 @@ struct ServeArgs {
     /// (default: $VKLLM_DEVICES, else the devices saved by `vkllm-ui`, else every GPU).
     #[arg(long, short = 'g')]
     gpu: Option<String>,
-    /// Relative share of layers per device, e.g. `3,1` (default: $VKLLM_SPLIT, else the saved split, else speed-aware placement).
+    /// Relative share of layers per device, e.g. `3,1` (default: $VKLLM_SPLIT, else the saved split, else by `--placement`).
     #[arg(long, value_delimiter = ',')]
     split: Option<Vec<f32>>,
+    /// How layers go onto two or more devices without a split: `auto`,
+    /// `fewest` or `legacy`, as for `run` (default: $VKLLM_PLACEMENT, else
+    /// the saved setting, else `auto`).
+    #[arg(long)]
+    placement: Option<engine::placement::Placement>,
     /// Default context length (default: $OLLAMA_CONTEXT_LENGTH, else by VRAM: 4K under 24 GiB, 32K under 48 GiB, else 256K).
     #[arg(long)]
     ctx: Option<usize>,
@@ -165,9 +179,11 @@ fn cmd_serve(store: Store, a: ServeArgs) -> Result<()> {
             Err(_) => saved.split,
         },
     };
+    let placement = engine::placement::Placement::resolve(a.placement, saved.placement.as_deref())?;
     let cfg = server::ServerConfig {
         devices,
         split,
+        placement,
         num_ctx: ctx,
         num_batch: a.batch,
         keep_alive,
@@ -255,8 +271,8 @@ fn cmd_inspect(store: &Store, model: &str, tensors: bool) -> Result<()> {
     Ok(())
 }
 
-/// `vkllm devices [-v]`.
-fn cmd_devices(verbose: bool) -> Result<()> {
+/// `vkllm devices [-v] [--measure]`.
+fn cmd_devices(verbose: bool, measure: bool) -> Result<()> {
     let instance = gpu::Instance::new(false)?;
     let devices = instance.devices()?;
     println!("{:<3} {:<44} {:<10} {:<7} {:>18}  {}", "#", "NAME", "TYPE", "VENDOR", "VRAM free / total", "DRIVER");
@@ -307,8 +323,60 @@ fn cmd_devices(verbose: bool) -> Result<()> {
                 println!("    type {i}: heap {heap} {flags:?}");
             }
         }
+        if d.unsupported.is_some() || d.is_cpu() {
+            continue;
+        }
+        let profile = if measure {
+            eprint!("    measuring...\r");
+            let dev = gpu::Device::new(&instance, d)?;
+            match engine::placement::probe::measure(&dev) {
+                Ok(p) => {
+                    engine::placement::probe::store(d, &p);
+                    Some(p)
+                }
+                Err(e) => {
+                    println!("    speeds: couldn't measure: {e:#}");
+                    None
+                }
+            }
+        } else {
+            engine::placement::probe::cached(d)
+        };
+        match profile {
+            Some(p) => print_profile(&p, verbose),
+            None if !measure => println!("    speeds: not measured yet (measured at the first multi-device load, or with --measure)"),
+            None => {}
+        }
     }
     Ok(())
+}
+
+/// Prints a device's speed profile: the common weight types, or every one with `verbose`.
+fn print_profile(p: &engine::placement::DeviceProfile, verbose: bool) {
+    const COMMON: [&str; 6] = ["Q4_K", "Q6_K", "Q8_0", "MXFP4", "IQ4_NL", "F16"];
+    let shown = |name: &str| verbose || COMMON.contains(&name);
+    let read: Vec<String> = p.read.iter().filter(|(t, _)| shown(t)).map(|(t, r)| format!("{t} {:.0}", r / 1e9)).collect();
+    println!("    read GB/s (one token): {}", read.join(", "));
+    let last = engine::placement::PROBE_TOKENS.len() - 1;
+    if verbose {
+        let tokens: Vec<String> = engine::placement::PROBE_TOKENS.iter().map(|t| t.to_string()).collect();
+        println!("    prompt products, G multiply-adds/s at {} tokens (dense | experts):", tokens.join("/"));
+        for (t, v) in &p.dense {
+            let e = p.expert.get(t).map(|e| e.iter().map(|x| format!("{:.0}", x / 1e9)).collect::<Vec<_>>().join("/")).unwrap_or_default();
+            println!("      {t:<7} {} | {e}", v.iter().map(|x| format!("{:.0}", x / 1e9)).collect::<Vec<_>>().join("/"));
+        }
+    } else {
+        let prompt: Vec<String> = p.dense.iter().filter(|(t, _)| shown(t)).map(|(t, v)| format!("{t} {:.0}", v[last] / 1e9)).collect();
+        println!("    prompt G multiply-adds/s (512 tokens): {}", prompt.join(", "));
+    }
+    println!(
+        "    attention {:.0} G multiply-adds/s, kernel launch {:.1} µs, submission {:.0} µs, host copies {:.1} / {:.1} GB/s (out / in)",
+        p.attention / 1e9,
+        p.dispatch * 1e6,
+        p.submit * 1e6,
+        p.host_write / 1e9,
+        p.host_read / 1e9
+    );
 }
 
 /// `vkllm config [models ...]`: applies the change, then shows what is in effect.

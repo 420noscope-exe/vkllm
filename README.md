@@ -7,6 +7,11 @@ It downloads models straight from Ollama's registry and serves **Ollama's HTTP
 API** (plus the OpenAI-compatible routes), so it can replace Ollama in front of
 existing clients.
 
+![The desktop app's Chat tab: a picture of a crab carved from glowing violet ice on a frozen lake under the northern lights, made by Z-Image-Turbo](docs/vkllm-ui.png)
+
+*The [desktop app](#desktop-ui), `vkllm-ui`, after generating a picture with
+Z-Image-Turbo.*
+
 Status: working on Linux (AMD iGPU via RADV, lavapipe) and Windows (four
 NVIDIA GTX 10/16-series GPUs pooled). macOS is not a target.
 
@@ -693,6 +698,7 @@ crates/
   ui/        the `vkllm-ui` desktop window (iced)
 docs/
   reference.md       every flag, variable and mechanic
+  vkllm-ui.png       the screenshot at the top of this file
 tools/
   truncate_gguf.py   cut a registry model down to a few layers for testing
   bench_vs_ollama.py benchmark vkllm against Ollama through the same API requests

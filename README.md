@@ -105,7 +105,9 @@ All commands accept `--models <DIR>` to use other model directories for that run
 
 ### Desktop UI
 
-`vkllm-ui` (built next to `vkllm`) is a small window for everything above:
+`vkllm-ui` (built next to `vkllm`) is a small window for everything above.
+Its sidebar has four tabs and shows whether a server answers, with its version
+and address:
 
 * **Devices**: tick the GPUs to use, enter split shares (or leave them empty
   and choose the placement: `auto`, `fewest` or `legacy`), measure each
@@ -119,8 +121,9 @@ All commands accept `--models <DIR>` to use other model directories for that run
 * **Chat**: talk to a model through the running server, or generate images
   with an image model (size and steps next to the model picker).
 
-**Source code (AGPL-3.0)** in the status bar opens vkllm's source code in the
-browser.
+The status bar says what happened last; a failure shows in a banner across the
+top until you dismiss it. **Source code (AGPL-3.0)** in the status bar opens
+vkllm's source code in the browser.
 
 The server runs as a child process, so stopping it (or closing the window)
 frees all of its GPU memory. The saved defaults live in the config file

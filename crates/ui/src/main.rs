@@ -12,6 +12,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod base64;
+mod style;
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
@@ -24,8 +25,8 @@ use std::time::{Duration, Instant};
 
 use engine::gpu::{Device, DeviceInfo, Instance};
 use engine::placement::{DeviceProfile, Placement, probe};
-use iced::widget::{button, checkbox, column, container, image, pick_list, progress_bar, row, rule, scrollable, space, text, text_input};
-use iced::{Alignment, Color, Element, Length, Subscription, Task, Theme, window};
+use iced::widget::{button, checkbox, column, container, image, pick_list, progress_bar, responsive, row, rule, scrollable, space, text, text_input};
+use iced::{Alignment, Element, Length, Subscription, Task, Theme, window};
 use registry::{Config, ModelName, Origin, Store};
 use serde_json::{Value, json};
 
@@ -39,7 +40,7 @@ fn main() -> iced::Result {
         .theme(App::theme)
         .subscription(App::subscription)
         .exit_on_close_request(false)
-        .window_size((1040.0, 760.0))
+        .window_size((1280.0, 760.0))
         .run()
 }
 
@@ -106,6 +107,7 @@ enum Message {
     Shot(Tab, window::Screenshot),
     /// The status bar's **Source code** button: open [`SOURCE_URL`].
     OpenSource,
+    DismissError,
 }
 
 struct DeviceRow {
@@ -149,7 +151,10 @@ struct Turn {
 
 struct App {
     tab: Tab,
+    /// What happened last, in the status bar ([`App::say`]).
     status: String,
+    /// What failed last, in the banner above the page ([`App::fail`]).
+    error: Option<String>,
     tx: Sender<Event>,
     rx: Receiver<Event>,
     instance: Option<Arc<Instance>>,
@@ -202,6 +207,7 @@ impl App {
         let mut app = App {
             tab: Tab::Devices,
             status: String::new(),
+            error: None,
             tx,
             rx,
             instance: None,
@@ -259,14 +265,25 @@ impl App {
                     .collect();
                 app.instance = Some(instance);
             }
-            Err(e) => app.status = format!("Vulkan is not available: {e:#}"),
+            Err(e) => app.fail(format!("Vulkan is not available: {e:#}")),
         }
         app.open_store();
         (app, Task::none())
     }
 
     fn theme(&self) -> Theme {
-        Theme::Dark
+        style::theme()
+    }
+
+    /// Shows `what` in the status bar and clears an earlier failure.
+    fn say(&mut self, what: impl Into<String>) {
+        self.status = what.into();
+        self.error = None;
+    }
+
+    /// Shows a failure in the banner, until it is dismissed or something works.
+    fn fail(&mut self, what: impl Into<String>) {
+        self.error = Some(what.into());
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -302,15 +319,14 @@ impl App {
             Message::Split(i, s) => self.devices[i].split = s,
             Message::Placement(p) => self.placement = p,
             Message::Measure => self.measure(),
-            Message::OpenSource => {
-                self.status = match open_url(SOURCE_URL) {
-                    Ok(()) => format!("vkllm is free software ({}); its source code is at {SOURCE_URL}", env!("CARGO_PKG_LICENSE")),
-                    Err(e) => format!("could not open a browser ({e}); vkllm's source code is at {SOURCE_URL}"),
-                }
-            }
+            Message::OpenSource => match open_url(SOURCE_URL) {
+                Ok(()) => self.say(format!("vkllm is free software ({}). Its source code is at {SOURCE_URL}", env!("CARGO_PKG_LICENSE"))),
+                Err(e) => self.fail(format!("Could not open a browser ({e}). vkllm's source code is at {SOURCE_URL}")),
+            },
+            Message::DismissError => self.error = None,
             Message::SaveDevices => match self.save_config() {
-                Ok(p) => self.status = format!("saved to {p}; `vkllm serve` and `vkllm run` use these defaults"),
-                Err(e) => self.status = format!("not saved: {e:#}"),
+                Ok(p) => self.say(format!("Saved to {p}. `vkllm serve` and `vkllm run` use these defaults.")),
+                Err(e) => self.fail(format!("Not saved: {e:#}")),
             },
             Message::Host(s) => self.host = s,
             Message::Ctx(s) => self.ctx = s.chars().filter(char::is_ascii_digit).collect(),
@@ -331,7 +347,7 @@ impl App {
             Message::BrowseFolder => self.browse_folder(),
             Message::RemoveFolder(p) => self.remove_folder(&p),
             Message::DownloadFolder(p) => self.download_folder(&p),
-            Message::DefaultFolders => self.set_folders(Vec::new(), "model folders reset to the default".into()),
+            Message::DefaultFolders => self.set_folders(Vec::new(), "Model folders reset to the default".into()),
             Message::RestartServer => {
                 self.stop_server();
                 self.start_server();
@@ -339,10 +355,10 @@ impl App {
             Message::ConfirmDelete(name) => {
                 self.confirm_delete = None;
                 if let Some(store) = &self.store {
-                    self.status = match ModelName::parse(&name).and_then(|n| store.delete(&n)) {
-                        Ok(()) => format!("deleted {name}"),
-                        Err(e) => format!("delete failed: {e:#}"),
-                    };
+                    match ModelName::parse(&name).and_then(|n| store.delete(&n)) {
+                        Ok(()) => self.say(format!("Deleted {name}")),
+                        Err(e) => self.fail(format!("Could not delete {name}: {e:#}")),
+                    }
                 }
                 self.refresh_models();
             }
@@ -436,10 +452,10 @@ impl App {
                 Event::Health(v) => self.server_up = v,
                 Event::PullProgress(p) => self.pull = Some(p),
                 Event::PullDone(r) => {
-                    self.status = match r {
-                        Ok(()) => "pull finished".into(),
-                        Err(e) => format!("pull failed: {e}"),
-                    };
+                    match r {
+                        Ok(()) => self.say("Pull finished"),
+                        Err(e) => self.fail(format!("Pull failed: {e}")),
+                    }
                     self.pull = None;
                     self.refresh_models();
                 }
@@ -459,14 +475,14 @@ impl App {
                     self.busy = false;
                     self.progress = None;
                     match r {
-                        Ok(stats) => self.status = stats,
+                        Ok(stats) => self.say(stats),
                         Err(e) => {
-                            self.status = format!("request failed: {e}");
+                            self.fail(format!("The request failed: {e}"));
                             if let Some(t) = self.turns.last_mut()
                                 && t.content.is_empty()
                                 && t.image.is_none()
                             {
-                                t.content = format!("[error: {e}]");
+                                t.content = "[No reply: the request failed]".into();
                             }
                         }
                     }
@@ -506,7 +522,7 @@ impl App {
     fn device_args(&self) -> Result<(Option<String>, Option<Vec<f32>>), String> {
         let sel = self.selected();
         if sel.is_empty() {
-            return Err("select at least one device".into());
+            return Err("Select at least one device on the Devices tab.".into());
         }
         let all_default = self.devices.iter().all(|d| d.selected == (d.info.unsupported.is_none() && !d.info.is_cpu()));
         let spec = (!all_default).then(|| sel.iter().map(|d| d.info.index.to_string()).collect::<Vec<_>>().join(","));
@@ -517,7 +533,7 @@ impl App {
             let v: Result<Vec<f32>, _> = shares.iter().map(|s| s.parse::<f32>()).collect();
             match v {
                 Ok(v) if v.iter().all(|x| *x >= 0.0) && v.iter().any(|x| *x > 0.0) => Some(v),
-                _ => return Err("split shares must be numbers (fill in every selected device, or none)".into()),
+                _ => return Err("Split shares must be numbers. Fill in every selected device, or none.".into()),
             }
         };
         Ok((spec, split))
@@ -570,7 +586,7 @@ impl App {
         let (spec, split) = match self.device_args() {
             Ok(a) => a,
             Err(e) => {
-                self.status = e;
+                self.fail(e);
                 return;
             }
         };
@@ -609,10 +625,10 @@ impl App {
                 self.log.push_back(format!("[started server, pid {}]", child.id()));
                 *self.child.lock().unwrap() = Some(child);
                 self.server_dirs = self.store.as_ref().map(store_dirs);
-                self.status = format!("server starting on {}", self.host.trim());
+                self.say(format!("Server starting on {}", self.host.trim()));
                 self.last_health = Instant::now() - Duration::from_millis(1500);
             }
-            Err(e) => self.status = format!("could not start {}: {e}", vkllm_binary().display()),
+            Err(e) => self.fail(format!("Could not start {}: {e}", vkllm_binary().display())),
         }
     }
 
@@ -652,7 +668,7 @@ impl App {
             Err(e) => {
                 self.store = None;
                 self.folders.clear();
-                self.status = format!("model store: {e:#}");
+                self.fail(format!("Could not open the model store: {e:#}"));
             }
         }
         self.refresh_models();
@@ -686,7 +702,7 @@ impl App {
         let mut cfg = match Config::load() {
             Ok(c) => c,
             Err(e) => {
-                self.status = format!("not saved: {e:#}");
+                self.fail(format!("Not saved: {e:#}"));
                 return;
             }
         };
@@ -694,10 +710,10 @@ impl App {
         cfg.models = if dirs.len() == 1 && default.as_deref().is_some_and(|d| same_dir(d, &dirs[0])) { Vec::new() } else { dirs };
         match cfg.save() {
             Ok(path) => {
+                self.say(format!("{what}. Saved to {}", path.display()));
                 self.open_store();
-                self.status = format!("{what}; saved to {}", path.display());
             }
-            Err(e) => self.status = format!("not saved: {e:#}"),
+            Err(e) => self.fail(format!("Not saved: {e:#}")),
         }
     }
 
@@ -711,20 +727,20 @@ impl App {
         let Some(mut dirs) = self.editable_folders() else { return false };
         let p = registry::resolve_dir(Path::new(raw));
         if !p.is_dir() {
-            self.status = format!("{} is not a folder (or can't be reached)", p.display());
+            self.fail(format!("{} is not a folder, or can't be reached.", p.display()));
             return false;
         }
         if dirs.iter().any(|d| same_dir(d, &p)) {
-            self.status = format!("{} is already in the list", p.display());
+            self.fail(format!("{} is already in the list.", p.display()));
             return false;
         }
         dirs.push(p.clone());
         let n = registry::count_models(&p);
         let loose = registry::loose_gguf_count(&p);
-        let mut what = format!("added {} ({n} models)", p.display());
+        let mut what = format!("Added {} ({n} models)", p.display());
         if n == 0 && loose > 0 {
             what += &format!(
-                "; its {loose} loose .gguf file(s) aren't in Ollama's layout (manifests/ and blobs/), so they aren't listed, but `vkllm run <file.gguf>` runs them"
+                ". Its {loose} loose .gguf file(s) aren't in Ollama's layout (manifests/ and blobs/), so they aren't listed, but `vkllm run <file.gguf>` runs them"
             );
         }
         self.set_folders(dirs, what);
@@ -734,7 +750,7 @@ impl App {
     fn remove_folder(&mut self, p: &Path) {
         let Some(mut dirs) = self.editable_folders() else { return };
         dirs.retain(|d| !same_dir(d, p));
-        self.set_folders(dirs, format!("removed {} (nothing in it was deleted)", p.display()));
+        self.set_folders(dirs, format!("Removed {} (nothing in it was deleted)", p.display()));
     }
 
     /// Moves a folder to the front, where downloads go.
@@ -744,7 +760,7 @@ impl App {
         let d = dirs.remove(i);
         dirs.insert(0, d);
         let what = if registry::dir_writable(p) {
-            format!("downloads now go to {}", p.display())
+            format!("Downloads now go to {}", p.display())
         } else {
             format!("{} is first now, but it is read-only here, so pulls will fail", p.display())
         };
@@ -793,7 +809,7 @@ impl App {
                     self.chat_model = self.models.iter().find(|m| !m.image).or(self.models.first()).map(|m| m.name.clone());
                 }
             }
-            Err(e) => self.status = format!("listing models: {e:#}"),
+            Err(e) => self.fail(format!("Could not list the models: {e:#}")),
         }
     }
 
@@ -806,7 +822,7 @@ impl App {
         let parsed = match ModelName::parse(&name) {
             Ok(n) => n,
             Err(e) => {
-                self.status = format!("{e:#}");
+                self.fail(format!("{e:#}"));
                 return;
             }
         };
@@ -840,11 +856,11 @@ impl App {
             return;
         }
         let Some(model) = self.chat_model.clone() else {
-            self.status = "pick a model first".into();
+            self.fail("Pick a model first.");
             return;
         };
         if self.server_up.is_none() {
-            self.status = "start the server first (Server tab)".into();
+            self.fail("Start the server first, on the Server tab.");
             return;
         }
         let base = format!("http://{}", server_addr(&self.host));
@@ -880,51 +896,89 @@ impl App {
     }
 
     fn view(&self) -> Element<'_, Message> {
+        let page = responsive(|size| {
+            // Whole pixels: iced's software renderer leaves traces of text it
+            // removes from between two pixels.
+            let margin = ((size.width - style::CONTENT_WIDTH) / 2.0).max(0.0).floor();
+            match self.tab {
+                Tab::Devices => self.view_devices(margin),
+                Tab::Server => self.view_server(margin),
+                Tab::Models => self.view_models(margin),
+                Tab::Chat => self.view_chat(margin),
+            }
+        });
+        let status = row![
+            text(&self.status).size(style::LABEL).width(Length::Fill),
+            button(text("Source code (AGPL-3.0)").size(style::LABEL)).style(button::text).padding(0).on_press(Message::OpenSource),
+        ]
+        .spacing(10)
+        .padding([6, 16])
+        .align_y(Alignment::Center);
+        let banner = self.error.as_ref().map(|e| {
+            container(
+                row![
+                    text(e).width(Length::Fill),
+                    button(text("Dismiss").size(style::LABEL)).style(style::banner_button).on_press(Message::DismissError),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            )
+            .padding([8, 14])
+            .style(style::error_banner)
+        });
+        let main = column![].push(banner).push(page).push(rule::horizontal(1)).push(status);
+        row![self.view_sidebar(), rule::vertical(1), main].into()
+    }
+
+    /// The tabs, and what answers at the server address.
+    fn view_sidebar(&self) -> Element<'_, Message> {
         let tab = |label: &'static str, t: Tab| {
-            button(text(label)).padding([6, 16]).style(if self.tab == t { button::primary } else { button::secondary }).on_press(Message::Tab(t))
+            button(text(label).size(style::LIST_ITEM))
+                .padding([6, 12])
+                .width(Length::Fill)
+                .style(style::sidebar_item(self.tab == t))
+                .on_press(Message::Tab(t))
         };
-        let server_state = match &self.server_up {
-            Some(v) => text(format!("● server up (v{v}) at {}", self.host.trim())).color(Color::from_rgb(0.4, 0.85, 0.4)),
-            None => text("○ server stopped").color(Color::from_rgb(0.7, 0.7, 0.7)),
-        };
-        let header = row![
+        let tabs = column![
             tab("Devices", Tab::Devices),
             tab("Server", Tab::Server),
             tab("Models", Tab::Models),
             tab("Chat", Tab::Chat),
-            space().width(Length::Fill),
-            server_state
         ]
-        .spacing(8)
-        .align_y(Alignment::Center);
-        let body = match self.tab {
-            Tab::Devices => self.view_devices(),
-            Tab::Server => self.view_server(),
-            Tab::Models => self.view_models(),
-            Tab::Chat => self.view_chat(),
+        .spacing(4);
+        let server = match &self.server_up {
+            Some(v) => column![
+                text("Server running").size(style::LIST_ITEM).style(text::success),
+                text(format!("v{v} at {}", self.host.trim())).size(style::CAPTION),
+            ],
+            None => column![text("Server stopped").size(style::LIST_ITEM)],
         };
-        let status = row![
-            text(&self.status).size(13).color(Color::from_rgb(0.75, 0.75, 0.8)).width(Length::Fill),
-            button(text("Source code (AGPL-3.0)").size(13)).style(button::text).padding(0).on_press(Message::OpenSource),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center);
-        container(column![header, rule::horizontal(1), body, rule::horizontal(1), status].spacing(10))
-            .padding(14)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+        container(
+            column![
+                container(text("vkllm").size(style::SECTION_TITLE)).padding([6, 12]),
+                tabs,
+                space().height(Length::Fill),
+                rule::horizontal(1),
+                server.spacing(3).padding([6, 12]),
+            ]
+            .spacing(8),
+        )
+        .padding(10)
+        .width(style::SIDEBAR_WIDTH)
+        .height(Length::Fill)
+        .style(style::sidebar)
+        .into()
     }
 
-    fn view_devices(&self) -> Element<'_, Message> {
+    fn view_devices(&self, margin: f32) -> Element<'_, Message> {
         let mut list = column![
             row![
-                text("Use").width(50),
-                text("Device").width(Length::Fill),
-                text("Type").width(90),
-                text("VRAM free / total").width(170),
-                text("Speed (read · prompt)").width(200),
-                text("Split share").width(100),
+                heading("Use").width(28),
+                heading("Device").width(Length::Fill),
+                heading("Type").width(70),
+                heading("VRAM free / total").width(140),
+                heading("Speed (read · prompt)").width(150),
+                heading("Split share").width(80),
             ]
             .spacing(10)
         ]
@@ -932,100 +986,124 @@ impl App {
         for (i, d) in self.devices.iter().enumerate() {
             let usable = d.info.unsupported.is_none();
             let name = match &d.info.unsupported {
-                Some(why) => format!("[{}] {}  (unusable: {why})", d.info.index, d.info.name),
+                Some(why) => format!("[{}] {} (unusable: {why})", d.info.index, d.info.name),
                 None => format!("[{}] {}", d.info.index, d.info.name),
             };
             list = list.push(
                 row![
-                    container(checkbox(d.selected).on_toggle_maybe(usable.then_some(move |b| Message::ToggleDevice(i, b)))).width(50),
-                    text(name).width(Length::Fill),
-                    text(d.info.device_type.name()).width(90),
-                    text(format!("{} / {}", human(d.info.device_local_available()), human(d.info.device_local_total()))).width(170),
-                    text(d.speed.clone().unwrap_or_else(|| "–".into())).width(200),
-                    text_input("auto", &d.split).on_input_maybe(d.selected.then_some(move |s| Message::Split(i, s))).width(100),
+                    container(checkbox(d.selected).on_toggle_maybe(usable.then_some(move |b| Message::ToggleDevice(i, b)))).width(28),
+                    cell(name).width(Length::Fill),
+                    cell(if d.info.is_cpu() { "CPU".into() } else { sentence(d.info.device_type.name()) }).width(70),
+                    cell(format!("{} / {}", human(d.info.device_local_available()), human(d.info.device_local_total()))).width(140),
+                    cell(d.speed.clone().unwrap_or_else(|| "–".into())).width(150),
+                    text_input("auto", &d.split)
+                        .size(style::LIST_ITEM)
+                        .on_input_maybe(d.selected.then_some(move |s| Message::Split(i, s)))
+                        .width(80),
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center),
             );
         }
-        let help = text(
-            "Layers are split across the selected devices. With every split share empty, placement decides: auto predicts \
-             a 2000-token prompt and 200 generated tokens on every set of selected devices that holds the model, and uses \
-             the fastest (fewer devices when they are within 3% of it); fewest uses as few devices as hold the model; legacy fills the \
-             fastest device first, by read speed. Shares such as 3 and 1 split layers 3:1 instead. Measure speed times each \
-             selected device (read speed of 4-bit weights, and prompt speed in multiply-adds per second) for auto placement, \
-             which otherwise measures a device the first time it needs it; either way the result is kept.",
-        )
-        .size(13)
-        .color(Color::from_rgb(0.7, 0.7, 0.75));
-        let actions = row![
-            text("Placement"),
-            pick_list(Placement::ALL, Some(self.placement), Message::Placement).width(110),
-            button(text(if self.measuring { "Measuring…" } else { "Measure speed" })).on_press_maybe((!self.measuring).then_some(Message::Measure)),
-            button(text("Save as default")).style(button::success).on_press(Message::SaveDevices),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center);
-        column![scrollable(list).height(Length::Fill), help, actions].spacing(12).into()
-    }
-
-    fn view_server(&self) -> Element<'_, Message> {
-        let running = self.child.lock().map(|c| c.is_some()).unwrap_or(false);
-        let field = |label: &'static str, input: iced::widget::TextInput<'static, Message>| {
-            row![text(label).width(130), input.width(260)].spacing(10).align_y(Alignment::Center)
-        };
-        let external = !running && self.server_up.is_some();
-        let controls = column![
-            field("Address", text_input("127.0.0.1:11434", &self.host).on_input(Message::Host)),
-            field("Context length", text_input("auto (by VRAM)", &self.ctx).on_input(Message::Ctx)),
-            field("Keep alive", text_input("5m", &self.keep_alive).on_input(Message::KeepAlive)),
-            row![
-                button(text("Start server")).style(button::success).on_press_maybe((!running).then_some(Message::StartServer)),
-                button(text("Stop server")).style(button::danger).on_press_maybe(running.then_some(Message::StopServer)),
-                button(text("Save as default")).on_press(Message::SaveDevices),
-            ]
-            .spacing(10),
-            text(format!(
-                "Runs `{} serve` with the devices chosen on the Devices tab. Any Ollama client (Open WebUI, …) can connect to this address.",
-                vkllm_binary().display()
-            ))
-            .size(13)
-            .color(Color::from_rgb(0.7, 0.7, 0.75)),
-        ]
-        .spacing(10);
-        let controls = if external {
-            controls.push(
-                text("Another server is already answering at this address; stop it or pick another port.")
-                    .size(13)
-                    .color(Color::from_rgb(0.95, 0.7, 0.3)),
-            )
-        } else {
-            controls
-        };
-        let log = self.log.iter().fold(column![].spacing(2), |c, l| c.push(text(l).size(12).font(iced::Font::MONOSPACE)));
-        column![controls, text("Server log"), container(scrollable(log).anchor_bottom().width(Length::Fill).height(Length::Fill)).padding(6)]
-            .spacing(10)
-            .into()
-    }
-
-    fn view_models(&self) -> Element<'_, Message> {
-        let mut list = column![
-            row![text("Name").width(Length::Fill), text("Kind").width(200), text("Size").width(100), text("").width(80)].spacing(10)
+        let devices = column![
+            card(list),
+            note("Layers are split across the selected devices. Shares such as 3 and 1 split them 3:1. Leave every share empty to let placement decide."),
         ]
         .spacing(6);
+        let placement = column![
+            text("Placement"),
+            pick_list(Placement::ALL, Some(self.placement), Message::Placement).width(160),
+            note(
+                "auto predicts a 2000-token prompt and 200 generated tokens on every set of selected devices that holds the \
+                 model, and uses the fastest (fewer devices when they are within 3% of it). fewest uses as few devices as hold \
+                 the model. legacy fills the fastest device first, by read speed.",
+            ),
+        ]
+        .spacing(6);
+        let actions = column![
+            row![
+                button(text("Save as default")).style(style::primary).on_press(Message::SaveDevices),
+                button(text(if self.measuring { "Measuring…" } else { "Measure speed" }))
+                    .style(style::secondary)
+                    .on_press_maybe((!self.measuring).then_some(Message::Measure)),
+            ]
+            .spacing(8),
+            note(
+                "Measure speed times each selected device (read speed of 4-bit weights, and prompt speed in multiply-adds per \
+                 second) for auto placement, which otherwise measures a device the first time it needs it. The result is kept.",
+            ),
+        ]
+        .spacing(6);
+        let content = column![devices, placement, actions].spacing(18);
+        column![header(row![title("Devices")]), rule::horizontal(1), scrollable(centered(content, margin)).height(Length::Fill)].into()
+    }
+
+    fn view_server(&self, margin: f32) -> Element<'_, Message> {
+        let running = self.child.lock().map(|c| c.is_some()).unwrap_or(false);
+        let field = |label: &'static str, input: iced::widget::TextInput<'static, Message>, help: &'static str| {
+            column![text(label), input.padding(10), text(help).size(style::LABEL).style(text::secondary)].spacing(6).width(Length::Fill)
+        };
+        let fields = row![
+            field("Address", text_input("127.0.0.1:11434", &self.host).on_input(Message::Host), "Host and port to listen on."),
+            field("Context length", text_input("auto", &self.ctx).on_input(Message::Ctx), "In tokens. Empty picks it by VRAM."),
+            field("Keep alive", text_input("5m", &self.keep_alive).on_input(Message::KeepAlive), "How long an idle model stays loaded."),
+        ]
+        .spacing(16);
+        let buttons = row![
+            if running {
+                button(text("Stop server")).style(style::danger).on_press(Message::StopServer)
+            } else {
+                button(text("Start server")).style(style::primary).on_press(Message::StartServer)
+            },
+            button(text("Save as default")).style(style::secondary).on_press(Message::SaveDevices),
+        ]
+        .spacing(8);
+        let external = !running && self.server_up.is_some();
+        let controls = column![buttons]
+            .push(external.then(|| {
+                note("Another server is already answering at this address. Stop it or pick another port.").style(text::warning)
+            }))
+            .push(note(format!(
+                "Runs `{} serve` with the devices chosen on the Devices tab. Any Ollama client (Open WebUI, …) can connect to this address.",
+                vkllm_binary().display()
+            )))
+            .spacing(6);
+        let log = self.log.iter().fold(column![].spacing(2), |c, l| c.push(text(l).size(style::CODE).font(iced::Font::MONOSPACE)));
+        let log = log.push(self.log.is_empty().then(|| note("What the server prints shows here once you start it.")));
+        let log = column![
+            text("Server log"),
+            container(scrollable(log).anchor_bottom().width(Length::Fill).height(Length::Fill)).padding([6, 12]).style(style::output),
+        ]
+        .spacing(6);
+        column![header(row![title("Server")]), rule::horizontal(1), centered(column![fields, controls, log].spacing(18), margin)].into()
+    }
+
+    fn view_models(&self, margin: f32) -> Element<'_, Message> {
+        let mut list = column![
+            row![
+                heading("Name").width(Length::Fill),
+                heading("Kind").width(200),
+                heading("Size").width(80),
+                space().width(110),
+            ]
+            .spacing(10)
+        ]
+        .spacing(6)
+        // Clear of the scrollbar.
+        .padding(iced::Padding::ZERO.right(14));
         for m in &self.models {
             let kind = if m.image { format!("{} (image)", m.kind) } else { m.kind.clone() };
             list = list.push(
                 row![
-                    text(&m.name).width(Length::Fill),
-                    text(kind).width(200),
-                    text(human(m.size)).width(100),
+                    cell(&m.name).width(Length::Fill),
+                    cell(kind).width(200),
+                    cell(human(m.size)).width(80),
                     if !m.deletable {
-                        Element::from(container(text("read-only").size(13).color(MUTED)).width(80))
+                        Element::from(text("Read-only").size(style::CAPTION).width(110))
                     } else if self.confirm_delete.as_deref() == Some(m.name.as_str()) {
-                        button(text("Confirm").size(13)).style(button::danger).on_press(Message::ConfirmDelete(m.name.clone())).width(80).into()
+                        row_button("Confirm delete").style(style::danger).on_press(Message::ConfirmDelete(m.name.clone())).width(110).into()
                     } else {
-                        button(text("Delete").size(13)).style(button::secondary).on_press(Message::Delete(m.name.clone())).width(80).into()
+                        row_button("Delete").style(style::secondary).on_press(Message::Delete(m.name.clone())).width(110).into()
                     },
                 ]
                 .spacing(10)
@@ -1034,143 +1112,137 @@ impl App {
         }
         let pulling = self.pull.is_some();
         let mut pull = column![
+            text("Pull a model"),
             row![
-                text_input("model to pull, e.g. qwen3:8b or x/flux2-klein:4b", &self.pull_name)
+                text_input("qwen3:8b or x/flux2-klein:4b", &self.pull_name)
                     .on_input(Message::PullName)
                     .on_submit(Message::Pull)
+                    .padding(10)
                     .width(Length::Fill),
-                button(text("Pull")).style(button::primary).on_press_maybe((!pulling).then_some(Message::Pull)),
-                button(text("Refresh")).on_press(Message::RefreshModels),
+                button(text("Pull")).style(style::primary).padding([10, 20]).on_press_maybe((!pulling).then_some(Message::Pull)),
             ]
-            .spacing(10)
+            .spacing(8)
         ]
         .spacing(6);
         if let Some(p) = &self.pull {
             let frac = if p.total > 0 { p.completed as f32 / p.total as f32 } else { 0.0 };
-            pull = pull.push(text(format!("{}  {} / {}", p.status, human(p.completed), human(p.total))).size(13));
-            pull = pull.push(progress_bar(0.0..=1.0, frac));
+            pull = pull.push(note(format!("{}  {} / {}", sentence(&p.status), human(p.completed), human(p.total))));
+            pull = pull.push(progress_bar(0.0..=1.0, frac).girth(style::PROGRESS_GIRTH));
         }
-        column![self.view_folders(), rule::horizontal(1), scrollable(list).height(Length::Fill), pull].spacing(12).into()
+        let refresh = button(text("Refresh").size(style::LABEL)).style(style::secondary).on_press(Message::RefreshModels);
+        let content = column![self.view_folders(), scrollable(list).height(Length::Fill), pull].spacing(18);
+        column![header(row![title("Models"), refresh]), rule::horizontal(1), centered(content, margin)].into()
     }
 
     /// The model folders: where models are read from and downloaded to.
     fn view_folders(&self) -> Element<'_, Message> {
         let editable = self.folders_locked().is_none();
         let user_rows = self.folders.iter().filter(|f| !f.ollama).count();
-        let mut list = column![text("Model folders").size(16)].spacing(6);
+        let mut list = column![].spacing(8);
         for (i, f) in self.folders.iter().enumerate() {
-            let (tag, color) = if i == 0 {
+            let (tag, warn) = if i == 0 {
                 match (f.writable, f.exists) {
-                    (true, true) => ("downloads go here".to_owned(), OK),
-                    (true, false) => ("downloads go here (created on the first pull)".to_owned(), OK),
-                    (false, true) => ("read-only here: no downloads".to_owned(), WARN),
-                    (false, false) => ("not found".to_owned(), WARN),
+                    (true, true) => ("Downloads go here", false),
+                    (true, false) => ("Downloads go here (created on the first pull)", false),
+                    (false, true) => ("Read-only here: no downloads", true),
+                    (false, false) => ("Not found", true),
                 }
             } else if !f.exists {
-                ("not found".to_owned(), WARN)
+                ("Not found", true)
             } else if f.ollama {
-                ("Ollama's store, always read".to_owned(), MUTED)
+                ("Ollama's store, always read", false)
             } else if f.writable {
-                ("read from".to_owned(), MUTED)
+                ("Read from", false)
             } else {
-                ("read from (read-only drive)".to_owned(), MUTED)
+                ("Read from (read-only drive)", false)
             };
-            let mut r = row![
-                text(f.path.display().to_string()).width(Length::Fill),
-                text(if f.models == 1 { "1 model".to_owned() } else { format!("{} models", f.models) }).width(80),
-                text(tag).size(13).color(color).width(230),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center);
+            let count = if f.models == 1 { "1 model".to_owned() } else { format!("{} models", f.models) };
+            let tag = text(tag).size(style::CAPTION).style(if warn { text::warning } else { text::default });
+            let about = row![text(count).size(style::CAPTION), tag].spacing(10);
+            let mut r = row![column![cell(f.path.display().to_string()), about].spacing(3).width(Length::Fill)]
+                .spacing(8)
+                .align_y(Alignment::Center);
             if editable && !f.ollama {
                 let first = i == 0;
-                r = r.push(
-                    button(text("Use for downloads").size(13))
-                        .style(button::secondary)
-                        .on_press_maybe((!first).then(|| Message::DownloadFolder(f.path.clone())))
-                        .width(140),
-                );
                 // The last folder can't be removed while it is the default.
                 let removable = user_rows > 1 || self.folder_origin == Origin::Config;
-                r = r.push(
-                    button(text("Remove").size(13))
-                        .style(button::secondary)
-                        .on_press_maybe(removable.then(|| Message::RemoveFolder(f.path.clone())))
-                        .width(80),
-                );
-            } else {
-                r = r.push(space().width(230));
+                r = r
+                    .push(
+                        row_button("Use for downloads")
+                            .style(style::secondary)
+                            .on_press_maybe((!first).then(|| Message::DownloadFolder(f.path.clone()))),
+                    )
+                    .push(
+                        row_button("Remove")
+                            .style(style::secondary)
+                            .on_press_maybe(removable.then(|| Message::RemoveFolder(f.path.clone()))),
+                    );
             }
             list = list.push(r);
         }
+        let mut section = column![text("Model folders"), card(list)].spacing(6);
         if editable {
-            list = list.push(
+            let action = |label: &'static str| button(text(label)).style(style::secondary).padding([10, 14]);
+            section = section.push(
                 row![
                     text_input(
-                        if cfg!(windows) { "add a folder, e.g. O:\\models" } else { "add a folder, e.g. /mnt/models" },
+                        if cfg!(windows) { "O:\\models" } else { "/mnt/models" },
                         &self.folder_input
                     )
                     .on_input(Message::FolderInput)
                     .on_submit(Message::AddFolder)
+                    .padding(10)
                     .width(Length::Fill),
-                    button(text(if self.picking { "Browsing…" } else { "Browse…" })).on_press_maybe((!self.picking).then_some(Message::BrowseFolder)),
-                    button(text("Add")).style(button::primary).on_press(Message::AddFolder),
-                    button(text("Use default"))
-                        .style(button::secondary)
-                        .on_press_maybe((self.folder_origin == Origin::Config).then_some(Message::DefaultFolders)),
+                    action("Add").on_press(Message::AddFolder),
+                    action(if self.picking { "Browsing…" } else { "Browse…" }).on_press_maybe((!self.picking).then_some(Message::BrowseFolder)),
+                    action("Use default").on_press_maybe((self.folder_origin == Origin::Config).then_some(Message::DefaultFolders)),
                 ]
-                .spacing(10),
+                .spacing(8),
             );
         }
-        let note = |s: String, c: Color| text(s).size(13).color(c);
         if let Some(why) = self.folders_locked() {
-            list = list.push(note(why.into(), WARN));
+            section = section.push(note(why).style(text::warning));
         }
         if let Some(first) = self.folders.first()
             && !first.writable
         {
-            list = list.push(note(
-                format!(
+            section = section.push(
+                note(format!(
                     "{} is read-only here, so Pull can't download into it. Its models still run. To download, add a writable folder and press Use for downloads on it.",
                     first.path.display()
-                ),
-                WARN,
-            ));
+                ))
+                .style(text::warning),
+            );
         }
         let running = self.child.lock().map(|c| c.is_some()).unwrap_or(false);
         if running && self.server_dirs.is_some() && self.server_dirs != self.store.as_ref().map(store_dirs) {
-            list = list.push(
+            section = section.push(
                 row![
-                    note("The running server still uses the previous folders.".into(), WARN),
-                    button(text("Restart server").size(13)).on_press(Message::RestartServer)
+                    note("The running server still uses the previous folders.").style(text::warning),
+                    row_button("Restart server").style(style::secondary).on_press(Message::RestartServer)
                 ]
-                .spacing(10)
+                .spacing(8)
                 .align_y(Alignment::Center),
             );
         }
         let saved = Config::path().map_or_else(|| "the config file".into(), |p| p.display().to_string());
-        list = list.push(note(
-            format!(
+        section
+            .push(note(format!(
                 "Models are read from every folder; downloads go to the first. Saved in {saved}, which `vkllm serve`, `vkllm run` and the other commands read too (`vkllm config models` changes the same list)."
-            ),
-            MUTED,
-        ));
-        list.into()
+            )))
+            .into()
     }
 
-    fn view_chat(&self) -> Element<'_, Message> {
+    fn view_chat(&self, margin: f32) -> Element<'_, Message> {
         let names: Vec<String> = self.models.iter().map(|m| m.name.clone()).collect();
         let image_model = self.current_is_image();
         let mut top = row![
-            text("Model"),
-            pick_list(names, self.chat_model.clone(), Message::ChatModel).width(320),
-            button(text("New chat")).on_press(Message::ClearChat),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center);
+            pick_list(names, self.chat_model.clone(), Message::ChatModel).placeholder("Pick a model").width(320),
+            button(text("New chat")).style(style::secondary).on_press(Message::ClearChat),
+        ];
         if image_model {
             top = top
-                .push(space().width(20))
+                .push(space().width(8))
                 .push(text("Size"))
                 .push(text_input("512", &self.img_width).on_input(Message::ImgWidth).width(60))
                 .push(text("×"))
@@ -1178,44 +1250,103 @@ impl App {
                 .push(text("Steps"))
                 .push(text_input("auto", &self.img_steps).on_input(Message::ImgSteps).width(50));
         }
-        let mut conv = column![].spacing(12);
+        let mut conv = column![].spacing(16);
         for t in &self.turns {
-            let (who, color) = match t.role {
-                Role::User => ("You", Color::from_rgb(0.55, 0.75, 1.0)),
-                Role::Assistant => ("Model", Color::from_rgb(0.6, 0.9, 0.6)),
-            };
-            let mut c = column![text(who).size(13).color(color)].spacing(4);
-            if !t.thinking.is_empty() {
-                c = c.push(text(t.thinking.trim()).size(13).color(Color::from_rgb(0.6, 0.6, 0.65)));
+            // A reply that hasn't started yet shows only as the progress below.
+            if t.content.is_empty() && t.thinking.is_empty() && t.image.is_none() {
+                continue;
             }
-            if !t.content.is_empty() {
-                c = c.push(text(&t.content));
-            }
-            if let Some(h) = &t.image {
-                c = c.push(image(h.clone()).width(Length::Shrink));
-            }
-            conv = conv.push(c);
+            conv = conv.push(match t.role {
+                Role::User => container(container(text(&t.content)).padding([10, 14]).max_width(style::BUBBLE_WIDTH).style(style::bubble)).align_right(Length::Fill),
+                Role::Assistant => {
+                    let mut c = column![].spacing(14);
+                    if !t.thinking.is_empty() {
+                        c = c.push(card(column![heading("Thinking"), text(t.thinking.trim()).size(style::LABEL)].spacing(6)));
+                    }
+                    if !t.content.is_empty() {
+                        c = c.push(text(&t.content));
+                    }
+                    if let Some(h) = &t.image {
+                        c = c.push(image(h.clone()).width(Length::Shrink));
+                    }
+                    container(c).width(Length::Fill)
+                }
+            });
         }
         if self.busy {
             conv = conv.push(match self.progress {
                 Some((d, t)) if t > 0 => column![
-                    text(format!("step {d} / {t}")).size(13),
-                    progress_bar(0.0..=1.0, d as f32 / t as f32).length(300)
+                    note(format!("Step {d} of {t}")),
+                    progress_bar(0.0..=1.0, d as f32 / t as f32).length(300).girth(style::PROGRESS_GIRTH)
                 ]
-                .spacing(4),
-                _ => column![text("…").size(13)],
+                .spacing(6),
+                _ => column![note("Running…")],
             });
         }
         let input = row![
-            text_input(if image_model { "describe an image…" } else { "message…" }, &self.input)
+            text_input(if image_model { "Describe an image…" } else { "Message…" }, &self.input)
                 .on_input(Message::Input)
                 .on_submit(Message::Send)
+                .padding(12)
                 .width(Length::Fill),
-            button(text("Send")).style(button::primary).on_press_maybe((!self.busy).then_some(Message::Send)),
+            button(text("Send")).style(style::primary).padding([12, 20]).on_press_maybe((!self.busy).then_some(Message::Send)),
         ]
-        .spacing(10);
-        column![top, scrollable(conv).anchor_bottom().width(Length::Fill).height(Length::Fill), input].spacing(10).into()
+        .spacing(8);
+        column![
+            header(top),
+            rule::horizontal(1),
+            scrollable(centered(conv, margin)).anchor_bottom().width(Length::Fill).height(Length::Fill),
+            container(input).padding(iced::Padding::from([16.0, margin.max(16.0)])),
+        ]
+        .into()
     }
+}
+
+/// The bar across the top of a page.
+fn header(content: iced::widget::Row<'_, Message>) -> Element<'_, Message> {
+    container(content.spacing(10).align_y(Alignment::Center)).padding([0, 16]).center_y(52).into()
+}
+
+/// A page's title, pushing what follows it in a [`header`] to the right.
+fn title(s: &str) -> iced::widget::Text<'_> {
+    text(s).size(style::SECTION_TITLE).width(Length::Fill)
+}
+
+/// A page's content, with `margin` on both sides so it is no wider than
+/// [`style::CONTENT_WIDTH`].
+fn centered<'a>(content: impl Into<Element<'a, Message>>, margin: f32) -> Element<'a, Message> {
+    container(content).padding([16.0, margin + 24.0]).width(Length::Fill).into()
+}
+
+/// A bordered card around `content`.
+fn card<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    container(content).padding([8, 12]).width(Length::Fill).style(style::card).into()
+}
+
+/// A table header or the title inside a card.
+fn heading(s: &str) -> iced::widget::Text<'_> {
+    text(s).size(style::LABEL)
+}
+
+/// A table cell.
+fn cell<'a>(s: impl text::IntoFragment<'a>) -> iced::widget::Text<'a> {
+    text(s).size(style::LIST_ITEM)
+}
+
+/// A line that explains a setting or reports a state.
+fn note<'a>(s: impl text::IntoFragment<'a>) -> iced::widget::Text<'a> {
+    text(s).size(style::LABEL)
+}
+
+/// A small button inside a row of a list.
+fn row_button(label: &str) -> iced::widget::Button<'_, Message> {
+    button(text(label).size(style::CAPTION)).padding([3, 8])
+}
+
+/// `s` with a capital first letter, for names the engine writes in lower case.
+fn sentence(s: &str) -> String {
+    let mut chars = s.chars();
+    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }
 
 impl Drop for App {
@@ -1223,10 +1354,6 @@ impl Drop for App {
         self.stop_server();
     }
 }
-
-const OK: Color = Color::from_rgb(0.4, 0.85, 0.4);
-const WARN: Color = Color::from_rgb(0.95, 0.7, 0.3);
-const MUTED: Color = Color::from_rgb(0.7, 0.7, 0.75);
 
 /// Every directory `store` reads, the download folder first.
 fn store_dirs(store: &Store) -> Vec<PathBuf> {
@@ -1333,7 +1460,7 @@ fn stream_request(url: &str, body: &Value, tx: &Sender<Event>) -> Result<String,
             summary = if n > 0.0 && secs("eval_duration") > 0.0 {
                 format!("{n:.0} tokens at {:.1} tok/s", n / secs("eval_duration"))
             } else {
-                format!("done in {:.1} s", secs("total_duration"))
+                format!("Done in {:.1} s", secs("total_duration"))
             };
         }
     }

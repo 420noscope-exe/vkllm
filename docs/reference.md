@@ -996,7 +996,11 @@ Per device, in allocation order:
   sliding-window ones). `slots` is `n_ctx`, except for Gemma 3's and 4's
   sliding-window layers, which keep a ring of `window + n_batch` slots
   (position p in slot p mod slots) when that is smaller; see
-  [ring caches](#ring-kv-caches-gemma-3-and-4-inkling-2). Nemotron-H's Mamba2 blocks
+  [ring caches](#ring-kv-caches-gemma-3-and-4-inkling-2). The kernels that write
+  the cache round to the nearest f16, ties to even (`shaders/half.wgsl`).
+  WGSL's `pack2x16float` alone leaves the rounding to the driver, and Mesa's
+  for AMD cards (RADV) cuts the extra bits off: every key and value came out a
+  little too small, with up to twice the error. Nemotron-H's Mamba2 blocks
   have no KV cache but a fixed-size f32 state instead (`(d_conv − 1) ×
   (d_inner + 2 × n_group × d_state)` convolution inputs plus `d_inner ×
   d_state` scan values: 4.3 MB per block for nemotron-3-nano:4b, whatever
@@ -2006,6 +2010,22 @@ is in `engine/src/model/inkling.rs`, after llama.cpp's
   and the float prompt matmuls. One batch, batches of 16, single tokens and
   a rewind within the convolutions' reach agree. The kernels are checked
   against CPU math (`engine/tests/inkling_kernels.rs`).
+* **On an AMD card**: an 8 GB Radeon RX 590 (Mesa's RADV driver) runs the
+  model alone, with its [experts streamed](#experts-streamed-from-disk), and
+  was compared with a Tesla P40 along the P40's greedy text (three prompts of
+  35, 40 and 2,102 tokens, 96 tokens each, float matmuls). The logits are 0.04
+  apart on average, over a range of 50, and the best token is the same at 286
+  of the 288 positions; at the other two the P40's best two tokens are within
+  0.04 of each other. Before the KV cache was [rounded to the nearest
+  f16](#memory-weights-kv-cache-and-scratch-buffers) on AMD cards, they were
+  0.16 apart, with another best token at 5 positions. What is left comes from
+  near-ties in the routing: in each of three prompts, the first expert the two
+  cards disagree on is a token's 8th of 128, 1 to 4 millionths ahead of the
+  9th. Up to there their router logits differ by 0.00004 (median), no more
+  than the P40's do from those of llvmpipe, Mesa's CPU driver. So a long
+  greedy text can still part from the P40's at some point, as the P40's own
+  does between the 8-bit and the float matmuls. Two runs on the RX 590 give
+  the same bits.
 * **Speed** (Tesla P40, `vkllm bench inkling-2-mini --gpu 1,2`, the whole
   model and its draft on one card): 308 tokens/s prompt processing (pp512)
   and 20.5 tokens/s generation (tg128); loading takes about 30 s with the
@@ -2013,7 +2033,10 @@ is in `engine/src/model/inkling.rs`, after llama.cpp's
   of 8-of-128 experts, so generation reads about 1.9 GB of expert weights
   per token. Before IQ4_NL's levels moved to a table in workgroup memory
   (see [matrix-vector kernels](#matrix-vector-kernels-and-rows-per-subgroup)),
-  generation ran at 18.5 tokens/s.
+  generation ran at 18.5 tokens/s. The RX 590 above holds a third of the
+  experts (5.1 of 15.8 GB) and fetches the others from system memory over a
+  PCIe x1 link: 0.8 tokens/s, and 5.9 tokens/s for a prompt of 2,100
+  tokens.
 
 ### Amazon Ergo
 

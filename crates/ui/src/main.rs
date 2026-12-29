@@ -1351,7 +1351,7 @@ impl App {
         let mut get = column![
             text("Get a model"),
             row![
-                text_input("hf.co/owner/model-GGUF, a Hugging Face link, or qwen3:8b", &self.pull_name)
+                text_input("Ollama model (qwen3:8b) or Hugging Face link (hf.co/owner/repo)", &self.pull_name)
                     .on_input(Message::PullName)
                     .on_submit(Message::Pull)
                     .padding(10)
@@ -1403,7 +1403,7 @@ impl App {
             };
             get = get.push(choose);
         } else {
-            get = get.push(note("Pull downloads from Hugging Face or Ollama's library. Add GGUF file takes a model that is already on this computer."));
+            get = get.push(note("Pull downloads from Ollama's library or Hugging Face. Add GGUF file takes a model that is already on this computer."));
         }
         get.into()
     }

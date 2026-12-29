@@ -3,7 +3,7 @@
 Run large language models on **any Vulkan GPU** (AMD, Intel, NVIDIA), and pool
 GPUs of different vendors into one model, with no CUDA, ROCm, PyTorch or
 vendor SDKs. Written in Rust on top of [ash](https://github.com/ash-rs/ash).
-It downloads models straight from **Hugging Face** and Ollama's registry, and
+It downloads models straight from Ollama's registry and **Hugging Face**, and
 serves **Ollama's HTTP API** (plus the OpenAI-compatible routes), so it can
 replace Ollama in front of existing clients.
 
@@ -176,8 +176,8 @@ and address:
   keep-alive) and watch its log.
 * **Models**: choose the model folders (where models are read from and
   which one downloads go to; read-only drives work), list and delete models,
-  pull them from [Hugging Face](#models-from-hugging-face) (with a list of the
-  quantizations to choose from) or Ollama's registry, and add a GGUF file
+  pull them from Ollama's registry or [Hugging Face](#models-from-hugging-face)
+  (with a list of the quantizations to choose from), and add a GGUF file
   that is already on the computer (**Add GGUF file…**: browse to it, name it).
 * **Chat**: talk to a model through the running server, or generate images
   with an image model (size and steps next to the model picker).
@@ -761,7 +761,7 @@ crates/
              generate.rs  generation loop, stop strings, prompt-cache reuse
              json.rs      JSON-constrained sampling
              reference.rs CPU forward pass used by tests
-  registry/  downloads from Hugging Face and Ollama's registry, and the model store
+  registry/  downloads from Ollama's registry and Hugging Face, and the model store
   server/    HTTP/1.1 server, Ollama /api routes, OpenAI /v1 routes, model manager
   cli/       the `vkllm` binary
   ui/        the `vkllm-ui` desktop window (iced)

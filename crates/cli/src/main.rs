@@ -50,8 +50,8 @@ enum Command {
     Rm { models: Vec<String> },
     /// Copy a model under a new name.
     Cp { source: String, destination: String },
-    /// Download a model from Hugging Face (e.g. `hf.co/unsloth/Qwen3.5-0.8B-GGUF:Q4_K_M`,
-    /// or the page's address) or Ollama's registry (e.g. `qwen2.5:0.5b`).
+    /// Download a model from Ollama's registry (e.g. `qwen2.5:0.5b`) or Hugging Face
+    /// (e.g. `hf.co/unsloth/Qwen3.5-0.8B-GGUF:Q4_K_M`, or the page's address).
     Pull {
         /// Model name, or the address of a Hugging Face repository or GGUF file.
         model: String,

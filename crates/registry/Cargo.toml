@@ -1,6 +1,6 @@
 [package]
 name = "registry"
-description = "Pulls models from Hugging Face and Ollama-compatible registries, and manages the local model store (Ollama's on-disk layout)."
+description = "Pulls models from Ollama-compatible registries and Hugging Face, and manages the local model store (Ollama's on-disk layout)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

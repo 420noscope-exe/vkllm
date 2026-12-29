@@ -7,6 +7,9 @@
 //! and `vkllm run` pick them up as defaults. The model folders shown on the
 //! Models tab are the config file's `models` list, the same setting as
 //! `vkllm config models`, so every command uses what is chosen here.
+//!
+//! The app and the server it starts each write a log for bug reports
+//! ([`runlog`]); chats never go into it.
 
 // No console window on Windows.
 #![cfg_attr(windows, windows_subsystem = "windows")]
@@ -36,6 +39,21 @@ use serde_json::{Value, json};
 const SOURCE_URL: &str = env!("CARGO_PKG_REPOSITORY");
 
 fn main() -> iced::Result {
+    runlog::start(runlog::Run {
+        name: "ui".into(),
+        version: env!("VKLLM_VERSION").into(),
+        command: "vkllm-ui".into(),
+        memory: engine::system_memory(),
+    });
+    let r = run();
+    match &r {
+        Ok(()) => runlog::ended(),
+        Err(e) => runlog::failed(&format!("the window could not be opened: {e}")),
+    }
+    r
+}
+
+fn run() -> iced::Result {
     iced::application(App::new, App::update, App::view)
         .title("vkllm")
         .theme(App::theme)
@@ -59,7 +77,8 @@ enum Event {
     Speed(usize, String),
     SpeedDone,
     Log(String),
-    ServerExited(String),
+    /// The server stopped by itself: how, and where its log is.
+    ServerExited(String, Option<PathBuf>),
     Health(Option<String>),
     JobProgress(Progress),
     JobDone(Result<(), String>),
@@ -180,6 +199,8 @@ enum Message {
     Shot(Tab, window::Screenshot),
     /// The status bar's **Source code** button: open [`SOURCE_URL`].
     OpenSource,
+    /// Shows the folder with the logs in the file manager.
+    OpenLogs,
     DismissError,
 }
 
@@ -363,9 +384,12 @@ impl App {
         self.error = None;
     }
 
-    /// Shows a failure in the banner, until it is dismissed or something works.
+    /// Shows a failure in the banner, until it is dismissed or something
+    /// works, and adds it to the log. Not for what could quote a chat.
     fn fail(&mut self, what: impl Into<String>) {
-        self.error = Some(what.into());
+        let what = what.into();
+        runlog::record!("shown to the user: {what}");
+        self.error = Some(what);
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -401,10 +425,11 @@ impl App {
             Message::Split(i, s) => self.devices[i].split = s,
             Message::Placement(p) => self.placement = p,
             Message::Measure => self.measure(),
-            Message::OpenSource => match open_url(SOURCE_URL) {
+            Message::OpenSource => match open(SOURCE_URL) {
                 Ok(()) => self.say(format!("vkllm is free software ({}). Its source code is at {SOURCE_URL}", env!("CARGO_PKG_LICENSE"))),
                 Err(e) => self.fail(format!("Could not open a browser ({e}). vkllm's source code is at {SOURCE_URL}")),
             },
+            Message::OpenLogs => self.open_logs(),
             Message::DismissError => self.error = None,
             Message::SaveDevices => match self.save_config() {
                 Ok(p) => self.say(format!("Saved to {p}. `vkllm serve` and `vkllm run` use these defaults.")),
@@ -549,10 +574,13 @@ impl App {
                         self.log.pop_front();
                     }
                 }
-                Event::ServerExited(why) => {
+                Event::ServerExited(why, log) => {
                     self.log.push_back(format!("[server exited: {why}]"));
                     self.server_up = None;
                     self.server_dirs = None;
+                    self.status.clear();
+                    let log = log.map(|p| format!(" To report a problem, attach its log: {}", p.display())).unwrap_or_default();
+                    self.fail(format!("The server stopped by itself ({why}). The Server tab shows what it printed last.{log}"));
                 }
                 Event::Picked(p) => {
                     self.picking = false;
@@ -610,7 +638,9 @@ impl App {
                     match r {
                         Ok(stats) => self.say(stats),
                         Err(e) => {
-                            self.fail(format!("The request failed: {e}"));
+                            // Not `fail`: the error can hold a part of the reply.
+                            runlog::record!("a chat request failed");
+                            self.error = Some(format!("The request failed: {e}"));
                             if let Some(t) = self.turns.last_mut()
                                 && t.content.is_empty()
                                 && t.image.is_none()
@@ -627,8 +657,9 @@ impl App {
             && let Some(child) = c.as_mut()
             && let Ok(Some(st)) = child.try_wait()
         {
+            let log = runlog::of(child.id());
             *c = None;
-            let _ = self.tx.send(Event::ServerExited(st.to_string()));
+            let _ = self.tx.send(Event::ServerExited(st.to_string(), log));
         }
         if self.last_health.elapsed() > Duration::from_secs(2) {
             self.last_health = Instant::now();
@@ -702,6 +733,7 @@ impl App {
                         speed_text(&p)
                     }
                     Err(e) => {
+                        runlog::record!("device {} not measured: {e:#}", info.index);
                         let _ = tx.send(Event::Log(format!("[device {} not measured: {e:#}]", info.index)));
                         "n/a".into()
                     }
@@ -755,6 +787,7 @@ impl App {
                 if let Some(e) = err {
                     pipe_lines(e, self.tx.clone());
                 }
+                runlog::record!("started the server, process {}", child.id());
                 self.log.push_back(format!("[started server, pid {}]", child.id()));
                 *self.child.lock().unwrap() = Some(child);
                 self.server_dirs = self.store.as_ref().map(store_dirs);
@@ -771,9 +804,22 @@ impl App {
         {
             let _ = child.kill();
             let _ = child.wait();
+            runlog::stopped(child.id(), "stopped by the desktop app");
+            runlog::record!("stopped the server, process {}", child.id());
             self.log.push_back("[server stopped]".into());
             self.server_up = None;
             self.server_dirs = None;
+        }
+    }
+
+    /// Opens the folder with the logs in the system's file manager.
+    fn open_logs(&mut self) {
+        let Some(dir) = runlog::dir() else {
+            return self.fail("vkllm writes no logs: the VKLLM_LOGS environment variable turns them off.");
+        };
+        match std::fs::create_dir_all(&dir).and_then(|()| open(&dir)) {
+            Ok(()) => self.say(format!("The logs are in {}", dir.display())),
+            Err(e) => self.fail(format!("Could not open the log folder {} ({e})", dir.display())),
         }
     }
 
@@ -1283,6 +1329,7 @@ impl App {
                 button(text("Start server")).style(style::primary).on_press(Message::StartServer)
             },
             button(text("Save as default")).style(style::secondary).on_press(Message::SaveDevices),
+            button(text("Open log folder")).style(style::secondary).on_press(Message::OpenLogs),
         ]
         .spacing(8);
         let external = !running && self.server_up.is_some();
@@ -1699,11 +1746,12 @@ fn vkllm_binary() -> std::path::PathBuf {
         .unwrap_or_else(|| exe.into())
 }
 
-/// Opens `url` in the default browser: `explorer` on Windows (no console
-/// window flashes up, unlike `cmd /c start`), `open` on macOS and `xdg-open`
-/// elsewhere. Returns once the opener has started; a background thread reaps
-/// it. Fails only if the opener can't be started.
-fn open_url(url: &str) -> std::io::Result<()> {
+/// Opens a web page in the default browser, or a folder in the file manager:
+/// `explorer` on Windows (no console window flashes up, unlike
+/// `cmd /c start`), `open` on macOS and `xdg-open` elsewhere. Returns once
+/// the opener has started; a background thread reaps it. Fails only if the
+/// opener can't be started.
+fn open(what: impl AsRef<std::ffi::OsStr>) -> std::io::Result<()> {
     let opener = if cfg!(windows) {
         "explorer"
     } else if cfg!(target_os = "macos") {
@@ -1711,7 +1759,7 @@ fn open_url(url: &str) -> std::io::Result<()> {
     } else {
         "xdg-open"
     };
-    let mut child = Command::new(opener).arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+    let mut child = Command::new(opener).arg(what).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
     std::thread::spawn(move || child.wait());
     Ok(())
 }

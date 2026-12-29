@@ -907,7 +907,7 @@ impl Model {
             vtop_out: dev.create_buffer(MAX_ROWS as u64 * TOP_K_MAX as u64 * 8, MemoryKind::Readback)?,
         };
         if let Some((name, _)) = tensors.first() {
-            eprintln!("note: draft tensor {name} is not used");
+            runlog::note!("note: draft tensor {name} is not used");
         }
         shard.spark = Some(spark);
         Ok(())

@@ -438,7 +438,7 @@ pub(super) fn build(
         ensure!(moe.shared_gate.k as usize == e && rows(&moe.shared_gate) == 1, "layer {l}: ffn_gate_inp_shexp should be one row");
         ensure!(rows(&moe.gate_sh) == hp.n_ff_shexp && rows(&moe.up_sh) == hp.n_ff_shexp, "layer {l}: unexpected shared expert width");
         if let Some((name, _)) = tensors.iter().find(|(n, _)| n.starts_with(&w(""))) {
-            eprintln!("note: tensor {name} is not used");
+            runlog::note!("note: tensor {name} is not used");
         }
         blocks.push(Block { attn_mix, mixer, ffn_mix, moe, ple });
     }

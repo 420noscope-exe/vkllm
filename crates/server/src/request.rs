@@ -208,15 +208,15 @@ pub fn run(mgr: &mut Manager, mut req: GenRequest, send: &mut dyn FnMut(Event) -
             alive
         })?;
         if !alive {
-            eprintln!("{}: client stopped reading after {} tokens; generation cancelled", req.model, g.stats.gen_tokens);
+            runlog::note!("{}: client stopped reading after {} tokens; generation cancelled", req.model, g.stats.gen_tokens);
             return Ok(());
         }
-        eprintln!(
+        runlog::note!(
             "{}: {} prompt tokens ({} cached), {} generated, stopped by {:?}",
             req.model, g.stats.prompt_tokens, g.stats.prompt_cached, g.stats.gen_tokens, g.reason
         );
         if let (Some(before), Some(now)) = (&streamed, &l.model.stream_stats()) {
-            eprintln!("{}: {}", req.model, now.since(before));
+            runlog::note!("{}: {}", req.model, now.since(before));
         }
         let (thinking, content, calls) = parser.finish();
         if (!thinking.is_empty() || !content.is_empty()) && !send(Event::Delta { content, thinking }) {
@@ -257,6 +257,7 @@ pub fn embed(
     let load = mgr.load(model, options)?;
     let result = (|| {
         let l = mgr.current();
+        runlog::record!("{}: embedding {} texts", l.name.display(), inputs.len());
         let mut out = Vec::with_capacity(inputs.len());
         let mut total = 0;
         for text in inputs {

@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+build = "../commit.rs"
 
 [[bin]]
 name = "vkllm-ui"
@@ -15,6 +16,7 @@ anyhow.workspace = true
 engine.workspace = true
 gguf.workspace = true
 registry.workspace = true
+runlog.workspace = true
 serde_json.workspace = true
 ureq.workspace = true
 # CPU rendering (tiny-skia): the GPUs stay free for inference and no second

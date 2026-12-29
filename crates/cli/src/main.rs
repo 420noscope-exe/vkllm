@@ -1,20 +1,22 @@
 //! `vkllm` command-line interface.
 
 mod link;
+mod logs;
 mod progress;
 mod run;
 mod stream;
 
 pub use run::RunArgs;
 
+use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use registry::{ModelName, Store};
 
 #[derive(Parser)]
-#[command(name = "vkllm", version, about = "Run LLMs on any Vulkan GPU, pooled across devices")]
+#[command(name = "vkllm", version = env!("VKLLM_VERSION"), about = "Run LLMs on any Vulkan GPU, pooled across devices")]
 struct Cli {
     /// Model directory for this run (repeatable; the first receives downloads).
     /// Overrides $VKLLM_MODELS and `vkllm config models`.
@@ -70,6 +72,8 @@ enum Command {
         #[command(subcommand)]
         action: Option<ConfigAction>,
     },
+    /// Show where the logs for bug reports are, and how each run ended.
+    Logs,
     /// Show a model's GGUF metadata and tensors.
     Inspect {
         /// Model name or path to a .gguf file.
@@ -93,8 +97,34 @@ enum ConfigAction {
     },
 }
 
-fn main() -> Result<()> {
-    let cli = Cli::parse();
+fn main() -> ExitCode {
+    let command = Cli::command();
+    let matches = command.clone().get_matches();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    runlog::start(runlog::Run {
+        name: matches.subcommand_name().unwrap_or("vkllm").to_owned(),
+        version: env!("VKLLM_VERSION").to_owned(),
+        command: logs::command_line(&command, &matches),
+        memory: engine::system_memory(),
+    });
+    match run(cli) {
+        Ok(()) => {
+            runlog::ended();
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            runlog::failed(&logs::reason(&e));
+            eprintln!("Error: {e:?}");
+            if let Some(log) = runlog::path() {
+                eprintln!("\nThe log of this run, for a bug report: {}", log.display());
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Does what the command line says.
+fn run(cli: Cli) -> Result<()> {
     // Let `vkllm list | head` end quietly instead of panicking on a closed
     // pipe. The server keeps Rust's default (ignore SIGPIPE), because a client
     // hanging up mid-stream must not kill it.
@@ -103,8 +133,10 @@ fn main() -> Result<()> {
         // SAFETY: called once at start-up, before any other threads exist.
         unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     }
-    if let Command::Config { action } = cli.command {
-        return cmd_config(action, &cli.models_dir);
+    match cli.command {
+        Command::Config { action } => return cmd_config(action, &cli.models_dir),
+        Command::Logs => return logs::cmd_logs(),
+        _ => {}
     }
     let store = Store::open(&cli.models_dir)?;
     match cli.command {
@@ -115,7 +147,7 @@ fn main() -> Result<()> {
         Command::Serve(args) => cmd_serve(store, args),
         Command::Bench(args) => run::cmd_bench(&store, args),
         Command::Place(args) => run::cmd_place(&store, args),
-        Command::Config { .. } => unreachable!(),
+        Command::Config { .. } | Command::Logs => unreachable!(),
         Command::Rm { models } => {
             for m in models {
                 store.delete(&ModelName::parse(&m)?)?;
@@ -177,6 +209,11 @@ fn cmd_serve(store: Store, a: ServeArgs) -> Result<()> {
     let saved = registry::Config::load().unwrap_or_default();
     let host = a.host.or_else(|| std::env::var("OLLAMA_HOST").ok()).or(saved.host).unwrap_or_default();
     let addr = server::parse_host(&host);
+    // Errors can name the host, and logs are posted in public.
+    let name = addr.rsplit_once(':').map_or(addr.as_str(), |a| a.0);
+    if !["localhost", "127.0.0.1", "0.0.0.0", "[::]", "[::1]"].contains(&name) {
+        runlog::hide(name);
+    }
     let ctx = a
         .ctx
         .or_else(|| std::env::var("OLLAMA_CONTEXT_LENGTH").ok().and_then(|v| v.parse().ok()))

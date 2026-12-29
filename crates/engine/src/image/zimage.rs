@@ -569,10 +569,10 @@ impl ZImage {
         let sc = files.json("scheduler/scheduler_config.json")?;
         let sched = Scheduler { shift: sc["shift"].as_f64().unwrap_or(3.0), dynamic: sc["use_dynamic_shifting"].as_bool().unwrap_or(false) };
         if std::env::var_os("VKLLM_VERBOSE").is_some() {
-            eprintln!("z-image loaded in {:.1}s: {plan:?}", t0.elapsed().as_secs_f64());
+            runlog::note!("z-image loaded in {:.1}s: {plan:?}", t0.elapsed().as_secs_f64());
             for g in &gpus {
                 let (dv, host) = g.ops.weight_bytes.get();
-                eprintln!("  device {}: {:.2} GB of weights in VRAM, {:.2} GB in host memory", g.index, dv as f64 / 1e9, host as f64 / 1e9);
+                runlog::note!("  device {}: {:.2} GB of weights in VRAM, {:.2} GB in host memory", g.index, dv as f64 / 1e9, host as f64 / 1e9);
             }
         }
         Ok(ZImage {

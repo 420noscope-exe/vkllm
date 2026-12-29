@@ -196,7 +196,7 @@ fn download_blob(agent: &ureq::Agent, store: &Store, blob: &Download, cb: &mut d
         match fetch_range(agent, blob, &partial, &mut have, &mut hasher, &mut report, cb, cancel) {
             Ok(()) => break,
             Err(e) if attempt < 5 && !cancel.load(Ordering::Relaxed) => {
-                eprintln!("download error ({e:#}), retrying...");
+                runlog::note!("download error ({e:#}), retrying...");
                 let until = Instant::now() + Duration::from_secs(1 << attempt.min(4));
                 while Instant::now() < until && !cancel.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(100));

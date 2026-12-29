@@ -20,6 +20,7 @@ pub mod qwen_vision;
 pub mod reference;
 pub mod sampler;
 mod stream_io;
+pub use stream_io::system_memory;
 pub mod repack;
 pub mod tokenizer;
 pub mod vision_prep;

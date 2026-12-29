@@ -1,0 +1,14 @@
+[package]
+name = "runlog"
+description = "The log file of a vkllm run, with what is needed to report a crash and nothing private."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+fancy-regex.workspace = true
+
+# Signals, and the stack of a crash in native code.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

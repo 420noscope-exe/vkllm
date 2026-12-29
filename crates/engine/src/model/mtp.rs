@@ -175,7 +175,7 @@ pub(super) fn build(dev: &Device, hp: &HParams, l: usize, tensors: &mut Vec<(Str
         a => bail!("{a:?} models' multi-token prediction heads are not supported"),
     };
     if let Some((name, _)) = tensors.iter().find(|(n, _)| n.starts_with(&format!("blk.{l}."))) {
-        eprintln!("note: tensor {name} is not used");
+        runlog::note!("note: tensor {name} is not used");
     }
     let nb = n_batch as u64;
     let rows = (MTP_MAX_DRAFT + 1) as u64;

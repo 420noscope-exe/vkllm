@@ -85,6 +85,7 @@ impl Device {
                 Err(e) => return Err(e).with_context(|| format!("vkCreateDevice failed for {}", info.name)),
             }
             crate::trace::trace(|| format!("vkCreateDevice failed for {}, try {tries} of {DEVICE_TRIES}", info.name));
+            runlog::record!("device {} ({}) failed to open, try {tries} of {DEVICE_TRIES}", info.index, info.name);
         };
         let queue = unsafe { raw.get_device_queue(family, 0) };
 
@@ -179,8 +180,8 @@ fn cache_header_ok(data: &[u8], info: &DeviceInfo) -> bool {
 
 impl DeviceShared {
     pub(crate) fn mark_if_lost(&self, r: vk::Result) {
-        if r == vk::Result::ERROR_DEVICE_LOST {
-            self.lost.store(true, Ordering::Relaxed);
+        if r == vk::Result::ERROR_DEVICE_LOST && !self.lost.swap(true, Ordering::Relaxed) {
+            runlog::record!("device {} ({}) was lost: the driver reset it", self.info.index, self.info.name);
         }
     }
 

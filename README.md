@@ -31,6 +31,9 @@ Build needs only Rust (1.88+). Shaders are WGSL compiled to SPIR-V by
 shader compiler or Vulkan SDK is required. At runtime you need a Vulkan 1.1+
 driver (Mesa RADV/ANV/NVK, AMD, NVIDIA or Intel drivers).
 
+If vkllm crashes or does something wrong, please [report
+it](#reporting-a-problem): it keeps a log that shows what happened.
+
 ## Models from Hugging Face
 
 vkllm finally has Hugging Face support: name a repository that holds GGUF files,
@@ -155,6 +158,7 @@ is in [docs/reference.md](docs/reference.md).
 | `link <name> <file.gguf>` | give a GGUF file kept elsewhere (or the first of a split model's files) a name in the model store, without copying it (`--draft`, `--projector`, `--digest`) |
 | `rm`, `cp` | delete / copy models |
 | `config [models <DIR>... \| models --reset]` | show or change where models are stored |
+| `logs` | where the logs for [bug reports](#reporting-a-problem) are, and how each run ended |
 
 All commands accept `--models <DIR>` to use other model directories for that run.
 
@@ -173,7 +177,8 @@ and address:
   device's speed, and save them as the defaults that `vkllm serve` and
   `vkllm run` use.
 * **Server**: start and stop `vkllm serve` (address, context length,
-  keep-alive) and watch its log.
+  keep-alive) and watch what it prints. **Open log folder** shows the log files
+  for [bug reports](#reporting-a-problem).
 * **Models**: choose the model folders (where models are read from and
   which one downloads go to; read-only drives work), list and delete models,
   pull them from Ollama's registry or [Hugging Face](#models-from-hugging-face)
@@ -183,7 +188,8 @@ and address:
   with an image model (size and steps next to the model picker).
 
 The status bar says what happened last; a failure shows in a banner across the
-top until you dismiss it. **Source code (AGPL-3.0)** in the status bar opens
+top until you dismiss it. If the server crashes, the banner says so and where
+its log is. **Source code (AGPL-3.0)** in the status bar opens
 vkllm's source code in the browser.
 
 The server runs as a child process, so stopping it (or closing the window)
@@ -314,6 +320,50 @@ files (not in Ollama's layout) don't appear in `list`, but run directly by path:
 `vkllm run D:\models\some-model.gguf`. `vkllm link <name> <file.gguf>`, or
 **Add GGUF file…** in `vkllm-ui`, gives one a name, without copying it, for the
 server and the app to use.
+
+## Reporting a problem
+
+Every run of vkllm (the command line, the server and the desktop app) writes a
+log file, so that a crash can be looked into afterwards. If something goes
+wrong:
+
+1. **Find the log.** The folder is
+
+   | | |
+   |---|---|
+   | Windows | `%LOCALAPPDATA%\vkllm\logs` (paste that into the address bar of the File Explorer) |
+   | Linux | `~/.local/state/vkllm/logs` (in most file managers, Ctrl+L lets you type it) |
+
+   In the desktop app, **Open log folder** on the Server tab opens it. On the
+   command line, `vkllm logs` lists the logs and how each run ended, and a run
+   that crashes or fails prints where its log is. Names hold the time the run
+   started (in UTC) and what ran, such as
+   `vkllm-20261229-181823-serve-4242.log`. The desktop app's server has a log of
+   its own: if the server stopped, take the one with `serve` in its name; if the
+   window itself disappeared, the one with `ui`.
+2. **Look it over.** Issues are public. The log holds the version, the command
+   with its options, your system, memory and graphics cards with their drivers,
+   the names of the models and the folders they are in, what was loaded where,
+   and errors. Your prompts, the replies, images and keys are **not** in it, and
+   your home folder, user name and network addresses are replaced.
+3. **[Open an issue](https://github.com/420noscope-exe/vkllm/issues/new/choose)**
+   (you need a free GitHub account), choose **Report a problem**, say what you
+   did and what happened, and drag the log file into the box for it.
+
+If the whole computer froze or restarted, the log's last lines may be missing.
+Load the same model once more with `VKLLM_LOAD_TRACE` set, which notes every
+step of loading it on the disk before the step is taken, and attach that file
+too (it holds sizes and the names of devices and tensors, nothing of yours):
+
+```bash
+VKLLM_LOAD_TRACE=trace.txt vkllm run <model> Hello                  # Linux
+$env:VKLLM_LOAD_TRACE="trace.txt"; .\vkllm run <model> Hello        # Windows (PowerShell)
+```
+
+The ten newest logs are kept, and up to ten older ones with a crash in them.
+`VKLLM_LOGS=<folder>` puts them elsewhere, and `VKLLM_LOGS=0` turns them off.
+[Logs and crash reports](docs/reference.md#logs-and-crash-reports) has the
+details.
 
 ## Ollama API compatibility
 
@@ -737,6 +787,7 @@ path runs clean under the Khronos validation layer.
 
 ```
 crates/
+  runlog/    the log file of a run: crashes, privacy filter, clean-up
   gguf/      GGUF reader: mmap, metadata, tensor table; CPU dequantization (reference)
   gpu/       Vulkan via ash: instance & device discovery, memory blocks/buffers,
              compute kernels, Recorder (auto barriers, cached descriptor sets,
@@ -793,6 +844,9 @@ cargo test --release --workspace            # everything below
 VKLLM_TEST_DEVICE=1 cargo test --release -p engine --test kernels   # on another device
 ```
 
+* `runlog/tests/crashes.rs`: starts programs that panic, access invalid memory,
+  overflow their stack and abort, and reads what their logs say; the filter that
+  keeps private things out has its tests in `runlog/src/scrub.rs` (no GPU needed);
 * `engine/tests/kernels.rs`: every matmul format (both kernels, with bias and
   accumulation), RMS norm, RoPE, SwiGLU and attention (prompt and
   single-token, with windows, sinks and splits) and the 8-bit products,

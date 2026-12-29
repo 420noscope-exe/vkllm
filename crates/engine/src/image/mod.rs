@@ -104,6 +104,8 @@ impl ImageModel {
     pub fn load(instance: &std::sync::Arc<Instance>, infos: &[DeviceInfo], chosen: &[usize], pipeline: &str, files: &ModelFiles) -> Result<(ImageModel, String)> {
         let devs = pick_devices(infos, chosen);
         let first = *devs.first().context("no usable Vulkan device")?;
+        runlog::record!("loading the image model {pipeline}, asked for devices {chosen:?}");
+        runlog::sync();
         match pipeline {
             "Flux2KleinPipeline" => {
                 let dev = Device::new(instance, first)?;
@@ -137,6 +139,7 @@ impl ImageModel {
     pub fn generate(&mut self, req: &ImageRequest, progress: &mut dyn FnMut(usize, usize)) -> Result<Image> {
         let steps = if req.steps == 0 { default_steps(self.pipeline()) } else { req.steps };
         let req = ImageRequest { steps, ..*req };
+        runlog::record!("generating an image: {}x{}, {steps} steps", req.width, req.height);
         match self {
             ImageModel::Flux2(m) => m.generate(&req, progress),
             ImageModel::ZImage(m) => m.generate(&req, progress),

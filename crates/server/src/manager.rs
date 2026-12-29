@@ -28,7 +28,10 @@ impl ApiError {
     pub fn not_found(msg: impl Into<String>) -> Self {
         ApiError { status: 404, msg: msg.into() }
     }
+    /// Something went wrong here, not in the request. It is also noted in the
+    /// server's log, so `e` must not quote what the request holds.
     pub fn internal(e: impl std::fmt::Display) -> Self {
+        runlog::note!("error: {e}");
         ApiError { status: 500, msg: e.to_string() }
     }
 }
@@ -214,14 +217,23 @@ impl Manager {
             stream: self.cfg.stream.clone(),
             parts: local.model_parts(&self.store)?,
         };
+        runlog::record!("loading {}", name.display());
         let mut model = Model::load(&self.instance, &path, &opts).map_err(|e| ApiError::internal(format!("loading {model}: {e:#}")))?;
         if let Some(dp) = &draft {
             match model.load_draft(dp) {
-                Ok(()) => eprintln!("draft model loaded (speculative decoding)"),
-                Err(e) => eprintln!("draft model not used: {e:#}"),
+                Ok(()) => runlog::note!("draft model loaded (speculative decoding)"),
+                Err(e) => runlog::note!("draft model not used: {e:#}"),
             }
         }
-        eprintln!("loaded {} in {:.2}s", name.display(), t.elapsed().as_secs_f64());
+        let on: Vec<String> = model.shards().iter().map(|s| s.device.index.to_string()).collect();
+        runlog::note!(
+            "loaded {} in {:.2}s on device{} {}, context {}",
+            name.display(),
+            t.elapsed().as_secs_f64(),
+            if on.len() == 1 { "" } else { "s" },
+            on.join(", "),
+            model.n_ctx
+        );
         let l = self.describe(name, local, model)?;
         self.loaded = Some(l);
         self.touch(None);
@@ -241,10 +253,11 @@ impl Manager {
         self.unload();
         let t = Instant::now();
         let infos = self.instance.devices()?;
+        runlog::record!("loading {}", name.display());
         let files = engine::image::ModelFiles::new(local.tensor_files(&self.store)?);
         let (img, placed) = engine::image::ImageModel::load(&self.instance, &infos, &self.cfg.devices, &pipeline, &files)
             .map_err(|e| ApiError::internal(format!("loading {model}: {e:#}")))?;
-        eprintln!("loaded {} in {:.2}s on {placed}", name.display(), t.elapsed().as_secs_f64());
+        runlog::note!("loaded {} in {:.2}s on {placed}", name.display(), t.elapsed().as_secs_f64());
         self.image = Some(LoadedImage { name, digest: local.digest, model: img, expires: None, expires_at: SystemTime::now() });
         self.touch(None);
         Ok(t.elapsed())
@@ -322,11 +335,11 @@ impl Manager {
 
     pub fn unload(&mut self) {
         if let Some(l) = self.loaded.take() {
-            eprintln!("unloading {}", l.name.display());
+            runlog::note!("unloading {}", l.name.display());
             drop(l);
         }
         if let Some(i) = self.image.take() {
-            eprintln!("unloading {}", i.name.display());
+            runlog::note!("unloading {}", i.name.display());
             drop(i);
         }
         self.update_ps();

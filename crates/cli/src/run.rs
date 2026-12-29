@@ -108,7 +108,7 @@ fn run_image(store: &Store, a: &RunArgs, local: &registry::LocalModel) -> Result
     let files = engine::image::ModelFiles::new(local.tensor_files(store)?);
     let t = std::time::Instant::now();
     let (mut model, placed) = engine::image::ImageModel::load(&instance, &infos, &chosen, &pipeline, &files)?;
-    eprintln!("loaded {} in {:.1}s on {placed}", a.model, t.elapsed().as_secs_f64());
+    runlog::note!("loaded {} in {:.1}s on {placed}", a.model, t.elapsed().as_secs_f64());
     let req = engine::image::ImageRequest {
         prompt: &prompt,
         width: a.width,
@@ -126,7 +126,7 @@ fn run_image(store: &Store, a: &RunArgs, local: &registry::LocalModel) -> Result
     std::fs::write(&path, png).with_context(|| format!("writing {}", path.display()))?;
     println!("Image saved to {}", path.display());
     if a.verbose {
-        eprintln!(
+        runlog::note!(
             "{}x{}, {} steps: prompt {:.2}s, denoise {:.2}s ({:.2}s/step), decode {:.2}s",
             img.width,
             img.height,
@@ -209,18 +209,18 @@ pub fn load(store: &Store, target: &Target, validate: bool) -> Result<(Model, Op
     let model = target.model;
     let t = std::time::Instant::now();
     let mut m = Model::load(&instance, &path, &opts)?;
-    eprintln!("loaded {} in {:.1}s", model, t.elapsed().as_secs_f64());
+    runlog::note!("loaded {} in {:.1}s", model, t.elapsed().as_secs_f64());
     if let Some(c) = m.placement() {
-        eprintln!("  {}", c.summary());
+        runlog::note!("  {}", c.summary());
     }
     if let Some(dp) = opts.draft.clone() {
         match m.load_draft(&dp) {
-            Ok(()) => eprintln!("  draft model loaded (speculative decoding)"),
-            Err(e) => eprintln!("  draft model not used: {e:#}"),
+            Ok(()) => runlog::note!("  draft model loaded (speculative decoding)"),
+            Err(e) => runlog::note!("  draft model not used: {e:#}"),
         }
     }
     for s in m.shards() {
-        eprintln!(
+        runlog::note!(
             "  [{}] {}: layers {}..{}{}  weights {}  kv {}  scratch {}{}{}",
             s.device.index,
             s.device.name,
@@ -309,7 +309,7 @@ pub fn cmd_run(store: &Store, a: RunArgs) -> Result<()> {
     let thinking_model = ["<think>", "enable_thinking", ".Thinking", "reasoning_content"].iter().any(|k| format.source.contains(k));
     let think = a.think.as_deref().and_then(|t| engine::prompt::Think::from_json(Some(&serde_json::Value::String(t.into()))));
     if a.verbose {
-        eprintln!("prompt template: {}", format.kind());
+        runlog::note!("prompt template: {}", format.kind());
     }
     let system = a.system.clone().or_else(|| local.as_ref().and_then(|l| l.system(store).ok().flatten()));
     let mut messages: Vec<Message> = system.iter().map(|s| Message::new("system", s)).collect();
@@ -325,7 +325,7 @@ pub fn cmd_run(store: &Store, a: RunArgs) -> Result<()> {
                 m.images.push(String::new());
             }
             messages.push(m);
-            let text = format.chat(messages, None, if thinking_model { think.as_ref() } else { None })?;
+            let text = format.chat(messages, None, if thinking_model { think.as_ref() } else { None }).map_err(crate::logs::Quoting)?;
             if std::env::var_os("VKLLM_DEBUG_PROMPT").is_some() {
                 eprintln!("----- prompt ({}) -----\n{text}\n-----", format.kind());
             }
@@ -382,7 +382,7 @@ pub fn cmd_run(store: &Store, a: RunArgs) -> Result<()> {
         if a.verbose {
             let s = &g.stats;
             let new = s.prompt_tokens - s.prompt_cached;
-            eprintln!(
+            runlog::note!(
                 "prompt: {} tokens ({} cached) in {:.0} ms, {} tok/s | generated: {} tokens in {:.0} ms, {} tok/s | {}",
                 s.prompt_tokens,
                 s.prompt_cached,
@@ -394,10 +394,10 @@ pub fn cmd_run(store: &Store, a: RunArgs) -> Result<()> {
                 g.reason.as_str(),
             );
             if s.drafted > 0 {
-                eprintln!("draft: {} of {} drafted tokens accepted ({:.0}%)", s.accepted, s.drafted, 100.0 * s.accepted as f64 / s.drafted as f64);
+                runlog::note!("draft: {} of {} drafted tokens accepted ({:.0}%)", s.accepted, s.drafted, 100.0 * s.accepted as f64 / s.drafted as f64);
             }
             if let (Some(before), Some(now)) = (&before, &model.stream_stats()) {
-                eprintln!("{}", now.since(before));
+                runlog::note!("{}", now.since(before));
             }
         }
         if a.profile && model.profile_steps() > 0 {
@@ -405,7 +405,7 @@ pub fn cmd_run(store: &Store, a: RunArgs) -> Result<()> {
             let total: f64 = prof.iter().map(|p| p.1).sum();
             eprintln!("GPU time per generated token (average of {}): {total:.2} ms", model.profile_steps());
             let [rec, wait, step] = model.profile_host();
-            eprintln!(
+            runlog::note!(
                 "host time per generated token: {step:.2} ms forward pass ({rec:.2} recording, {wait:.2} submit + wait, {:.2} other)",
                 step - rec - wait
             );

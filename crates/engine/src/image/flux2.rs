@@ -198,7 +198,7 @@ impl Flux2 {
         let vae = Vae { bn_mean, bn_std, dec: Decoder::load(&mut ops, &mut rec, files, true)? };
         ensure!(vae.dec.latent_ch * 4 == tf.in_ch, "VAE latents ({}) don't match the transformer input ({})", vae.dec.latent_ch, tf.in_ch);
         if std::env::var_os("VKLLM_VERBOSE").is_some() {
-            eprintln!("flux2 loaded in {:.1}s", t0.elapsed().as_secs_f64());
+            runlog::note!("flux2 loaded in {:.1}s", t0.elapsed().as_secs_f64());
         }
         Ok(Flux2 { ops, rec, tok, enc, tf, vae, shift: SchedulerShift })
     }

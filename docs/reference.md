@@ -9,6 +9,7 @@ overview; this page is the complete list. Facts here are taken from the source
 * [Environment variables](#environment-variables)
 * [Config file](#config-file)
 * [Where settings come from](#where-settings-come-from)
+* [Logs and crash reports](#logs-and-crash-reports)
 * [Read-only model folders](#read-only-model-folders)
 * [Models from Hugging Face](#models-from-hugging-face)
 * [GPU selection (`--gpu` / `-g`)](#gpu-selection---gpu---g)
@@ -60,7 +61,7 @@ Global flags, accepted before or after any subcommand:
 | flag | meaning |
 |---|---|
 | `--models <DIR>` | Model directory for this run. Repeatable; the first receives downloads, the rest are read-only. Overrides `$VKLLM_MODELS` and `vkllm config models`. |
-| `--help`, `-h` / `--version`, `-V` | Help / version (clap). |
+| `--help`, `-h` / `--version`, `-V` | Help / version, with the commit vkllm was built from when it was built in a clone of the repository. |
 
 ### `vkllm devices [-v] [--measure]`
 
@@ -316,6 +317,21 @@ directory is [read-only](#read-only-model-folders).
 | `vkllm config models <DIR>...` | Save model directories. The first is created if missing and receives downloads; others must exist. A path to `.ollama` or to a `blobs`/`manifests` folder is normalized to the store. Warns about loose `.gguf` files that won't be listed. |
 | `vkllm config models --reset` | Forget the saved directories (back to the default). |
 
+### `vkllm logs`
+
+The folder with the [logs](#logs-and-crash-reports), and every log in it, newest
+first, with its size, when it was last written to and how the run ended:
+
+| shown | meaning |
+|---|---|
+| `ended normally` | The command finished, or was stopped with Ctrl+C, by a signal, by closing its terminal or by the desktop app. |
+| `stopped with an error` | It ended with the error in the log's last line. |
+| `crashed` | A crash is in the log. A server can have gone on after a crash inside one request. |
+| `still running` | Its process still runs. |
+| `cut off (killed, or the computer went down)` | The log just stops: the process was killed (also by Linux when memory ran out), or the computer went down. |
+
+The last line is the address to report problems at.
+
 ### `vkllm-ui`
 
 The desktop window (see README). It saves `devices`, `split`, `placement`,
@@ -327,7 +343,13 @@ The sidebar on the left holds the tabs and, at the bottom, `Server running`
 with the version and address of whatever server answers at the Server tab's
 address, or `Server stopped`. The status bar shows what happened last. Failures
 show in a banner above the page, until **Dismiss** or the next thing that
-works.
+works. If the server stops by itself, the banner says how, and where its
+[log](#logs-and-crash-reports) is.
+
+**Open log folder** on the Server tab opens the folder with the logs in the
+file manager (`explorer` on Windows, `xdg-open` on Linux, `open` on macOS); it
+is created if there is none yet. The window and the server it starts each write
+a log of their own.
 
 The window follows one design system, all of it in `crates/ui/src/style.rs`: a
 six-color palette, the text sizes, the pane widths and the button and panel
@@ -411,6 +433,7 @@ User-facing:
 |---|---|---|---|
 | `VKLLM_MODELS` | all commands, UI | path list (`;` on Windows, `:` elsewhere) | Model directories, as `--models`. Wins over the saved list, which `vkllm-ui` then shows but can't edit. |
 | `VKLLM_CONFIG` | all commands, UI | file path | Config file location. |
+| `VKLLM_LOGS` | all commands, UI | directory, or `0` | Folder for the [logs](#logs-and-crash-reports) (default `%LOCALAPPDATA%\vkllm\logs` on Windows, else `$XDG_STATE_HOME/vkllm/logs`, `~/.local/state/vkllm/logs`). `0` turns them off. |
 | `VKLLM_CACHE` | all GPU work | directory | Cache directory (default `$XDG_CACHE_HOME/vkllm`, `~/.cache/vkllm`, `%LOCALAPPDATA%\vkllm\cache`): pipeline caches, the device speed profiles (`devices.json`) and the layer timings (`layers.json`) of [automatic placement](#automatic-placement). Deleting a file there only makes vkllm measure again. |
 | `VKLLM_PLACEMENT` | `run`, `bench`, `serve`, `place` | `auto`, `fewest`, `legacy` | Default `--placement` (case-insensitive; any other value is an error). |
 | `VKLLM_PLACE_REQUEST` | `run`, `bench`, `serve`, `place` | `prompt,generated`, e.g. `2000,200` | The reference request [automatic placement](#automatic-placement) predicts (default 2,000 prompt tokens and 200 generated); the prompt must be at least 1. Anything else is an error. |
@@ -550,6 +573,90 @@ First match wins:
 
 The default model directory is `$XDG_DATA_HOME/vkllm/models`
 (`~/.local/share/vkllm/models`), or `%LOCALAPPDATA%\vkllm\models`.
+
+## Logs and crash reports
+
+Every run of `vkllm` and `vkllm-ui` writes a log file, for bug reports (the
+README's [Reporting a problem](../README.md#reporting-a-problem) tells users how
+to send one). The code is the crate `crates/runlog`.
+
+**Where.** `$VKLLM_LOGS`, else `%LOCALAPPDATA%\vkllm\logs` on Windows and
+`$XDG_STATE_HOME/vkllm/logs` (`~/.local/state/vkllm/logs`) elsewhere. If the
+folder can't be created, or `VKLLM_LOGS=0`, nothing is logged and everything
+else works as usual. A file is named
+`vkllm-<date>-<time>-<command>-<process id>.log`, with the time the run started
+in UTC and `ui` as the command of the desktop app. It is created by the first
+line, so commands that log nothing (`list`, `logs`, `config`) leave none behind.
+
+**What is in it.** At the top the version with its commit, the command, the
+system, processor and memory, and the `VKLLM_…` and `OLLAMA_…` variables that
+are set. Then lines with the seconds since the start:
+
+* the devices, with driver, Vulkan version (at most 1.3, the newest vkllm asks
+  for), VRAM and what matters for choosing kernels, and devices that fail to
+  open or are lost;
+* what `run`, `bench` and `serve` print to standard error about models, placement,
+  memory, speeds and errors, without the per-kernel table of `--profile`;
+* each model as it is opened, before it is loaded, and each generation as it
+  starts, with the number of prompt tokens;
+* in the desktop app, what its banner showed, and the server starting and
+  stopping;
+* how the run ended, as `vkllm logs` shows it.
+
+**What is not.** Prompts, replies, images, request bodies and keys are never
+handed to the log: `VKLLM_LOG_REQUESTS` and `VKLLM_DEBUG_PROMPT` only print
+to the terminal, and an error that could quote a conversation (a chat template's,
+or a failed request in the Chat tab) is logged without its text. Of the command
+line, the names of flags and of models are shown, and of other values only
+numbers, sizes, times and the words settings take (`auto`, `off`, …); the rest,
+such as the prompt, `--system`, paths and `--host`, become `…`. Variables with
+other values show as `(set)`. Every line then goes through a filter that
+replaces
+
+| | with |
+|---|---|
+| the home folder | `~` |
+| the user's name elsewhere in a path, and the names of other home folders | `<user>` |
+| network addresses with a port (not `127.0.0.1`, `0.0.0.0`, `[::1]` and `[::]`) | `<address>` |
+| the host name given to `serve --host` | `<hidden>` |
+| the user name, password and query of a link | nothing, `?…` |
+| Hugging Face tokens | `<token>` |
+
+Names of models, of their files and of folders outside the home folder stay, so
+users are asked to look the file over before they post it.
+
+**Crashes.** A panic in Rust code is logged with its thread, place, message (up
+to 500 characters, without quoted text) and backtrace, whether the program ends
+or, like the server after a panic in one request, goes on. A crash in native
+code, mostly the graphics driver, is logged by a signal handler (`SIGSEGV`,
+`SIGBUS`, `SIGILL`, `SIGFPE`, `SIGABRT`) on Linux and an exception filter on
+Windows, with the address, the thread's name (Linux) and up to 48 stack frames
+as `library+offset`: the library shows whose code it was, and `addr2line -Cfe
+vkllm <offset>` finds the line in a `vkllm` built from the same commit in the
+same way. A stack overflow shows as `SIGSEGV` with one frame repeating, then
+`SIGABRT`, on Linux and as `stack overflow` on Windows. The program then ends as
+it would have without the log, core dump included. Either way it prints where
+the log is and where to report it. Not caught: a program that is killed
+(`SIGKILL`, the Task Manager, Linux out of memory) and Windows' fail-fast exits
+(`abort`, a damaged heap); their logs just stop.
+
+**On the disk.** Each line is written to the file at once, so it survives the
+program. Before a model is loaded the file is also flushed to the disk, so that
+if the driver takes the whole computer down, the log still says which model,
+devices and settings it was; `VKLLM_LOAD_TRACE` ([Finding a load
+crash](#finding-a-load-crash)) shows how far the load came.
+
+**Clean-up.** When a log is created, older ones are deleted except the newest
+nine, the ten newest of the rest that have a crash in them, and those of
+programs that still run. Files with other names are left alone. A log is at most
+4 MB (GitHub takes attachments up to 25 MB): one that gets there, as a server's
+can after weeks, loses lines from its middle and keeps its first 16 KB and its
+newest 2 MB. After a crash nothing is taken out any more; if the log fills up
+then, only further crashes are added.
+
+**In the code.** `runlog::note!` prints a line to standard error and logs it,
+`runlog::record!` only logs it, and `eprintln!` stays for what must not be
+logged.
 
 ## Read-only model folders
 
@@ -1012,6 +1119,10 @@ layer placement and the kernel timing at the end of each shard. It costs a
 disk flush per line, so loads get slower; unset, it costs nothing. Run the
 load detached from the terminal session so the process outlives it, e.g.
 `VKLLM_LOAD_TRACE=trace.txt vkllm run <model> Hello -n 8 -v`.
+
+The [log](#logs-and-crash-reports) every run writes names the model, the
+devices and the placement; it is on the disk before a load starts, but doesn't
+follow the load's steps.
 
 ## Experts streamed from disk
 

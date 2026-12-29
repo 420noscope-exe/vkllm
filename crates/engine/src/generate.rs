@@ -161,6 +161,7 @@ pub fn generate(model: &mut Model, prompt: &[u32], params: &GenerateParams, on_t
     // Ring caches and recurrent states may not rewind that far: then fewer are kept.
     let common = model.truncate(common);
     stats.prompt_cached = common;
+    runlog::record!("{}: generating after {} prompt tokens ({common} cached), context {}", model.hp.arch_name, prompt.len(), model.n_ctx);
 
     let mut sampler = Sampler::new(params.sampler.clone());
     // Select the candidates on the GPU unless sampling needs every logit.
@@ -596,7 +597,7 @@ fn generate_spec(
         accepted += a;
         if sure {
             if timing_steps {
-                eprintln!("draft step: {nd} of {} verified, {a} accepted, {t_step:.3} s, confidence {confidence:.2?}", confidence.len());
+                runlog::note!("draft step: {nd} of {} verified, {a} accepted, {t_step:.3} s, confidence {confidence:.2?}", confidence.len());
             }
             tuner.record_kept(&confidence[..nd], a, t_step);
         } else {
@@ -623,10 +624,10 @@ fn generate_spec(
     stats.drafted = drafted;
     stats.accepted = accepted;
     if std::env::var_os("VKLLM_DRAFT_TIMING").is_some() {
-        eprintln!("draft timing: drafting {:.0} ms ({} tokens), verifying {:.0} ms", t_draft.as_secs_f64() * 1e3, drafted, t_verify.as_secs_f64() * 1e3);
+        runlog::note!("draft timing: drafting {:.0} ms ({} tokens), verifying {:.0} ms", t_draft.as_secs_f64() * 1e3, drafted, t_verify.as_secs_f64() * 1e3);
         let costs: Vec<String> = tuner.stats.cost.iter().map(|c| c.map_or("-".into(), |c| format!("{:.1}", c * 1e3))).collect();
         let accs: Vec<String> = tuner.stats.acc.iter().map(|(a, t)| format!("{a:.0}/{t:.0}")).collect();
-        eprintln!("draft tuner: ms per step by drafts [{}], accepted/tried by draft [{}], best {}", costs.join(" "), accs.join(" "), tuner.best);
+        runlog::note!("draft tuner: ms per step by drafts [{}], accepted/tried by draft [{}], best {}", costs.join(" "), accs.join(" "), tuner.best);
     }
     model.draft_stats = tuner.into_stats();
     Ok(Generation { reason, stats, context, text })

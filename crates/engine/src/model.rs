@@ -890,7 +890,22 @@ impl Model {
     /// and free memory as before the planner.
     pub fn load(instance: &Arc<Instance>, path: &std::path::Path, opts: &LoadOptions) -> Result<Model> {
         let t_start = Instant::now();
+        // On the disk before anything is loaded: drivers have taken the whole
+        // computer down here.
+        runlog::record!("opening the model file {}", path.file_name().unwrap_or_default().display());
         let mut prep = place::Prepared::open(instance, path, opts)?;
+        runlog::record!(
+            "loading a {} model: {}, {:.1} GB in {} tensors, asked for context {}, batch {}, devices {:?}, split {:?}",
+            prep.hp.arch_name,
+            prep.gguf.get_u64("general.file_type").map_or("unknown quantization", GgmlType::file_type_name),
+            prep.gguf.tensor_bytes() as f64 / 1e9,
+            prep.gguf.tensors.len(),
+            opts.n_ctx,
+            opts.n_batch,
+            opts.devices,
+            opts.split,
+        );
+        runlog::sync();
         let tokenizer = Tokenizer::from_gguf(&prep.gguf)?;
         let embd = tensor_info(&prep.gguf, "token_embd.weight")?.clone();
         ensure!(gguf::dequant::supported(embd.ty), "token embedding type {} is not supported", embd.ty);
@@ -999,7 +1014,7 @@ impl Model {
             s.0.start(&opts.stream)?;
         }
         if std::env::var_os("VKLLM_VERBOSE").is_some() {
-            eprintln!("loaded in {:.2}s", t_start.elapsed().as_secs_f64());
+            runlog::note!("loaded in {:.2}s", t_start.elapsed().as_secs_f64());
         }
         Ok(model)
     }
@@ -1492,7 +1507,7 @@ impl Model {
             }
             self.image.as_mut().unwrap().loaded.push((key, n_img));
             if std::env::var_os("VKLLM_VERBOSE").is_some() {
-                eprintln!("image: {n_img} tokens, encoder {:.2}s, cross-attention keys {:.2}s", t_enc.as_secs_f64(), (t.elapsed() - t_enc).as_secs_f64());
+                runlog::note!("image: {n_img} tokens, encoder {:.2}s, cross-attention keys {:.2}s", t_enc.as_secs_f64(), (t.elapsed() - t_enc).as_secs_f64());
             }
         }
         // Each image token's position on sees the group's images up to its own.
@@ -2094,7 +2109,7 @@ impl Shard {
         let mut bufs = match dev.create_buffers(&sizes, MemoryKind::Device) {
             Ok(b) => b,
             Err(e) if opts.allow_host_memory => {
-                eprintln!("warning: {e:#}; keeping this device's weights in system memory (slower)");
+                runlog::note!("warning: {e:#}; keeping this device's weights in system memory (slower)");
                 host_weights = true;
                 dev.create_buffers(&sizes, MemoryKind::Host)?
             }
@@ -2165,7 +2180,7 @@ impl Shard {
             Ok(b) => b,
             Err(e) if opts.allow_host_memory => {
                 // Read every token over PCIe, more of it as the context fills.
-                eprintln!("warning: {e:#}; keeping this device's KV cache in system memory (slower, more so as the context fills; a smaller --ctx avoids it)");
+                runlog::note!("warning: {e:#}; keeping this device's KV cache in system memory (slower, more so as the context fills; a smaller --ctx avoids it)");
                 host_cache = true;
                 dev.create_buffers(&kv_sizes, MemoryKind::Host)?
             }
@@ -2319,7 +2334,7 @@ impl Shard {
                 ensure!(layer.q_norm.is_some() && layer.k_norm.is_some(), "layer {l} is missing q/k norms");
             }
             if let Some((name, _)) = tensors.iter().find(|(n, _)| n.starts_with(&w(""))) {
-                eprintln!("note: tensor {name} is not used");
+                runlog::note!("note: tensor {name} is not used");
             }
             layer_list.push(layer);
         }
@@ -2363,7 +2378,7 @@ impl Shard {
         let mut scratch = match dev.create_buffers(&sizes, MemoryKind::Device) {
             Ok(b) => b,
             Err(e) if opts.allow_host_memory => {
-                eprintln!("warning: {e:#}; keeping this device's scratch buffers in system memory (slower)");
+                runlog::note!("warning: {e:#}; keeping this device's scratch buffers in system memory (slower)");
                 host_scratch = true;
                 dev.create_buffers(&sizes, MemoryKind::Host)?
             }

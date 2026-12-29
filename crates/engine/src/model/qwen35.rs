@@ -248,7 +248,7 @@ pub(super) fn build(
         };
         let ffn = ffn(hp, l, tensors)?;
         if let Some((name, _)) = tensors.iter().find(|(n, _)| n.starts_with(&w(""))) {
-            eprintln!("note: tensor {name} is not used");
+            runlog::note!("note: tensor {name} is not used");
         }
         blocks.push(Block { attn_norm, mixer, ffn_norm, ffn });
     }

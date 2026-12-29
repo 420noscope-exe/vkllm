@@ -887,6 +887,7 @@ dependencies = [
  "naga 30.0.2",
  "nanomp3",
  "registry",
+ "runlog",
  "serde",
  "serde_json",
 ]
@@ -1256,6 +1257,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "ash",
+ "runlog",
 ]
 
 [[package]]
@@ -2735,6 +2737,7 @@ dependencies = [
  "anyhow",
  "gguf",
  "libc",
+ "runlog",
  "serde",
  "serde_json",
  "sha2",
@@ -2791,6 +2794,14 @@ name = "roxmltree"
 version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c20b6793b5c2fa6553b250154b78d6d0db37e72700ae35fad9387a46f487c97"
+
+[[package]]
+name = "runlog"
+version = "0.1.0"
+dependencies = [
+ "fancy-regex",
+ "libc",
+]
 
 [[package]]
 name = "rustc-hash"
@@ -2988,6 +2999,7 @@ dependencies = [
  "engine",
  "gguf",
  "registry",
+ "runlog",
  "serde",
  "serde_json",
  "sha2",
@@ -3589,6 +3601,7 @@ dependencies = [
  "gpu",
  "libc",
  "registry",
+ "runlog",
  "serde_json",
  "server",
 ]
@@ -3604,6 +3617,7 @@ dependencies = [
  "image",
  "registry",
  "rfd",
+ "runlog",
  "serde_json",
  "ureq",
 ]

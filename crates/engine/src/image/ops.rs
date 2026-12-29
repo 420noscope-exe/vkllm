@@ -201,7 +201,7 @@ impl Ops {
     pub fn report(&self, what: &str) {
         if self.sync {
             let (n, total, max, gf) = self.timing.replace((0, 0.0, 0.0, 0.0));
-            eprintln!("{what}: {n} submissions, {total:.0} ms, slowest {max:.0} ms ({gf:.1} GFLOP)");
+            runlog::note!("{what}: {n} submissions, {total:.0} ms, slowest {max:.0} ms ({gf:.1} GFLOP)");
         }
     }
 

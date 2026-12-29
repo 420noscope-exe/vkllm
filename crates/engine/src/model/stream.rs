@@ -508,7 +508,7 @@ impl Handle {
             if let (Some(asked), Some(free)) = (opts.ram, free)
                 && asked > free.saturating_sub(RAM_GUARD)
             {
-                eprintln!("note: {:.1} GB asked for the expert cache, but only {:.1} GB of system memory are free; it stays within that", asked as f64 / 1e9, free as f64 / 1e9);
+                runlog::note!("note: {:.1} GB asked for the expert cache, but only {:.1} GB of system memory are free; it stays within that", asked as f64 / 1e9, free as f64 / 1e9);
             }
         }
         let me = self.clone();

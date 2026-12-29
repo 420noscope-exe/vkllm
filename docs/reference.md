@@ -279,6 +279,20 @@ The desktop window (see README). It saves `devices`, `split`, `placement`,
 serve` (the binary next to it) as a child process, with `--placement` set to
 the Devices tab's choice.
 
+The sidebar on the left holds the tabs and, at the bottom, `Server running`
+with the version and address of whatever server answers at the Server tab's
+address, or `Server stopped`. The status bar shows what happened last. Failures
+show in a banner above the page, until **Dismiss** or the next thing that
+works.
+
+The window follows one design system, all of it in `crates/ui/src/style.rs`: a
+six-color palette, the text sizes, the pane widths and the button and panel
+styles. The other colors are the lighter and darker
+steps iced derives from the palette (a test compares them with the design
+system's values), so change a color in the palette, not in a view. Text is set
+in iced's default fonts, Open Sans and Noto Sans Mono, where they are
+installed, else in the fonts the system has; neither is built in.
+
 The Devices tab lists every device with its free and total VRAM and its
 speed: the read rate of 4-bit (Q4_K) weights for one token and the
 multiply-adds per second on them for a 512-token prompt (`199 GB/s · 3.6
@@ -291,10 +305,10 @@ measured shows `n/a` and the reason goes to the log.
 The **Model folders** section at the top of the Models tab shows and edits the
 config file's `models` list, the same setting as `vkllm config models`:
 
-* Each folder in effect is listed with its model count and role: `downloads
-  go here` (the first), `read-only here: no downloads` (a first folder vkllm
-  can't write, see [Read-only model folders](#read-only-model-folders)), `read
-  from`, `read from (read-only drive)`, `Ollama's store, always read`, or `not
+* Each folder in effect is listed with its model count and role: `Downloads
+  go here` (the first), `Read-only here: no downloads` (a first folder vkllm
+  can't write, see [Read-only model folders](#read-only-model-folders)), `Read
+  from`, `Read from (read-only drive)`, `Ollama's store, always read`, or `Not
   found`.
 * **Add** (or Enter) adds the typed folder; **Browse…** opens the system
   folder picker (the xdg-desktop-portal file chooser on Linux, the standard
@@ -314,13 +328,13 @@ config file's `models` list, the same setting as `vkllm config models`:
 * While `$VKLLM_MODELS` is set it decides the folders (for the window and the
   server it starts), so the list is shown but can't be edited.
 * Models outside the first folder, or in a read-only first folder, show
-  `read-only` instead of a Delete button.
+  `Read-only` instead of a Delete button.
 
 **Source code (AGPL-3.0)**, at the right end of the status bar, opens the
 source code URL (the workspace `repository`) in the default browser
 (`xdg-open` on Linux, `explorer` on Windows, `open` on macOS) and shows the
-license and URL in the status bar; if no browser can be started, the status
-bar shows the URL to copy.
+license and URL in the status bar; if no browser can be started, a banner
+shows the URL.
 
 ## Environment variables
 

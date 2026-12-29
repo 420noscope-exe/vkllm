@@ -1059,9 +1059,11 @@ model over and over and evaluating it gave wrong logits in 41 of 464 runs with
 uncached memory, and in none of 674 with cached memory.
 
 The same driver sometimes fails to create a device on such a card
-(`VK_ERROR_INITIALIZATION_FAILED`, with an `Xid 13` or `Xid 32` in the kernel
-log) and succeeds on the next try, so vkllm tries up to four times
-(`gpu/src/device.rs`).
+(`VK_ERROR_INITIALIZATION_FAILED` or `VK_ERROR_DEVICE_LOST`, with an `Xid 13` or
+`Xid 32` in the kernel log) and succeeds on the next try, so vkllm tries up to
+four times (`gpu/src/device.rs`). Each failed try is in the
+[log](#logs-and-crash-reports). Other errors, such as a lack of memory, are not
+tried again.
 
 ### Allocation blocks
 

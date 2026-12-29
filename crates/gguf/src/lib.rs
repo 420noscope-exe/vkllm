@@ -115,6 +115,49 @@ pub fn read_architecture(path: impl AsRef<Path>) -> Result<String> {
     bail!("no general.architecture")
 }
 
+/// What it takes to run a GGUF file, as far as its header says.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Contents {
+    /// `general.architecture`; empty if there is none.
+    pub architecture: String,
+    /// Every format among its tensors, once.
+    pub types: Vec<GgmlType>,
+}
+
+impl Contents {
+    /// Reads the header at the start of `r`, and little more: for files that
+    /// are still on a server. A split model's metadata, and so its
+    /// architecture, is in its first file.
+    pub fn read(mut r: impl Read) -> Result<Contents> {
+        // The vocabulary makes most of a header: a few megabytes.
+        const FIRST: u64 = 1 << 20;
+        const MOST: u64 = 1 << 28;
+        let mut buf = Vec::new();
+        let mut size = FIRST;
+        loop {
+            let got = r.by_ref().take(size - buf.len() as u64).read_to_end(&mut buf)?;
+            match reader::parse(&buf) {
+                Ok(h) => {
+                    let arch = h.metadata.iter().find(|(k, _)| k == "general.architecture").and_then(|(_, v)| v.as_str()).unwrap_or("");
+                    return Ok(Contents::new(arch, &h.tensors));
+                }
+                Err(e) if got > 0 && size < MOST && e.is::<reader::UnexpectedEnd>() => size *= 2,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn new(architecture: &str, tensors: &[TensorInfo]) -> Contents {
+        let mut types = Vec::new();
+        for t in tensors {
+            if !types.contains(&t.ty) {
+                types.push(t.ty);
+            }
+        }
+        Contents { architecture: architecture.to_owned(), types }
+    }
+}
+
 /// A metadata value.
 #[derive(Debug, Clone)]
 pub enum Value {
@@ -461,19 +504,30 @@ impl GgufFile {
     /// and has whole blocks per row. For a split model `path` is its first
     /// file; the others are opened from the same directory.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_split(path, &[])
+    }
+
+    /// [`GgufFile::open`] for a split model whose files don't have the names
+    /// it was split into, such as the blobs of a model store: `rest` are the
+    /// files after the first, in order. With none, they are found by name.
+    pub fn open_split(path: impl AsRef<Path>, rest: &[PathBuf]) -> Result<Self> {
         let path = path.as_ref();
         let (part, header) = GgufPart::open(path)?;
         let mut parts = vec![part];
         let mut tensors = header.tensors;
         let int = |h: &[(String, Value)], key: &str| h.iter().find(|(k, _)| k == key).and_then(|(_, v)| v.as_u64());
         let count = int(&header.metadata, "split.count").unwrap_or(1) as usize;
+        ensure!(rest.is_empty() || rest.len() + 1 == count, "{} is split into {count} files, not {}", path.display(), rest.len() + 1);
         if count > 1 {
             let no = int(&header.metadata, "split.no").unwrap_or(0);
             if no != 0 {
                 bail!("{} is file {} of a split model; open its first file (…-00001-of-{count:05}.gguf)", path.display(), no + 1);
             }
             for i in 1..count {
-                let p = split_path(path, i, count)
+                let p = rest
+                    .get(i - 1)
+                    .cloned()
+                    .or_else(|| split_path(path, i, count))
                     .with_context(|| format!("{} is the first of {count} files, but isn't named …-00001-of-{count:05}.gguf, so the others can't be found", path.display()))?;
                 let (part, h) = GgufPart::open(&p).with_context(|| format!("file {} of {count} of a split model", i + 1))?;
                 ensure!(
@@ -535,6 +589,11 @@ impl GgufFile {
     /// An array metadata value.
     pub fn get_array(&self, key: &str) -> Option<&Array> {
         self.get(key)?.as_array()
+    }
+
+    /// The architecture and the tensors' formats.
+    pub fn contents(&self) -> Contents {
+        Contents::new(self.architecture().unwrap_or(""), &self.tensors)
     }
 
     /// `general.architecture`, e.g. "llama" or "qwen2".
@@ -763,6 +822,23 @@ mod tests {
     }
 
     #[test]
+    fn contents_need_only_the_header() {
+        let d = dir("contents");
+        let p = d.join("m.gguf");
+        write(&p, &[("x.block_count", 1)], &[("a", &[1.0; 64]), ("b", &[2.0; 64])]);
+        let file = std::fs::read(&p).unwrap();
+        let want = Contents { architecture: String::new(), types: vec![GgmlType::F32] };
+        assert_eq!(GgufFile::open(&p).unwrap().contents(), want);
+        // The tensors' data are missing, and it comes in small pieces.
+        let head = &file[..file.len() - 512];
+        assert_eq!(Contents::read(head.chunks(7).fold(Box::new(std::io::empty()) as Box<dyn Read>, |r, c| Box::new(r.chain(c)))).unwrap(), want);
+        // A header cut short, and something else.
+        assert!(Contents::read(&file[..60]).unwrap_err().is::<reader::UnexpectedEnd>());
+        assert!(Contents::read(&b"<html>not a model"[..]).unwrap_err().to_string().contains("not a GGUF file"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
     fn split_files_open_as_one() {
         let d = dir("split");
         let p = |i: usize| d.join(format!("m-{i:05}-of-00002.gguf"));
@@ -779,6 +855,13 @@ mod tests {
             assert_eq!(f.read_range(c, 4, 8).unwrap()[..], [5f32.to_le_bytes(), 6f32.to_le_bytes()].concat());
             assert_eq!(f.tensor_location(c).0, p(2));
         }
+        // Under other names, the files are given in order.
+        let (first, second) = (d.join("one"), d.join("two"));
+        std::fs::copy(p(1), &first).unwrap();
+        std::fs::copy(p(2), &second).unwrap();
+        assert_eq!(GgufFile::open_split(&first, std::slice::from_ref(&second)).unwrap().tensors.len(), 3);
+        assert!(GgufFile::open(&first).err().unwrap().to_string().contains("can't be found"));
+        assert!(GgufFile::open_split(&first, &[second.clone(), second]).err().unwrap().to_string().contains("split into 2 files, not 3"));
         // Only the first file opens the model.
         let e = GgufFile::open(p(2)).err().unwrap().to_string();
         assert!(e.contains("open its first file"), "{e}");

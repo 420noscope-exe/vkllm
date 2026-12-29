@@ -10,6 +10,7 @@ overview; this page is the complete list. Facts here are taken from the source
 * [Config file](#config-file)
 * [Where settings come from](#where-settings-come-from)
 * [Read-only model folders](#read-only-model-folders)
+* [Models from Hugging Face](#models-from-hugging-face)
 * [GPU selection (`--gpu` / `-g`)](#gpu-selection---gpu---g)
 * [Layer splitting across GPUs](#layer-splitting-across-gpus)
   * [Automatic placement](#automatic-placement)
@@ -82,8 +83,10 @@ measured yet`.
 ### `vkllm run <MODEL> [PROMPT]`
 
 Chats with a model (no prompt: interactive) or completes one prompt. `MODEL`
-is a model name (`qwen2.5:0.5b`, `user/model:tag`, `hf.co/org/repo:Q4_K_M`)
-or a path to a `.gguf` file. A name that isn't downloaded yet is pulled first.
+is a model name (`qwen2.5:0.5b`, `user/model:tag`, `hf.co/org/repo:Q4_K_M`),
+a link to a model [on Hugging Face](#models-from-hugging-face), or a path to a
+`.gguf` file (of a split model, the first). A name that isn't downloaded yet is
+pulled first.
 
 | flag | default | meaning |
 |---|---|---|
@@ -245,13 +248,20 @@ placement auto: predicted time of a 2000-token prompt and 200 generated tokens
   -  devices 0         doesn't hold the model even with a 4096-token context
 ```
 
-### `vkllm pull <MODEL>`
+### `vkllm pull [--list] <MODEL>`
 
-Downloads from `registry.ollama.ai` (or `hf.co/...`) into the first model
-directory. Resumes partial downloads and verifies every blob's sha256. Blobs
-already in any model directory (including read-only ones) are not downloaded
-again. If the first directory is [read-only](#read-only-model-folders), it
-fails at once with a message saying how to add a writable one.
+Downloads from `registry.ollama.ai`, or from Hugging Face for `hf.co/...` names
+and links (see [Models from Hugging Face](#models-from-hugging-face)), into the
+first model directory. Resumes partial downloads and verifies every blob's
+sha256. Blobs already in any model directory (including read-only ones) are not
+downloaded again. If the first directory is
+[read-only](#read-only-model-folders), or its drive has less room than what is
+left to download, it fails at once with a message saying so. A connection that
+stays silent for a minute counts as lost, and is tried again.
+
+| flag | meaning |
+|---|---|
+| `--list` | Download nothing: list the models in a Hugging Face repository, smallest first, with their size (without a vision projector), the number of files, and the name to pull each by. `*` marks quantizations whose name says that they are in a [format](../README.md#models-and-formats) vkllm doesn't run yet. |
 
 ### `vkllm link <NAME> <FILE.gguf>`
 
@@ -260,15 +270,21 @@ and `vkllm-ui` can use it too, without copying it: the store gets a link to the
 file (a symbolic one; on Windows, where making those needs a privilege, else a
 hard link, which works on the same drive only) and a manifest. `vkllm rm`
 removes the link and leaves the file alone. If the file moves, link it again
-under the same name.
+under the same name. Before it reads the file, it checks that vkllm can run the
+model: its architecture and the formats of its weights.
+
+For a model split into several files, name the first (`…-00001-of-00003.gguf`),
+with the others in the same folder. The manifest then has a layer for each, as
+for a [split model from Hugging Face](#models-from-hugging-face).
+
+The **Add GGUF file…** button of [`vkllm-ui`](#vkllm-ui)'s Models tab does the
+same.
 
 | flag | meaning |
 |---|---|
 | `--draft <FILE>` | A draft model for [speculative decoding](#speculative-decoding-with-ergos-draft-model) that goes with it. |
 | `--projector <FILE>` | A [vision projector](#images-through-a-vision-projector) that goes with it. |
-| `--digest <SHA256>` | The model file's SHA-256, if you know it. The store names files by it, so without this flag the whole file is read once, which also shows how far it is. It is not checked. |
-
-A model split into several files can't be linked; run it by its path.
+| `--digest <SHA256>` | The model file's SHA-256, if you know it. The store names files by it, so without this flag the whole file is read once, which also shows how far it is. It is not checked. Not for split models. |
 
 ```bash
 vkllm link ergo /mnt/ergo/Ergo-IQ2_XXS-Q2_K.gguf
@@ -358,6 +374,29 @@ config file's `models` list, the same setting as `vkllm config models`:
 * Models outside the first folder, or in a read-only first folder, show
   `Read-only` instead of a Delete button.
 
+**Get a model**, at the bottom of the Models tab, has two ways to add one:
+
+* **Pull** (or Enter) downloads the model named in the field, as `vkllm pull`
+  does: a name from Ollama's library, `hf.co/<owner>/<repository>`, or a link to
+  Hugging Face. For a Hugging Face repository, **Show quantizations** asks which
+  there are and turns into a list of them with their sizes; choosing one puts it
+  into the name. Those vkllm doesn't run yet say so. See [Models from Hugging
+  Face](#models-from-hugging-face).
+* **Add GGUF file…** opens a form for a model that is already on the computer,
+  which does what [`vkllm link`](#vkllm-link-name-filegguf) does. **Browse…**
+  opens the system's file dialog (as for the folders above; the path can be
+  typed too). The name is suggested from the file's name, until you type your
+  own; a name that is taken gets a warning, because adding the file replaces
+  that model. A vision projector and a draft model can be added with it. The
+  files stay where they are. If the first model folder is read-only, or the
+  server in use runs on another computer, which won't see the file, the form
+  says so.
+
+One pull or addition runs at a time, with its progress and a **Cancel** button
+under the field. A canceled download goes on where it stopped when the model is
+pulled again; a canceled addition brings the form back. Both are done by the
+window itself, not by the server, and go to this computer's first model folder.
+
 **Source code (AGPL-3.0)**, at the right end of the status bar, opens the
 source code URL (the workspace `repository`) in the default browser
 (`xdg-open` on Linux, `explorer` on Windows, `open` on macOS) and shows the
@@ -384,6 +423,8 @@ User-facing:
 | `OLLAMA_KEEP_ALIVE` | `serve` | duration | Default `--keep-alive`. |
 | `OLLAMA_ORIGINS` | `serve` | comma list | Extra allowed CORS origins; `*` allows all, a trailing `*` is a prefix match. Localhost, `127.0.0.1`, `0.0.0.0`, `[::1]` and `app://`, `file://`, `tauri://`, `vscode-webview://`, `vscode-file://` origins are always allowed; a request carrying any other `Origin` header gets 403. |
 | `OLLAMA_MODELS` | all commands | directory | An Ollama store searched read-only (as are `~/.ollama/models` and `/usr/share/ollama/.ollama/models`). |
+| `HF_TOKEN` | `pull`, `run`, `serve`, UI | access token | Hugging Face access token for gated and private repositories. This and the next three are the variables of Hugging Face's own tools; see [Models from Hugging Face](#models-from-hugging-face). |
+| `HF_TOKEN_PATH`, `HF_HOME`, `XDG_CACHE_HOME` | `pull`, `run`, `serve`, UI | file, directory, directory | Without `$HF_TOKEN`: where the token file of `hf auth login` is: `$HF_TOKEN_PATH`, else `$HF_HOME/token`, else `$XDG_CACHE_HOME/huggingface/token`, else `~/.cache/huggingface/token`. |
 | `VKLLM_STREAM_EXPERTS` | `run`, `bench`, `serve` | `auto`, `on`, `off` | Default `--stream-experts`. This and the next four are described under [Experts streamed from disk](#experts-streamed-from-disk); a value that can't be read is an error. |
 | `VKLLM_STREAM_RAM`, `VKLLM_STREAM_VRAM` | `run`, `bench`, `serve` | size, e.g. `16G` | Default `--stream-ram` and `--stream-vram`. |
 | `VKLLM_STREAM_CORE` | `run`, `bench`, `serve` | `auto`, `q8`, `file` | Default `--stream-core`. |
@@ -536,6 +577,68 @@ vkllm config models ~/.local/share/vkllm/models /mnt/models   # downloads go to 
 or, in `vkllm-ui`, add the read-only folder: it goes after the current
 download folder. Blobs present in the read-only folder are reused, so pulling
 a model it already has only writes the manifest.
+
+## Models from Hugging Face
+
+`vkllm pull`, `vkllm run`, the Pull button of `vkllm-ui` and the server's
+`/api/pull` take models from Hugging Face repositories that hold GGUF files
+(`registry/src/huggingface.rs`). A model is named like in Ollama:
+
+| name | model |
+|---|---|
+| `hf.co/<owner>/<repository>` | `Q4_K_M` if there is one, else the one Hugging Face chooses; of split and gated models, the largest with 4 bits, else 5, 6, 8, 3 or 2 |
+| `hf.co/<owner>/<repository>:<quantization>` | that one, such as `Q8_0`, `UD-Q4_K_XL` or `BF16`, in upper or lower case |
+| `hf.co/<owner>/<repository>:<file>.gguf` | that file, for names without a quantization or with the same one twice; of a split model, any of its files |
+| `huggingface.co/…` in place of `hf.co/…` | the same |
+| `https://huggingface.co/<owner>/<repository>` | the repository; links to its files tab (`/tree/main`) work too |
+| `https://huggingface.co/<owner>/<repository>/blob/main/<file>.gguf` | that file, also as the download link (`/resolve/main/…`) |
+
+`vkllm pull --list <name>` shows what there is, and so do **Show quantizations**
+in the app and the error for one that doesn't exist. The model keeps the name it
+was pulled by, `hf.co/…`, in `vkllm list`, the app and the API; `vkllm cp` gives
+it a shorter one.
+
+**What is checked first.** Hugging Face has many models vkllm can't run. So
+before a download, vkllm reads the header of the model file (a few megabytes)
+and stops if it doesn't support the architecture or the format of some of the
+weights (`engine::check`). It also stops if the drive has less room than what is
+left to download. `*` in the list, and `not supported yet` in the app, go by
+the quantization's name alone.
+
+**What is downloaded.** The model file, and the repository's vision projector if
+it has one (the 16-bit one of several), even for a model whose images vkllm
+doesn't support yet; it then runs as a text model. Hugging Face also gives the
+chat template in Ollama's form where it can convert it; otherwise the one in the
+GGUF file is used (see `prompt.rs`). Draft models are not downloaded along: get
+the file yourself, and use `vkllm run <file.gguf> --draft <draft.gguf>` or
+`vkllm link --draft`. Every file is checked against the SHA-256 Hugging Face
+gives for it, and an interrupted download goes on where it stopped when the
+model is pulled again.
+
+**Split models** (`…-00001-of-00003.gguf`) are one model in the list, and all
+their files are downloaded. Hugging Face's registry interface, which the other
+downloads use, refuses them, so vkllm takes the files from the repository and
+writes the manifest itself: the first file is the model layer, and each further
+one a layer of type `application/vnd.vkllm.image.model.part`, in order. Ollama
+doesn't know that type, so an Ollama that shares the model folder can't run
+these models.
+
+**Gated and private repositories** need an access token of an account that may
+read them. For a gated one, first accept its terms on its page. vkllm uses the
+token Hugging Face's own tools use: `$HF_TOKEN`, else the file `hf auth login`
+writes (`$HF_TOKEN_PATH`, `$HF_HOME/token`, `$XDG_CACHE_HOME/huggingface/token`
+or `~/.cache/huggingface/token`). It sends the token to huggingface.co only,
+over HTTPS, after an answer without it was refused; the file servers that
+huggingface.co redirects to don't get it. It never saves the token, and no
+message or log shows it, only where it came from. `/api/pull` uses the
+token of the account the server runs under, so whoever can reach the server's
+API can have it download what that account may read.
+
+**Limits.** Only GGUF files work, not the safetensors files of the original
+repositories; look for a repository with GGUF in its name. Only the `main`
+branch is read. Files of the same name in different folders of a repository
+can't be told apart: download the one you want yourself, and add it with `vkllm
+link`.
 
 ## GPU selection (`--gpu` / `-g`)
 

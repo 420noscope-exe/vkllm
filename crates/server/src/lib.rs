@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 
 pub use manager::ServerConfig;
 use manager::{ApiError, Manager};
-pub use util::{KeepAlive, param_size, parse_duration};
+pub use util::{KeepAlive, parse_duration};
 
 /// The Ollama version we report; clients use it to detect features.
 pub const OLLAMA_VERSION: &str = "0.12.6";

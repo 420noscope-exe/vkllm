@@ -212,6 +212,7 @@ impl Manager {
             projector: if std::env::var("VKLLM_VISION").as_deref() == Ok("0") { None } else { local.projector_path(&self.store)? },
             placement: self.cfg.placement,
             stream: self.cfg.stream.clone(),
+            parts: local.model_parts(&self.store)?,
         };
         let mut model = Model::load(&self.instance, &path, &opts).map_err(|e| ApiError::internal(format!("loading {model}: {e:#}")))?;
         if let Some(dp) = &draft {

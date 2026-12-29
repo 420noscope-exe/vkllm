@@ -18,6 +18,18 @@ pub(crate) struct Header {
     pub data_offset: usize,
 }
 
+/// The file ends (at this offset) before its header does.
+#[derive(Debug)]
+pub(crate) struct UnexpectedEnd(usize);
+
+impl std::fmt::Display for UnexpectedEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "unexpected end of file at offset {}", self.0)
+    }
+}
+
+impl std::error::Error for UnexpectedEnd {}
+
 struct Cursor<'a> {
     buf: &'a [u8],
     pos: usize,
@@ -25,7 +37,9 @@ struct Cursor<'a> {
 
 impl<'a> Cursor<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        ensure!(self.buf.len() - self.pos >= n, "unexpected end of file at offset {}", self.pos);
+        if self.buf.len() - self.pos < n {
+            return Err(UnexpectedEnd(self.pos).into());
+        }
         let s = &self.buf[self.pos..self.pos + n];
         self.pos += n;
         Ok(s)
@@ -160,7 +174,9 @@ pub(crate) fn parse(buf: &[u8]) -> Result<Header> {
     }
 
     let data_offset = (c.pos as u64).div_ceil(alignment) * alignment;
-    ensure!(data_offset as usize <= buf.len(), "tensor data section starts past the end of the file");
+    if data_offset as usize > buf.len() {
+        return Err(UnexpectedEnd(c.pos).into());
+    }
 
     Ok(Header { version, alignment, metadata, tensors, data_offset: data_offset as usize })
 }

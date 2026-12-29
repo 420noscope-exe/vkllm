@@ -50,8 +50,15 @@ enum Command {
     Rm { models: Vec<String> },
     /// Copy a model under a new name.
     Cp { source: String, destination: String },
-    /// Download a model from the Ollama registry (e.g. `qwen2.5:0.5b`).
-    Pull { model: String },
+    /// Download a model from Hugging Face (e.g. `hf.co/unsloth/Qwen3.5-0.8B-GGUF:Q4_K_M`,
+    /// or the page's address) or Ollama's registry (e.g. `qwen2.5:0.5b`).
+    Pull {
+        /// Model name, or the address of a Hugging Face repository or GGUF file.
+        model: String,
+        /// List the quantizations a Hugging Face repository has instead.
+        #[arg(long)]
+        list: bool,
+    },
     /// Name a GGUF file kept anywhere, so that the server and `run` find it
     /// (the file isn't copied).
     Link(link::LinkArgs),
@@ -102,7 +109,8 @@ fn main() -> Result<()> {
     let store = Store::open(&cli.models_dir)?;
     match cli.command {
         Command::Devices { verbose, measure } => cmd_devices(verbose, measure),
-        Command::Pull { model } => cmd_pull(&store, &model),
+        Command::Pull { model, list: false } => cmd_pull(&store, &model),
+        Command::Pull { model, list: true } => cmd_variants(&model),
         Command::Run(args) => run::cmd_run(&store, args),
         Command::Serve(args) => cmd_serve(store, args),
         Command::Bench(args) => run::cmd_bench(&store, args),
@@ -204,28 +212,49 @@ fn cmd_serve(store: Store, a: ServeArgs) -> Result<()> {
 fn cmd_pull(store: &Store, model: &str) -> Result<()> {
     let name = ModelName::parse(model)?;
     let mut bar = progress::PullProgress::default();
-    registry::pull(store, &name, &mut |p| bar.update(p), &AtomicBool::new(false))?;
+    registry::pull(store, &name, &engine::check, &mut |p| bar.update(p), &AtomicBool::new(false))?;
     bar.finish();
     Ok(())
 }
 
-fn cmd_list(store: &Store) -> Result<()> {
-    println!("{:<40} {:<14} {:<14} {:>9}  {}", "NAME", "ARCH", "ID", "SIZE", "MODIFIED");
+/// `vkllm pull --list`: what a Hugging Face repository has to pull.
+fn cmd_variants(model: &str) -> Result<()> {
+    let name = ModelName::parse(model)?;
+    let variants = registry::huggingface::variants(&name)?;
+    anyhow::ensure!(!variants.is_empty(), "{model} holds no GGUF files");
+    println!("{:>9}  {:>5}  MODEL", "SIZE", "FILES");
     let mut unsupported = false;
-    for m in store.list()? {
+    for v in variants {
+        let mark = if engine::runs_quantization(&v.tag) { "" } else { " *" };
+        unsupported |= !mark.is_empty();
+        println!("{:>9}  {:>5}  {}{mark}", progress::human_bytes(v.size), v.files.len(), ModelName { tag: v.tag, ..name.clone() });
+    }
+    if unsupported {
+        println!("* quantization not supported yet");
+    }
+    Ok(())
+}
+
+fn cmd_list(store: &Store) -> Result<()> {
+    let models = store.list()?;
+    // Names from Hugging Face are long.
+    let width = models.iter().map(|m| m.name.display().chars().count()).max().unwrap_or(0).max(40);
+    println!("{:<width$} {:<14} {:<14} {:>9}  {}", "NAME", "ARCH", "ID", "SIZE", "MODIFIED");
+    let mut unsupported = false;
+    for m in models {
         let arch = if m.is_tensor_model() {
             m.pipeline(store).unwrap_or_else(|| "?".into())
         } else {
             m.model_path(store).and_then(gguf::read_architecture).unwrap_or_else(|_| "?".into())
         };
-        let mark = if engine::Arch::from_name(&arch).is_some() || engine::image::supported(&arch) {
+        let mark = if engine::can_run(&arch) {
             ""
         } else {
             unsupported = true;
             " *"
         };
         println!(
-            "{:<40} {:<14} {:<14} {:>9}  {}",
+            "{:<width$} {:<14} {:<14} {:>9}  {}",
             m.name.display(),
             format!("{arch}{mark}"),
             &m.digest[..12],
@@ -239,20 +268,28 @@ fn cmd_list(store: &Store) -> Result<()> {
     Ok(())
 }
 
-/// Resolves a model name (or a direct .gguf path) to the weights file.
-pub(crate) fn resolve_gguf(store: &Store, model: &str) -> Result<std::path::PathBuf> {
+/// `model` as a path, if it is a file or looks like one rather than a name.
+/// Names on Hugging Face can end in a file's (`hf.co/a/b:c.gguf`).
+pub(crate) fn file_path(model: &str) -> Option<&std::path::Path> {
     let p = std::path::Path::new(model);
-    if p.extension().is_some_and(|e| e == "gguf") || p.is_file() {
-        return Ok(p.to_owned());
+    let named = || ModelName::parse(model).is_ok_and(|n| n.is_hugging_face());
+    (p.is_file() || p.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")) && !named()).then_some(p)
+}
+
+/// Resolves a model name (or a direct .gguf path) to the weights file and,
+/// for a split model from the store, its other files.
+pub(crate) fn resolve_gguf(store: &Store, model: &str) -> Result<(std::path::PathBuf, Vec<std::path::PathBuf>)> {
+    if let Some(p) = file_path(model) {
+        return Ok((p.to_owned(), Vec::new()));
     }
     let name = ModelName::parse(model)?;
     let local = store.get(&name)?.with_context(|| format!("model {name} not found; run `vkllm pull {model}`"))?;
-    local.model_path(store)
+    Ok((local.model_path(store)?, local.model_parts(store)?))
 }
 
 fn cmd_inspect(store: &Store, model: &str, tensors: bool) -> Result<()> {
-    let path = resolve_gguf(store, model)?;
-    let f = gguf::GgufFile::open(&path)?;
+    let (path, parts) = resolve_gguf(store, model)?;
+    let f = gguf::GgufFile::open_split(&path, &parts)?;
     println!("file: {} (GGUF v{})", path.display(), f.version);
     for (k, v) in &f.metadata {
         let shown = match v {
@@ -452,5 +489,20 @@ fn hint_loose_gguf(dir: &std::path::Path) {
              but `vkllm run <path\\to\\file.gguf>` runs them directly",
             dir.display()
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::file_path;
+
+    #[test]
+    fn tells_files_from_names() {
+        for file in ["model.gguf", "/mnt/models/a.gguf", "D:\\models\\a.GGUF", "hf.co/a.gguf"] {
+            assert!(file_path(file).is_some(), "{file}");
+        }
+        for name in ["qwen3:8b", "hf.co/a/b", "hf.co/a/b:b-q8_0-00001-of-00003.gguf", "https://huggingface.co/a/b/blob/main/b.gguf"] {
+            assert!(file_path(name).is_none(), "{name}");
+        }
     }
 }

@@ -94,6 +94,10 @@ pub struct LoadOptions {
     /// Reading the experts of a mixture-of-experts model from disk as they
     /// are needed, for models larger than memory (see [`StreamOptions`]).
     pub stream: StreamOptions,
+    /// The files after the first of a split model that the model store holds
+    /// under other names (see [`gguf::GgufFile::open_split`]). Empty for a
+    /// model in one file, or whose files keep their names.
+    pub parts: Vec<std::path::PathBuf>,
 }
 
 impl Default for LoadOptions {
@@ -111,6 +115,7 @@ impl Default for LoadOptions {
             projector: None,
             placement: Placement::Auto,
             stream: StreamOptions::default(),
+            parts: Vec::new(),
         }
     }
 }

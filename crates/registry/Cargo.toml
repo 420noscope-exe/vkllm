@@ -1,6 +1,6 @@
 [package]
 name = "registry"
-description = "Pulls models from Ollama-compatible registries and manages the local model store (Ollama's on-disk layout)."
+description = "Pulls models from Hugging Face and Ollama-compatible registries, and manages the local model store (Ollama's on-disk layout)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,7 +8,12 @@ repository.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+gguf.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 ureq.workspace = true
+
+# Free space on the models' drive.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

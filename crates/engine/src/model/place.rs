@@ -161,7 +161,7 @@ pub(super) struct Placed {
 impl Prepared {
     /// Opens `path` and its projector and works out what each part needs.
     pub fn open(instance: &Arc<Instance>, path: &std::path::Path, opts: &LoadOptions) -> Result<Prepared> {
-        let mut gguf = GgufFile::open(path)?;
+        let mut gguf = GgufFile::open_split(path, &opts.parts)?;
         let mut hp = HParams::from_gguf(&gguf)?;
         if hp.arch == Arch::Ergo {
             ergo::normalize(&mut gguf, &hp)?;

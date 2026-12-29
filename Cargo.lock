@@ -2733,6 +2733,8 @@ name = "registry"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "gguf",
+ "libc",
  "serde",
  "serde_json",
  "sha2",
@@ -3589,7 +3591,6 @@ dependencies = [
  "registry",
  "serde_json",
  "server",
- "sha2",
 ]
 
 [[package]]

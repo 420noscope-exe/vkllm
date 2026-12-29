@@ -159,18 +159,18 @@ pub struct Target<'a> {
 /// in the config file, the placement to $VKLLM_PLACEMENT, then the saved one.
 pub fn options(store: &Store, instance: &engine::gpu::Instance, t: &Target) -> Result<(std::path::PathBuf, Option<registry::LocalModel>, LoadOptions)> {
     let (model, split, ctx, batch, profile) = (t.model, t.split.clone(), t.ctx, t.batch, t.profile);
-    let local = if std::path::Path::new(model).is_file() {
+    let local = if crate::file_path(model).is_some() {
         None
     } else {
         let name = ModelName::parse(model)?;
         if store.get(&name)?.is_none() {
             let mut bar = crate::progress::PullProgress::default();
-            registry::pull(store, &name, &mut |p| bar.update(p), &AtomicBool::new(false))?;
+            registry::pull(store, &name, &engine::check, &mut |p| bar.update(p), &AtomicBool::new(false))?;
             bar.finish();
         }
         store.get(&name)?
     };
-    let path = crate::resolve_gguf(store, model)?;
+    let (path, parts) = crate::resolve_gguf(store, model)?;
     // `auto` (no --gpu) uses the devices and split saved in the config, if any.
     let saved = registry::Config::load().unwrap_or_default();
     let placement = Placement::resolve(t.placement, saved.placement.as_deref())?;
@@ -197,7 +197,7 @@ pub fn options(store: &Store, instance: &engine::gpu::Instance, t: &Target) -> R
     } else {
         local.as_ref().map(|l| l.projector_path(store)).transpose()?.flatten()
     };
-    let opts = LoadOptions { devices, split, n_ctx: ctx, n_batch: batch, profile, draft, nextn, projector, placement, stream: t.stream.clone(), ..Default::default() };
+    let opts = LoadOptions { devices, split, n_ctx: ctx, n_batch: batch, profile, draft, nextn, projector, placement, stream: t.stream.clone(), parts, ..Default::default() };
     Ok((path, local, opts))
 }
 
@@ -264,7 +264,7 @@ pub fn params_from_layer(local: Option<&registry::LocalModel>, store: &Store) ->
 /// `vkllm run`: image models generate one PNG; LLMs answer `prompt` or chat
 /// interactively (`/bye`, `/clear`, `"""` for multi-line input).
 pub fn cmd_run(store: &Store, a: RunArgs) -> Result<()> {
-    if !std::path::Path::new(&a.model).is_file()
+    if crate::file_path(&a.model).is_none()
         && let Some(local) = store.get(&ModelName::parse(&a.model)?)?
         && local.is_tensor_model()
     {

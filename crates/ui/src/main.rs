@@ -164,6 +164,7 @@ enum Message {
     Host(String),
     Ctx(String),
     KeepAlive(String),
+    MaxModels(String),
     StartServer,
     StopServer,
     RefreshModels,
@@ -259,6 +260,8 @@ struct App {
     host: String,
     ctx: String,
     keep_alive: String,
+    /// Models loaded at once (empty: as many as fit).
+    max_models: String,
     child: Arc<Mutex<Option<Child>>>,
     log: VecDeque<String>,
     /// Version reported by whatever server answers at `host` (ours or another).
@@ -317,6 +320,7 @@ impl App {
             host: cfg.host.clone().unwrap_or_else(|| "127.0.0.1:11434".into()),
             ctx: cfg.num_ctx.map(|c| c.to_string()).unwrap_or_default(),
             keep_alive: cfg.keep_alive.clone().unwrap_or_else(|| "5m".into()),
+            max_models: cfg.max_models.map(|n| n.to_string()).unwrap_or_default(),
             child: Arc::new(Mutex::new(None)),
             log: VecDeque::new(),
             server_up: None,
@@ -438,6 +442,7 @@ impl App {
             Message::Host(s) => self.host = s,
             Message::Ctx(s) => self.ctx = s.chars().filter(char::is_ascii_digit).collect(),
             Message::KeepAlive(s) => self.keep_alive = s,
+            Message::MaxModels(s) => self.max_models = s.chars().filter(char::is_ascii_digit).collect(),
             Message::StartServer => self.start_server(),
             Message::StopServer => self.stop_server(),
             Message::RefreshModels => self.refresh_models(),
@@ -712,6 +717,7 @@ impl App {
         cfg.host = Some(self.host.trim().to_owned()).filter(|h| !h.is_empty() && h != "127.0.0.1:11434");
         cfg.num_ctx = self.ctx.parse().ok().filter(|&c| c != 0);
         cfg.keep_alive = Some(self.keep_alive.trim().to_owned()).filter(|k| !k.is_empty() && k != "5m");
+        cfg.max_models = self.max_models.parse().ok().filter(|&n| n != 0);
         Ok(cfg.save()?.display().to_string())
     }
 
@@ -762,6 +768,9 @@ impl App {
         }
         if !self.keep_alive.trim().is_empty() {
             cmd.arg("--keep-alive").arg(self.keep_alive.trim());
+        }
+        if let Ok(n) = self.max_models.parse::<usize>() {
+            cmd.arg("--max-models").arg(n.to_string());
         }
         if let Some(s) = spec {
             cmd.arg("--gpu").arg(s);
@@ -1320,6 +1329,7 @@ impl App {
             field("Address", text_input("127.0.0.1:11434", &self.host).on_input(Message::Host), "Host and port to listen on."),
             field("Context length", text_input("auto", &self.ctx).on_input(Message::Ctx), "In tokens. Empty picks it by VRAM."),
             field("Keep alive", text_input("5m", &self.keep_alive).on_input(Message::KeepAlive), "How long an idle model stays loaded."),
+            field("Models at once", text_input("auto", &self.max_models).on_input(Message::MaxModels), "Empty loads as many as fit."),
         ]
         .spacing(16);
         let buttons = row![

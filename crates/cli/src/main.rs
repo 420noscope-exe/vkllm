@@ -192,6 +192,11 @@ struct ServeArgs {
     /// How long idle models stay loaded (default: $OLLAMA_KEEP_ALIVE, else 5m).
     #[arg(long)]
     keep_alive: Option<String>,
+    /// Models loaded at once, each answering its own requests: 0 for as many as fit in VRAM, 1 to
+    /// unload one before the next loads, 2 or more to share the VRAM out between that many from the
+    /// start (default: $VKLLM_MAX_MODELS, else $OLLAMA_MAX_LOADED_MODELS, else the saved setting, else 0).
+    #[arg(long)]
+    max_models: Option<usize>,
     /// Never put weights in system memory; fail if they don't fit in VRAM.
     #[arg(long)]
     no_host_memory: bool,
@@ -221,6 +226,11 @@ fn cmd_serve(store: Store, a: ServeArgs) -> Result<()> {
         .unwrap_or(0);
     let ka = a.keep_alive.or_else(|| std::env::var("OLLAMA_KEEP_ALIVE").ok()).or(saved.keep_alive).unwrap_or_else(|| "5m".into());
     let keep_alive = server::parse_duration(&ka).with_context(|| format!("invalid keep-alive {ka:?}"))?;
+    let max_models = match (a.max_models, std::env::var("VKLLM_MAX_MODELS")) {
+        (Some(n), _) => Some(n),
+        (None, Ok(v)) => Some(v.trim().parse().with_context(|| format!("VKLLM_MAX_MODELS={v:?}: expected a number of models"))?),
+        (None, Err(_)) => std::env::var("OLLAMA_MAX_LOADED_MODELS").ok().and_then(|v| v.trim().parse().ok()).or(saved.max_models),
+    };
     let spec = a.gpu.or_else(|| std::env::var("VKLLM_DEVICES").ok()).or(saved.devices).unwrap_or_default();
     let instance = gpu::Instance::new(false)?;
     let devices = engine::devices::select(&instance.devices()?, &spec)?;
@@ -242,6 +252,7 @@ fn cmd_serve(store: Store, a: ServeArgs) -> Result<()> {
         keep_alive,
         allow_host_memory: !a.no_host_memory,
         stream: a.stream.options()?,
+        max_models: max_models.unwrap_or(0),
     };
     server::serve(&addr, store, cfg, a.validate)
 }

@@ -976,6 +976,7 @@ impl Model {
     /// sampled token the cache doesn't hold yet) and mask rows, enough for
     /// `n` drafts, from the end of the cache.
     pub(super) fn spark_draft(&mut self, tok: u32, n: usize) -> Result<Vec<u32>> {
+        let _step = crate::quiet::step();
         let pos0 = self.cache.len();
         ensure!(pos0 > 0, "nothing to draft from");
         ensure!(pos0 + n < self.n_ctx, "context is full");

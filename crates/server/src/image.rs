@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::manager::ApiError;
+use crate::manager::{ApiError, want_image};
 use crate::util::{base64, now_rfc3339};
 use crate::{Reply, Server};
 
@@ -32,22 +32,26 @@ pub fn generate(srv: &Server, req: &Value, prompt: String, reply: &mut Reply, ch
         .unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64));
     let keep_alive = req.get("keep_alive").and_then(crate::util::parse_keep_alive);
     let (tx, rx) = mpsc::channel::<Result<Ev, ApiError>>();
-    let m = model.clone();
-    srv.submit(Box::new(move |mgr| {
-        let t0 = Instant::now();
-        let r = (|| -> Result<Ev, ApiError> {
-            let load = mgr.load_image(&m)?;
-            let img = mgr.image.as_mut().expect("image model loaded");
-            let r = engine::image::ImageRequest { prompt: &prompt, width, height, steps, seed };
-            let out = img.model.generate(&r, &mut |i, n| {
-                let _ = tx.send(Ok(Ev::Progress(i, n)));
-            })?;
-            let png = engine::image::png::encode_rgb(out.width, out.height, &out.rgb);
-            Ok(Ev::Done { png, load, total: t0.elapsed() })
-        })();
-        mgr.touch(keep_alive);
-        let _ = tx.send(r);
-    }));
+    let want = match want_image(&srv.store, &model) {
+        Ok(w) => w,
+        Err(e) => return reply.error(&e),
+    };
+    srv.models.submit(
+        want,
+        Box::new(move |model| {
+            let t0 = Instant::now();
+            let r = model.and_then(|(m, load)| {
+                let r = engine::image::ImageRequest { prompt: &prompt, width, height, steps, seed };
+                let out = m.image()?.model.generate(&r, &mut |i, n| {
+                    let _ = tx.send(Ok(Ev::Progress(i, n)));
+                })?;
+                let png = engine::image::png::encode_rgb(out.width, out.height, &out.rgb);
+                Ok(Ev::Done { png, load, total: load + t0.elapsed() })
+            });
+            let _ = tx.send(r);
+            keep_alive
+        }),
+    );
 
     let base = |v: Value| -> Value {
         let mut out = json!({ "model": model, "created_at": now_rfc3339() });

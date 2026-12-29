@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 use sha2_like::digest_bytes;
 
 use crate::request::{self, Done, Event, GenRequest, Input};
-use crate::manager::{ApiError, capabilities};
+use crate::manager::{ApiError, capabilities, want};
 use crate::util::{now_rfc3339, parse_keep_alive, rfc3339};
 use crate::{Reply, Server};
 
@@ -249,15 +249,7 @@ pub fn delete(srv: &Server, req: &Value) -> Result<(), ApiError> {
         return Err(ApiError::not_found(format!("model '{model}' not found")));
     }
     // Unload it first if it's running.
-    let (tx, rx) = mpsc::channel();
-    let n = name.clone();
-    srv.submit(Box::new(move |mgr| {
-        if mgr.loaded.as_ref().is_some_and(|l| l.name == n) {
-            mgr.unload();
-        }
-        let _ = tx.send(());
-    }));
-    let _ = rx.recv();
+    srv.models.unload(&name.display());
     srv.store.delete(&name).map_err(|e| ApiError::bad(format!("{e:#}")))?;
     Ok(())
 }
@@ -437,15 +429,27 @@ fn done_fields(v: &mut Value, d: &Done) {
     }
 }
 
-/// Runs a generation on the worker and relays its events to `on_event`.
+/// Runs a generation on its model's thread and relays its events to `on_event`.
 pub fn run_gen(srv: &Server, req: GenRequest, mut on_event: impl FnMut(Event) -> bool) -> Result<(), ApiError> {
+    let want = want(&srv.store, &srv.cfg, &req.model, &req.options)?;
+    if req.unloads() {
+        let t0 = std::time::Instant::now();
+        srv.models.unload(&want.name);
+        on_event(Event::Done(Done { reason: "unload".into(), total: t0.elapsed(), ..Default::default() }));
+        return Ok(());
+    }
     let (tx, rx) = mpsc::channel::<Result<Event, ApiError>>();
-    srv.submit(Box::new(move |mgr| {
-        let tx2 = tx.clone();
-        if let Err(e) = request::run(mgr, req, &mut |ev| tx2.send(Ok(ev)).is_ok()) {
-            let _ = tx.send(Err(e));
-        }
-    }));
+    srv.models.submit(
+        want,
+        Box::new(move |model| {
+            let keep_alive = req.keep_alive;
+            let r = model.and_then(|(m, load)| request::run(m.text()?, load, req, &mut |ev| tx.send(Ok(ev)).is_ok()));
+            if let Err(e) = r {
+                let _ = tx.send(Err(e));
+            }
+            keep_alive
+        }),
+    );
     for ev in rx {
         let ev = ev?;
         if !on_event(ev) {
@@ -617,30 +621,26 @@ pub fn embed(srv: &Server, req: &Value, legacy: bool) -> Result<Value, ApiError>
     let keep_alive = req.get("keep_alive").and_then(parse_keep_alive);
     let dims = req.get("dimensions").and_then(Value::as_u64).map(|d| d as usize);
     let t0 = std::time::Instant::now();
-    if inputs.is_empty() {
-        // Like Ollama: an empty input just loads the model.
-        let (tx, rx) = mpsc::channel();
-        let m = model.clone();
-        srv.submit(Box::new(move |mgr| {
-            let r = mgr.load(&m, &options).map(|d| {
-                mgr.touch(keep_alive);
-                d
-            });
+    let want = want(&srv.store, &srv.cfg, &model, &options)?;
+    let (tx, rx) = mpsc::channel();
+    // Like Ollama: an empty input just loads the model.
+    let empty = inputs.is_empty();
+    srv.models.submit(
+        want,
+        Box::new(move |model| {
+            let r = model.and_then(|(m, load)| request::embed(m.text()?, &inputs, truncate).map(|(vecs, tokens)| (vecs, tokens, load)));
             let _ = tx.send(r);
-        }));
-        let load = rx.recv().map_err(ApiError::internal)??;
+            keep_alive
+        }),
+    );
+    let (mut vecs, tokens, load) = rx.recv().map_err(ApiError::internal)??;
+    if empty {
         return Ok(if legacy {
             json!({ "embedding": [] })
         } else {
             json!({ "model": model, "embeddings": [], "load_duration": load.as_nanos() as u64, "total_duration": t0.elapsed().as_nanos() as u64 })
         });
     }
-    let (tx, rx) = mpsc::channel();
-    let m = model.clone();
-    srv.submit(Box::new(move |mgr| {
-        let _ = tx.send(request::embed(mgr, &m, &inputs, &options, truncate, keep_alive));
-    }));
-    let (mut vecs, tokens, load) = rx.recv().map_err(ApiError::internal)??;
     if legacy {
         return Ok(json!({ "embedding": vecs.pop().unwrap_or_default() }));
     }
@@ -660,6 +660,5 @@ pub fn embed(srv: &Server, req: &Value, legacy: bool) -> Result<Value, ApiError>
 }
 
 pub fn ps(srv: &Server) -> Value {
-    let models = srv.ps.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    json!({ "models": models })
+    json!({ "models": srv.models.running() })
 }

@@ -575,6 +575,10 @@ pub struct PlaceArgs {
     /// Prompt batch size, as for `run`.
     #[arg(long, default_value_t = 512)]
     pub batch: usize,
+    /// Plan it as the first of this many models that share the devices, as
+    /// `serve --max-models` does.
+    #[arg(long, default_value_t = 0)]
+    pub max_models: usize,
 }
 
 /// `vkllm place`: plans where the model would go and prints every
@@ -584,7 +588,8 @@ pub struct PlaceArgs {
 pub fn cmd_place(store: &Store, a: PlaceArgs) -> Result<()> {
     let instance = engine::gpu::Instance::new(false)?;
     let target = Target { model: &a.model, gpu: &a.gpu, split: None, placement: a.placement, ctx: a.ctx, batch: a.batch, profile: false, draft: None, stream: Default::default() };
-    let (path, _, opts) = options(store, &instance, &target)?;
+    let (path, _, mut opts) = options(store, &instance, &target)?;
+    opts.sharing.models = a.max_models;
     let report = Model::place(&instance, &path, &opts)?;
     for line in report.lines() {
         println!("{line}");

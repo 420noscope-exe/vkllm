@@ -193,18 +193,38 @@ impl DeviceShared {
         }
     }
 
+    /// Writes the pipeline cache to disk, with the pipelines another device
+    /// saved there since this one was opened: two models on one card have a
+    /// device each, and neither should have to compile again what the other
+    /// did.
     fn save_cache(&self) {
+        /// One device at a time reads, merges and replaces a file.
+        static SAVING: Mutex<()> = Mutex::new(());
         if self.lost.load(Ordering::Relaxed) {
             return;
         }
         let Some(path) = &self.cache_path else { return };
+        let _saving = SAVING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(data) = std::fs::read(path).ok().filter(|d| cache_header_ok(d, &self.info)) {
+            let info = vk::PipelineCacheCreateInfo::default().initial_data(&data);
+            // SAFETY: both caches belong to this device. The cache merged
+            // into is only used by pipeline creation, which the driver
+            // synchronizes, and by the thread that holds this device's model.
+            unsafe {
+                if let Ok(saved) = self.raw.create_pipeline_cache(&info, None) {
+                    let _ = self.raw.merge_pipeline_caches(self.pipeline_cache, &[saved]);
+                    self.raw.destroy_pipeline_cache(saved, None);
+                }
+            }
+        }
         if let Ok(data) = unsafe { self.raw.get_pipeline_cache_data(self.pipeline_cache) }
             && !data.is_empty()
         {
             if let Some(dir) = path.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
-            let tmp = path.with_extension("tmp");
+            // Another vkllm process may be saving too.
+            let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
             if std::fs::write(&tmp, &data).is_ok() {
                 let _ = std::fs::rename(&tmp, path);
             }

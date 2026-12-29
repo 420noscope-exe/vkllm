@@ -1,19 +1,20 @@
-//! Owns the loaded model on a single worker thread. Requests run one at a
-//! time (like Ollama with OLLAMA_NUM_PARALLEL=1); switching models unloads
-//! the previous one first so two never compete for VRAM, and idle models are
-//! unloaded after their keep-alive expires.
+//! What the server loads: language and image models with the templates and
+//! defaults they are asked with, for the [`crate::scheduler`], which decides
+//! when.
 
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use engine::generate::{GenerateParams, apply_options};
-use engine::prompt::PromptFormat;
 use engine::gpu::Instance;
-use engine::{LoadOptions, Model};
+use engine::model::StreamMode;
+use engine::prompt::PromptFormat;
+use engine::{LoadOptions, Model, NoRoom, Sharing};
 use registry::{LocalModel, ModelName, Store};
 use serde_json::{Value, json};
 
-use crate::util::{KeepAlive, rfc3339};
+use crate::scheduler::{Host, LoadError, Status, Want};
+use crate::util::KeepAlive;
 
 #[derive(Debug, Clone)]
 pub struct ApiError {
@@ -62,12 +63,25 @@ pub struct ServerConfig {
     pub allow_host_memory: bool,
     /// Reading experts from disk when a model doesn't fit in VRAM.
     pub stream: engine::model::StreamOptions,
+    /// How many models may be loaded at once (0: as many as fit in VRAM).
+    /// From two up, each is loaded for its share of the VRAM (see
+    /// [`engine::Sharing`]).
+    pub max_models: usize,
 }
 
+/// A loaded language model and how it is asked.
 pub struct Loaded {
+    pub model: Model,
+    /// From the model's name in the store; another name for the same weights
+    /// changes only this.
+    pub about: About,
+}
+
+/// What a language model's entry in the store says about it: templates,
+/// defaults and what it can do.
+pub struct About {
     pub name: ModelName,
     pub local: LocalModel,
-    pub model: Model,
     /// How prompts are rendered (Ollama template, else the GGUF's Jinja).
     pub format: PromptFormat,
     /// Special output format (gpt-oss harmony, Gemma 4 channels), if any.
@@ -75,13 +89,6 @@ pub struct Loaded {
     pub defaults: GenerateParams,
     pub system: Option<String>,
     pub capabilities: Vec<&'static str>,
-    pub n_ctx: usize,
-    pub expires: Option<Instant>,
-    pub expires_at: SystemTime,
-    /// Bytes of weights, KV cache and scratch (`size` in /api/ps).
-    pub size: u64,
-    /// The part of `size` in VRAM; the rest went to system memory because VRAM was full.
-    pub size_vram: u64,
 }
 
 /// A loaded image generation model.
@@ -89,18 +96,49 @@ pub struct LoadedImage {
     pub name: ModelName,
     pub digest: String,
     pub model: engine::image::ImageModel,
-    pub expires: Option<Instant>,
-    pub expires_at: SystemTime,
 }
 
-pub struct Manager {
-    pub store: Store,
+/// Any loaded model.
+pub enum AnyModel {
+    Text(Box<Loaded>),
+    Image(Box<LoadedImage>),
+}
+
+impl AnyModel {
+    /// The language model it is.
+    pub fn text(&mut self) -> Result<&mut Loaded, ApiError> {
+        match self {
+            AnyModel::Text(l) => Ok(l),
+            AnyModel::Image(i) => Err(ApiError::bad(format!("{} generates images, not text", i.name.display()))),
+        }
+    }
+
+    /// The image model it is.
+    pub fn image(&mut self) -> Result<&mut LoadedImage, ApiError> {
+        match self {
+            AnyModel::Image(i) => Ok(i),
+            AnyModel::Text(l) => Err(ApiError::bad(format!("{} does not generate images", l.about.name.display()))),
+        }
+    }
+}
+
+/// What a request's model is loaded from.
+#[derive(Clone)]
+pub struct Source {
+    name: ModelName,
+    local: LocalModel,
+    num_batch: usize,
+    /// An image model's pipeline.
+    pipeline: Option<String>,
+}
+
+/// Loads models from the store onto the devices.
+pub struct Models {
+    store: Store,
     instance: Arc<Instance>,
-    pub cfg: ServerConfig,
-    pub loaded: Option<Loaded>,
-    /// At most one of `loaded` and `image` is set.
-    pub image: Option<LoadedImage>,
-    ps: Arc<Mutex<Vec<Value>>>,
+    cfg: ServerConfig,
+    /// The devices' VRAM in all.
+    vram: u64,
 }
 
 /// What a model can do, from its templates and vocabulary (Ollama's
@@ -152,122 +190,118 @@ pub fn fim_tokens(tok: &engine::tokenizer::Tokenizer) -> Option<(&'static str, &
     SETS.iter().copied().find(|(p, s, m)| [p, s, m].iter().all(|t| tok.token_id(t).is_some()))
 }
 
-impl Manager {
-    pub fn new(store: Store, instance: Arc<Instance>, cfg: ServerConfig, ps: Arc<Mutex<Vec<Value>>>) -> Self {
-        Manager { store, instance, cfg, loaded: None, image: None, ps }
+/// The model called `model` in the store.
+fn resolve(store: &Store, model: &str) -> Result<(ModelName, LocalModel), ApiError> {
+    let name = ModelName::parse(model).map_err(|e| ApiError::bad(format!("{e:#}")))?;
+    let local = store.get(&name)?.ok_or_else(|| ApiError::not_found(format!("model \"{model}\" not found, try pulling it first")))?;
+    Ok((name, local))
+}
+
+/// What a request for the language model `model` with `options`
+/// (`num_ctx` and `num_batch` count here) needs loaded.
+pub fn want(store: &Store, cfg: &ServerConfig, model: &str, options: &Value) -> Result<Want<Source>, ApiError> {
+    let (name, local) = resolve(store, model)?;
+    let option = |key: &str| options.get(key).and_then(Value::as_u64).map(|v| v as usize);
+    let weights = local.manifest.layer(registry::MEDIA_MODEL).map_or_else(|| local.digest.clone(), |l| l.digest.clone());
+    Ok(Want {
+        name: name.display(),
+        weights,
+        num_ctx: option("num_ctx").unwrap_or(cfg.num_ctx),
+        // Told to read experts from disk, it takes what VRAM there is to keep them in.
+        exclusive: cfg.stream.mode == StreamMode::On,
+        local: Source { name, local, num_batch: option("num_batch").unwrap_or(cfg.num_batch), pipeline: None },
+    })
+}
+
+/// What a request for the image model `model` needs loaded.
+pub fn want_image(store: &Store, model: &str) -> Result<Want<Source>, ApiError> {
+    let (name, local) = resolve(store, model)?;
+    let pipeline = local.pipeline(store).unwrap_or_default();
+    if !engine::image::supported(&pipeline) {
+        return Err(ApiError::bad(format!("{model} ({pipeline}) is not supported yet")));
+    }
+    Ok(Want {
+        name: name.display(),
+        weights: local.digest.clone(),
+        num_ctx: 0,
+        // Its parts go wherever there is room, system memory included.
+        exclusive: true,
+        local: Source { name, local, num_batch: 0, pipeline: Some(pipeline) },
+    })
+}
+
+impl Models {
+    /// Models from `store`, loaded as `cfg` says.
+    pub fn new(store: Store, instance: Arc<Instance>, cfg: ServerConfig) -> anyhow::Result<Self> {
+        let picked = |d: &engine::gpu::DeviceInfo| {
+            if cfg.devices.is_empty() { d.unsupported.is_none() && !d.is_cpu() } else { cfg.devices.contains(&d.index) }
+        };
+        let vram = instance.devices()?.iter().filter(|d| picked(d)).map(|d| d.device_local_total()).sum();
+        Ok(Models { store, instance, cfg, vram })
     }
 
-    pub fn resolve(&self, model: &str) -> Result<(ModelName, LocalModel), ApiError> {
-        let name = ModelName::parse(model).map_err(|e| ApiError::bad(format!("{e:#}")))?;
-        let local = self
-            .store
-            .get(&name)?
-            .ok_or_else(|| ApiError::not_found(format!("model \"{model}\" not found, try pulling it first")))?;
-        Ok((name, local))
-    }
-
-    /// Makes `model` the loaded model (loading it if needed). Returns the load time.
-    pub fn load(&mut self, model: &str, options: &Value) -> Result<Duration, ApiError> {
-        let (name, local) = self.resolve(model)?;
-        let num_ctx = options.get("num_ctx").and_then(Value::as_u64).map(|v| v as usize).unwrap_or(self.cfg.num_ctx);
-        let num_batch = options.get("num_batch").and_then(Value::as_u64).map(|v| v as usize).unwrap_or(self.cfg.num_batch);
-        // 0: automatic, so whatever the loaded model got is right.
-        let ctx_ok = |n: usize| num_ctx == 0 || n == num_ctx.max(16);
-        if let Some(l) = &self.loaded
-            && l.name == name
-            && l.local.digest == local.digest
-            && ctx_ok(l.n_ctx)
-        {
-            return Ok(Duration::ZERO);
-        }
-        let weights = |m: &LocalModel| m.manifest.layer(registry::MEDIA_MODEL).map(|l| l.digest.clone());
-        let t = Instant::now();
-        // Same weights under another name (e.g. made with /api/create): keep
-        // the GPU copy and KV cache, swap only templates and defaults.
-        if let Some(prev) = self.loaded.take() {
-            if weights(&prev.local) == weights(&local) && ctx_ok(prev.n_ctx) {
-                let l = self.describe(name, local, prev.model)?;
-                self.loaded = Some(l);
-                self.touch(None);
-                return Ok(t.elapsed());
-            }
-            self.loaded = Some(prev);
-        }
-        // Free the previous model's memory before loading the next.
-        self.unload();
-        let path = local.model_path(&self.store)?;
-        // Gemma 4's draft model for speculative decoding ($VKLLM_DRAFT=0: don't load it).
-        let draft = if std::env::var("VKLLM_DRAFT").as_deref() == Ok("0") { None } else { local.draft_path(&self.store)? };
+    /// The file of the language model `want` and how to load it.
+    fn load_options(&self, want: &Want<Source>, sharing: &Sharing) -> anyhow::Result<(PathBuf, LoadOptions)> {
+        let Source { local, num_batch, .. } = &want.local;
+        // A variable set to 0 turns a feature off.
+        let off = |var: &str| std::env::var(var).as_deref() == Ok("0");
         let opts = LoadOptions {
             devices: self.cfg.devices.clone(),
             split: self.cfg.split.clone(),
-            n_ctx: num_ctx,
-            n_batch: num_batch,
+            n_ctx: want.num_ctx,
+            n_batch: *num_batch,
             allow_host_memory: self.cfg.allow_host_memory,
             profile: false,
             reserve_last: 0,
-            draft: draft.clone(),
+            // Gemma 4's draft model for speculative decoding ($VKLLM_DRAFT=0: don't load it).
+            draft: if off("VKLLM_DRAFT") { None } else { local.draft_path(&self.store)? },
             // Multi-token prediction heads: Qwen 3.5/3.6's unless $VKLLM_DRAFT is 0,
             // Nemotron 3.5's only when it asks for drafts.
             nextn: engine::model::nextn_from_env(),
             // The image encoder in the vision projector, for the families that
             // have one (Qwen, Gemma, LLaVA, Inkling 2; $VKLLM_VISION=0: don't load it).
-            projector: if std::env::var("VKLLM_VISION").as_deref() == Ok("0") { None } else { local.projector_path(&self.store)? },
+            projector: if off("VKLLM_VISION") { None } else { local.projector_path(&self.store)? },
             placement: self.cfg.placement,
             stream: self.cfg.stream.clone(),
             parts: local.model_parts(&self.store)?,
+            sharing: sharing.clone(),
         };
-        runlog::record!("loading {}", name.display());
-        let mut model = Model::load(&self.instance, &path, &opts).map_err(|e| ApiError::internal(format!("loading {model}: {e:#}")))?;
-        if let Some(dp) = &draft {
+        Ok((local.model_path(&self.store)?, opts))
+    }
+
+    fn load_text(&self, want: &Want<Source>, sharing: &Sharing) -> Result<Loaded, LoadError> {
+        let (path, opts) = self.load_options(want, sharing).map_err(|e| LoadError::Failed(e.into()))?;
+        runlog::record!("loading {}", want.name);
+        let mut model = Model::load(&self.instance, &path, &opts).map_err(|e| match e.downcast_ref::<NoRoom>() {
+            Some(_) => LoadError::NoRoom(format!("{e:#}")),
+            None => LoadError::Failed(ApiError::internal(format!("loading {}: {e:#}", want.name))),
+        })?;
+        if let Some(dp) = &opts.draft {
             match model.load_draft(dp) {
                 Ok(()) => runlog::note!("draft model loaded (speculative decoding)"),
                 Err(e) => runlog::note!("draft model not used: {e:#}"),
             }
         }
-        let on: Vec<String> = model.shards().iter().map(|s| s.device.index.to_string()).collect();
-        runlog::note!(
-            "loaded {} in {:.2}s on device{} {}, context {}",
-            name.display(),
-            t.elapsed().as_secs_f64(),
-            if on.len() == 1 { "" } else { "s" },
-            on.join(", "),
-            model.n_ctx
-        );
-        let l = self.describe(name, local, model)?;
-        self.loaded = Some(l);
-        self.touch(None);
-        Ok(t.elapsed())
+        let about = self.about(want.local.name.clone(), want.local.local.clone(), &model).map_err(LoadError::Failed)?;
+        Ok(Loaded { model, about })
     }
 
-    /// Makes the image model `model` the loaded one. Returns the load time.
-    pub fn load_image(&mut self, model: &str) -> Result<Duration, ApiError> {
-        let (name, local) = self.resolve(model)?;
-        if self.image.as_ref().is_some_and(|i| i.name == name && i.digest == local.digest) {
-            return Ok(Duration::ZERO);
-        }
-        let pipeline = local.pipeline(&self.store).unwrap_or_default();
-        if !engine::image::supported(&pipeline) {
-            return Err(ApiError::bad(format!("{model} ({pipeline}) is not supported yet")));
-        }
-        self.unload();
-        let t = Instant::now();
+    fn load_image(&self, want: &Want<Source>, pipeline: &str) -> Result<LoadedImage, ApiError> {
+        let Source { name, local, .. } = &want.local;
         let infos = self.instance.devices()?;
-        runlog::record!("loading {}", name.display());
+        runlog::record!("loading {}", want.name);
         let files = engine::image::ModelFiles::new(local.tensor_files(&self.store)?);
-        let (img, placed) = engine::image::ImageModel::load(&self.instance, &infos, &self.cfg.devices, &pipeline, &files)
-            .map_err(|e| ApiError::internal(format!("loading {model}: {e:#}")))?;
-        runlog::note!("loaded {} in {:.2}s on {placed}", name.display(), t.elapsed().as_secs_f64());
-        self.image = Some(LoadedImage { name, digest: local.digest, model: img, expires: None, expires_at: SystemTime::now() });
-        self.touch(None);
-        Ok(t.elapsed())
+        let (model, placed) = engine::image::ImageModel::load(&self.instance, &infos, &self.cfg.devices, pipeline, &files)
+            .map_err(|e| ApiError::internal(format!("loading {}: {e:#}", want.name)))?;
+        runlog::note!("{} is on {placed}", want.name);
+        Ok(LoadedImage { name: name.clone(), digest: local.digest.clone(), model })
     }
 
-    /// Wraps a loaded model with the templates and defaults of `local`.
-    fn describe(&self, name: ModelName, local: LocalModel, model: Model) -> Result<Loaded, ApiError> {
+    /// The templates and defaults of `local`, for a loaded `model`.
+    fn about(&self, name: ModelName, local: LocalModel, model: &Model) -> Result<About, ApiError> {
         let go_template = local.template(&self.store)?;
         let config = local.config(&self.store);
-        let format = PromptFormat::for_model(&model, go_template.as_deref(), config.renderer.as_deref(), config.parser.as_deref())
+        let format = PromptFormat::for_model(model, go_template.as_deref(), config.renderer.as_deref(), config.parser.as_deref())
             .map_err(|e| ApiError::internal(format!("{e:#}")))?;
         let parser = config.parser;
         let output = engine::output::OutputFormat::for_prompt(&model.info.architecture, parser.as_deref(), &format);
@@ -288,101 +322,86 @@ impl Manager {
         if model.supports_audio() {
             caps.push("audio");
         }
-        let (size, size_vram) = model.shards().iter().fold((0, 0), |(all, vram), s| {
-            let parts = [(s.weight_bytes, s.weights_in_host_memory), (s.cache_bytes, s.cache_in_host_memory), (s.scratch_bytes, s.scratch_in_host_memory)];
-            (all + parts.iter().map(|p| p.0).sum::<u64>(), vram + parts.iter().filter(|p| !p.1).map(|p| p.0).sum::<u64>())
-        });
-        Ok(Loaded {
-            system: local.system(&self.store)?,
-            n_ctx: model.n_ctx,
-            name,
-            local,
-            model,
-            format,
-            output,
-            defaults,
-            capabilities: caps,
-            expires: None,
-            expires_at: SystemTime::now(),
-            size,
-            size_vram,
-        })
+        Ok(About { system: local.system(&self.store)?, name, local, format, output, defaults, capabilities: caps })
     }
+}
 
-    pub fn current(&mut self) -> &mut Loaded {
-        self.loaded.as_mut().expect("no model loaded")
-    }
+impl Host for Models {
+    type Local = Source;
+    type Loaded = AnyModel;
 
-    /// Restarts the keep-alive timer (`None`: the server default). Zero unloads now.
-    pub fn touch(&mut self, ka: Option<KeepAlive>) {
-        let ka = ka.unwrap_or(self.cfg.keep_alive);
-        if ka == KeepAlive::For(Duration::ZERO) {
-            self.unload();
-            return;
-        }
-        let (expires, expires_at) = match ka {
-            KeepAlive::Forever => (None, SystemTime::UNIX_EPOCH + Duration::from_secs(253_402_300_799)), // year 9999
-            KeepAlive::For(d) => (Some(Instant::now() + d), SystemTime::now() + d),
-        };
-        if let Some(l) = &mut self.loaded {
-            (l.expires, l.expires_at) = (expires, expires_at);
-        }
-        if let Some(i) = &mut self.image {
-            (i.expires, i.expires_at) = (expires, expires_at);
-        }
-        self.update_ps();
-    }
-
-    pub fn unload(&mut self) {
-        if let Some(l) = self.loaded.take() {
-            runlog::note!("unloading {}", l.name.display());
-            drop(l);
-        }
-        if let Some(i) = self.image.take() {
-            runlog::note!("unloading {}", i.name.display());
-            drop(i);
-        }
-        self.update_ps();
-    }
-
-    pub fn deadline(&self) -> Option<Instant> {
-        self.loaded.as_ref().and_then(|l| l.expires).or(self.image.as_ref().and_then(|i| i.expires))
-    }
-
-    /// Unloads the model if its keep-alive has passed.
-    pub fn expire(&mut self) {
-        if self.deadline().is_some_and(|d| d <= Instant::now()) {
-            self.unload();
+    fn load(&self, want: &Want<Source>, sharing: &Sharing) -> Result<AnyModel, LoadError> {
+        match &want.local.pipeline {
+            Some(p) => self.load_image(want, p).map(|i| AnyModel::Image(Box::new(i))).map_err(LoadError::Failed),
+            None => self.load_text(want, sharing).map(|l| AnyModel::Text(Box::new(l))),
         }
     }
 
-    fn update_ps(&self) {
-        let mut ps = self.ps.lock().unwrap_or_else(|e| e.into_inner());
-        ps.clear();
-        if let Some(l) = &self.loaded {
-            let cfg = l.local.config(&self.store);
-            ps.push(json!({
-                "name": l.name.display(),
-                "model": l.name.display(),
-                "size": l.size,
-                "digest": l.local.digest,
-                "details": crate::ollama::details(&cfg, Some(&l.model)),
-                "expires_at": rfc3339(l.expires_at),
-                "size_vram": l.size_vram,
-                "context_length": l.n_ctx,
-            }));
+    fn adopt(&self, loaded: &mut AnyModel, want: &Want<Source>) -> Result<bool, ApiError> {
+        let Source { name, local, .. } = &want.local;
+        let AnyModel::Text(l) = loaded else { return Ok(false) };
+        if l.about.name == *name && l.about.local.digest == local.digest {
+            return Ok(false);
         }
-        if let Some(i) = &self.image {
-            let cfg = self.store.get(&i.name).ok().flatten().map(|m| m.config(&self.store)).unwrap_or_default();
-            ps.push(json!({
-                "name": i.name.display(),
-                "model": i.name.display(),
-                "size": 0,
-                "digest": i.digest,
-                "details": crate::ollama::details(&cfg, None),
-                "expires_at": rfc3339(i.expires_at),
-                "size_vram": 0,
-            }));
+        l.about = self.about(name.clone(), local.clone(), &l.model)?;
+        Ok(true)
+    }
+
+    fn status(&self, loaded: &AnyModel) -> Status {
+        match loaded {
+            AnyModel::Text(l) => {
+                // Bytes of weights, KV cache and scratch, and the part of them
+                // in VRAM; the rest went to system memory because it was full.
+                let shards = l.model.shards();
+                let (size, size_vram) = shards.iter().fold((0, 0), |(all, vram), s| {
+                    let parts = [(s.weight_bytes, s.weights_in_host_memory), (s.cache_bytes, s.cache_in_host_memory), (s.scratch_bytes, s.scratch_in_host_memory)];
+                    (all + parts.iter().map(|p| p.0).sum::<u64>(), vram + parts.iter().filter(|p| !p.1).map(|p| p.0).sum::<u64>())
+                });
+                let name = l.about.name.display();
+                Status {
+                    n_ctx: l.model.n_ctx,
+                    weight_bytes: shards.iter().map(|s| s.weight_bytes).sum(),
+                    in_vram: size == size_vram && l.model.stream_stats().is_none(),
+                    devices: l.model.device_shares(),
+                    ps: json!({
+                        "name": name,
+                        "model": name,
+                        "size": size,
+                        "digest": l.about.local.digest,
+                        "details": crate::ollama::details(&l.about.local.config(&self.store), Some(&l.model)),
+                        "size_vram": size_vram,
+                        "context_length": l.model.n_ctx,
+                    }),
+                    name,
+                }
+            }
+            AnyModel::Image(i) => {
+                let name = i.name.display();
+                let cfg = self.store.get(&i.name).ok().flatten().map(|m| m.config(&self.store)).unwrap_or_default();
+                Status {
+                    ps: json!({
+                        "name": name,
+                        "model": name,
+                        "size": 0,
+                        "digest": i.digest,
+                        "details": crate::ollama::details(&cfg, None),
+                        "size_vram": 0,
+                    }),
+                    name,
+                    ..Status::default()
+                }
+            }
         }
+    }
+
+    fn trim(&self, loaded: &mut AnyModel) -> u64 {
+        match loaded {
+            AnyModel::Text(l) => l.model.drop_snapshots(),
+            AnyModel::Image(_) => 0,
+        }
+    }
+
+    fn vram(&self) -> u64 {
+        self.vram
     }
 }

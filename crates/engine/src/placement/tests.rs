@@ -37,10 +37,10 @@ fn profile(name: &str, read: f64, macs: f64, submit: f64) -> DeviceProfile {
 /// at 200 GB/s and computes 3.6 T/s, and a small one that reads faster but
 /// computes half as fast.
 fn big(index: usize, free_gb: f64) -> PlanDevice {
-    PlanDevice { index, name: format!("big {index}"), free: (free_gb * GB as f64) as u64, profile: profile("big", 200.0, 3.6, 40.0), calibration: None }
+    PlanDevice { index, name: format!("big {index}"), free: (free_gb * GB as f64) as u64, profile: profile("big", 200.0, 3.6, 40.0), calibration: None, busy: 0.0 }
 }
 fn small(index: usize, free_gb: f64) -> PlanDevice {
-    PlanDevice { index, name: format!("small {index}"), free: (free_gb * GB as f64) as u64, profile: profile("small", 280.0, 1.8, 75.0), calibration: None }
+    PlanDevice { index, name: format!("small {index}"), free: (free_gb * GB as f64) as u64, profile: profile("small", 280.0, 1.8, 75.0), calibration: None, busy: 0.0 }
 }
 
 /// A dense transformer of `n_layer` layers of `layer_gb` GB each (4-bit),
@@ -98,6 +98,7 @@ fn input<'a>(devices: &'a [PlanDevice], cost: &'a ModelCost, budget: &'a dyn Fn(
         n_batch: 512,
         chunk: 128,
         placement,
+        shared: None,
     }
 }
 
@@ -135,24 +136,33 @@ fn check_plan(plan: &Plan, inp: &PlanInput) {
         if let CtxRule::Fixed(ctx) = inp.ctx {
             assert_eq!(c.n_ctx, ctx);
         }
+        if let CtxRule::Auto { wanted, least } = inp.ctx {
+            assert!((least.min(wanted)..=wanted).contains(&c.n_ctx));
+        }
         assert!(c.score > 0.0 && c.score.is_finite());
     }
     // The pick: under `auto`, the fewest devices among those no candidate
     // beats by PLACE_MARGIN (the fastest, unless fewer devices are that
     // close); under `fewest`, the fewest devices; the fastest of those (ties
-    // within SAME_SCORE).
+    // within SAME_SCORE). Of several models, among the longest contexts, and
+    // with what the others cost counted in.
     if let Some(p) = plan.candidates.first() {
-        let best = plan.candidates.iter().map(|c| c.score).fold(f64::INFINITY, f64::min);
-        for c in &plan.candidates {
-            let ok = p.order.len() < c.order.len() || (p.order.len() == c.order.len() && p.score <= c.score * (1.0 + SAME_SCORE));
+        let longest = plan.candidates.iter().map(|c| c.n_ctx).max().unwrap();
+        assert!(inp.shared.is_none() || p.n_ctx == longest);
+        let rivals: Vec<&Candidate> = plan.candidates.iter().filter(|c| inp.shared.is_none() || c.n_ctx == longest).collect();
+        let best = rivals.iter().map(|c| c.crowded).fold(f64::INFINITY, f64::min);
+        for c in rivals {
+            let alone = inp.shared.is_none_or(|n| n == 0) && inp.devices.iter().all(|d| d.busy == 0.0);
+            assert!(c.crowded >= c.score && (!alone || c.crowded == c.score));
+            let ok = p.order.len() < c.order.len() || (p.order.len() == c.order.len() && p.crowded <= c.crowded * (1.0 + SAME_SCORE));
             match inp.placement {
-                Placement::Auto if c.score < (1.0 + PLACE_MARGIN) * best => assert!(ok),
+                Placement::Auto if c.crowded < (1.0 + PLACE_MARGIN) * best => assert!(ok),
                 Placement::Auto => {}
                 _ => assert!(ok),
             }
         }
         if inp.placement == Placement::Auto {
-            assert!(p.score < (1.0 + PLACE_MARGIN) * best);
+            assert!(p.crowded < (1.0 + PLACE_MARGIN) * best);
         }
     }
 }
@@ -191,24 +201,24 @@ fn a_model_that_fits_on_one_card_uses_two_only_when_they_are_faster() {
 fn the_fastest_wins_unless_fewer_devices_are_within_the_margin() {
     // Two candidates' scores: the faster wins, unless it has more devices
     // and is less than PLACE_MARGIN faster in speed.
-    let cand = |k: usize, score: f64| Candidate { order: (0..k).collect(), ranges: vec![0..1; k], n_ctx: 4096, need: vec![0; k], prompt_s: 0.0, gen_s: 0.0, score };
-    let one = |others: f64| rank(vec![cand(1, 1.0), cand(2, others)], Placement::Auto)[0].order.len();
+    let cand = |k: usize, score: f64| Candidate { order: (0..k).collect(), ranges: vec![0..1; k], n_ctx: 4096, need: vec![0; k], prompt_s: 0.0, gen_s: 0.0, score, crowded: score };
+    let one = |others: f64| rank(vec![cand(1, 1.0), cand(2, others)], Placement::Auto, false)[0].order.len();
     assert_eq!(one(1.0 / 1.02), 1);
     assert_eq!(one(1.0 / 1.04), 2);
     assert_eq!(one(1.2), 1);
     // Three devices 14% faster than one, two devices 7% faster: three are
     // 6.5% faster than two, so three.
-    let r = rank(vec![cand(1, 1.0), cand(2, 1.0 / 1.07), cand(3, 1.0 / 1.14)], Placement::Auto);
+    let r = rank(vec![cand(1, 1.0), cand(2, 1.0 / 1.07), cand(3, 1.0 / 1.14)], Placement::Auto, false);
     assert_eq!(r[0].order.len(), 3);
     // Three devices 9% faster than one, two devices 7%: two are within 3% of
     // three, so two.
-    let r = rank(vec![cand(1, 1.0), cand(2, 1.0 / 1.07), cand(3, 1.0 / 1.09)], Placement::Auto);
+    let r = rank(vec![cand(1, 1.0), cand(2, 1.0 / 1.07), cand(3, 1.0 / 1.09)], Placement::Auto, false);
     assert_eq!(r[0].order.len(), 2);
-    assert_eq!(rank(vec![cand(3, 0.5), cand(1, 1.0)], Placement::Fewest)[0].order.len(), 1);
+    assert_eq!(rank(vec![cand(3, 0.5), cand(1, 1.0)], Placement::Fewest, false)[0].order.len(), 1);
     // Identical devices: selection order, not noise, decides.
     let on = |d: usize, score: f64| Candidate { order: vec![d], ..cand(1, score) };
-    assert_eq!(rank(vec![on(1, 1.0), on(0, 1.002)], Placement::Auto)[0].order, vec![0]);
-    assert_eq!(rank(vec![on(1, 1.0), on(0, 1.02)], Placement::Auto)[0].order, vec![1]);
+    assert_eq!(rank(vec![on(1, 1.0), on(0, 1.002)], Placement::Auto, false)[0].order, vec![0]);
+    assert_eq!(rank(vec![on(1, 1.0), on(0, 1.02)], Placement::Auto, false)[0].order, vec![1]);
 }
 
 #[test]
@@ -320,6 +330,7 @@ fn four_mixed_cards_all_hold_a_big_model_and_one_holds_a_small_one() {
         free: (free * GB as f64) as u64,
         profile: profile("8 GB card", 250.0, 2.2, 60.0),
         calibration: None,
+        busy: 0.0,
     };
     let devices = [card(0, 7.2), card(1, 7.2), card(2, 7.2), small(3, 5.5)];
     let big_model = Dense { n_layer: 60, layer_gb: 0.3, out_gb: 1.1, hidden: 5376, kv: 2 * 16 * 128 * 2, experts: None, dispatches: 12 };
@@ -348,7 +359,7 @@ fn automatic_context_is_the_largest_each_set_holds() {
     let cost = m.cost();
     let budget = m.budget(2, 0);
     let mut inp = input(&devices, &cost, &budget, Placement::Auto);
-    inp.ctx = CtxRule::Auto { wanted: 262_144 };
+    inp.ctx = CtxRule::Auto { wanted: 262_144, least: AUTO_CTX_MIN };
     let plan = super::plan(&inp);
     check_plan(&plan, &inp);
     let one = plan.candidates.iter().find(|c| c.order.len() == 1).unwrap();
@@ -359,6 +370,95 @@ fn automatic_context_is_the_largest_each_set_holds() {
     // The next step up doesn't fit on the one card.
     let b = budget(one.n_ctx + AUTO_CTX_STEP);
     assert!(b.need(one.order[0], 0..48, true, false) as f64 > devices[one.order[0]].free as f64 * FIT_MARGIN);
+}
+
+#[test]
+fn models_that_share_the_devices_leave_each_other_some() {
+    let m = moe_30b();
+    let mut devices = vec![small(0, 8.0), big(1, 22.5), big(2, 22.5)];
+    let cost = m.cost();
+    let budget = m.budget(3, 0);
+    let long_prompt = Request { prompt: 8000, generate: 1 };
+    let plan_on = |devices: &[PlanDevice], wanted: usize, shared: Option<usize>| {
+        let mut inp = input(devices, &cost, &budget, Placement::Auto);
+        inp.request = long_prompt;
+        inp.ctx = CtxRule::Auto { wanted, least: AUTO_CTX_MIN };
+        inp.shared = shared;
+        let plan = super::plan(&inp);
+        check_plan(&plan, &inp);
+        plan
+    };
+    // Alone, a long prompt runs fastest on both big cards.
+    let alone = plan_on(&devices, 16384, None);
+    assert!([1, 2].iter().all(|d| picked(&alone, &devices).contains(d)));
+    // With another to come, it takes one of them, which holds it.
+    let first = plan_on(&devices, 16384, Some(1));
+    assert_eq!((picked(&first, &devices), first.candidates[0].n_ctx), (vec![1], 16384));
+    // Every arrangement is still there to fall back on, longest context first.
+    assert_eq!(first.candidates.len(), alone.candidates.len());
+    assert!(first.candidates.windows(2).all(|w| w[0].n_ctx >= w[1].n_ctx));
+    // With a context that one doesn't hold, the small card helps rather
+    // than the other big one.
+    let long = plan_on(&devices, 65536, Some(1));
+    let mut on = picked(&long, &devices);
+    on.sort();
+    assert_eq!((on, long.candidates[0].n_ctx), (vec![0, 1], 65536));
+    assert!(plan_on(&devices, 65536, None).candidates[0].order.len() > 1);
+    // The next one takes the card that is left, and none of the first's.
+    devices[1].free -= first.candidates[0].need[0];
+    devices[1].busy = 1.0;
+    let second = plan_on(&devices, 16384, Some(0));
+    assert!(picked(&second, &devices).contains(&2) && !picked(&second, &devices).contains(&1), "{:?}", second.candidates[0]);
+    assert_eq!(second.candidates[0].n_ctx, 16384);
+}
+
+#[test]
+fn an_idle_device_wins_over_one_another_model_uses() {
+    let m = Dense { n_layer: 28, layer_gb: 0.16, out_gb: 0.45, hidden: 3584, kv: 2 * 4 * 128 * 2, experts: None, dispatches: 12 };
+    let mut devices = vec![big(1, 22.5), big(2, 22.5)];
+    let cost = m.cost();
+    let budget = m.budget(2, 0);
+    let request = Request { prompt: 50, generate: 500 };
+    let plan_on = |devices: &[PlanDevice]| {
+        let mut inp = input(devices, &cost, &budget, Placement::Auto);
+        inp.request = request;
+        super::plan(&inp)
+    };
+    let idle = plan_on(&devices);
+    assert_eq!(picked(&idle, &devices), vec![1]);
+    devices[0].busy = 1.0;
+    let busy = plan_on(&devices);
+    assert_eq!(picked(&busy, &devices), vec![2]);
+    // On the busy one alone everything but the host's part takes twice as long.
+    let on_first = |p: &Plan| p.candidates.iter().find(|c| c.order == [0]).unwrap().gen_s;
+    let ratio = on_first(&busy) / on_first(&idle);
+    assert!((1.8..2.0).contains(&ratio), "{ratio}");
+}
+
+#[test]
+fn a_context_too_short_to_share_is_no_candidate() {
+    let m = moe_30b();
+    let devices = [big(1, 20.2), big(2, 22.5)];
+    let cost = m.cost();
+    let budget = m.budget(2, 0);
+    let mut inp = input(&devices, &cost, &budget, Placement::Auto);
+    inp.ctx = CtxRule::Auto { wanted: 32768, least: AUTO_CTX_MIN };
+    let holds = |p: &Plan| p.candidates.iter().map(|c| c.order.clone()).filter(|o| o.len() == 1).collect::<Vec<_>>();
+    let short = super::plan(&inp).candidates.iter().find(|c| c.order == [0]).map(|c| c.n_ctx);
+    inp.ctx = CtxRule::Auto { wanted: 32768, least: 16384 };
+    let plan = super::plan(&inp);
+    match short {
+        // The fuller card holds it only with less than that.
+        Some(n) => {
+            assert!(n < 16384, "{n}");
+            assert!(plan.rejected.iter().any(|r| r.order == [0] && r.reason.contains("beside other models")), "{:?}", plan.rejected);
+        }
+        None => panic!("the first card should hold the model"),
+    }
+    assert_eq!(holds(&plan), vec![vec![1]]);
+    // A model trained for less than that is fine with what it was trained for.
+    inp.ctx = CtxRule::Auto { wanted: 4096, least: 16384 };
+    assert_eq!(holds(&super::plan(&inp)).len(), 2);
 }
 
 #[test]
@@ -413,7 +513,8 @@ fn random_plans_keep_every_rule() {
             .map(|i| {
                 let free = 2.0 + rng.unit() * 22.0;
                 let prof = profile(&format!("dev {i}"), 100.0 + rng.unit() * 300.0, 0.5 + rng.unit() * 4.0, 20.0 + rng.unit() * 100.0);
-                PlanDevice { index: i, name: format!("dev {i}"), free: (free * GB as f64) as u64, profile: prof, calibration: None }
+                let busy = if rng.below(3) == 0 { rng.unit() * 2.0 } else { 0.0 };
+                PlanDevice { index: i, name: format!("dev {i}"), free: (free * GB as f64) as u64, profile: prof, calibration: None, busy }
             })
             .collect();
         let m = Dense {
@@ -438,7 +539,8 @@ fn random_plans_keep_every_rule() {
         if inp.draft && rng.below(2) == 0 {
             inp.rules.draft_from = Some(rng.below(m.n_layer as u64) as usize);
         }
-        inp.ctx = if rng.below(2) == 0 { CtxRule::Fixed(1024 * (1 + rng.below(32) as usize)) } else { CtxRule::Auto { wanted: 1024 * (4 + rng.below(128) as usize) } };
+        inp.ctx = if rng.below(2) == 0 { CtxRule::Fixed(1024 * (1 + rng.below(32) as usize)) } else { CtxRule::Auto { wanted: 1024 * (4 + rng.below(128) as usize), least: AUTO_CTX_MIN << rng.below(3) } };
+        inp.shared = (rng.below(2) == 0).then(|| rng.below(3) as usize);
         inp.request = Request { prompt: 1 + rng.below(8000) as usize, generate: rng.below(1000) as usize };
         inp.chunk = [0, 128, 256][rng.below(3) as usize];
         let plan = super::plan(&inp);

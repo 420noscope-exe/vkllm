@@ -368,6 +368,7 @@ impl Model {
         self.forward_mode(tokens, pos0, true, None, n - 1)?;
         self.cache.extend_from_slice(tokens);
         self.verify_len = n;
+        let _step = crate::quiet::step();
         let n_vocab = self.hp.n_vocab;
         let sh = self.shards.last_mut().unwrap();
         let sg = sh.sg();
@@ -407,6 +408,7 @@ impl Model {
     /// round started). The first step pairs `tok` with `pending`, later ones
     /// with the head's own previous output state.
     pub(super) fn nextn_next(&mut self, tok: u32, pos: usize) -> Result<u32> {
+        let _step = crate::quiet::step();
         ensure!(pos > 0, "nothing to draft from");
         let step = self.shards.last().and_then(|s| s.mtp.as_ref()).context("no multi-token prediction head")?.step;
         // The pair at slot `pos - 1 + step` holds the token at `pos + step`.

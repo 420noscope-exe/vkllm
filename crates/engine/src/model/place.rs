@@ -94,6 +94,8 @@ pub(super) struct Prepared {
     pub n_ctx: usize,
     /// Whether the context is automatic (it may shrink so the model fits).
     pub auto_ctx: bool,
+    /// The other models the devices are shared with.
+    pub sharing: Sharing,
     /// Per layer: weights in GPU layout (and Gemma 4's per-layer embedding buffers).
     pub layer_weights: Vec<u64>,
     /// Whether the multi-token prediction head is loaded.
@@ -209,7 +211,7 @@ impl Prepared {
         ensure!(!selected.is_empty(), "no usable Vulkan device found");
         let auto_ctx = opts.n_ctx == 0;
         let n_ctx = match opts.n_ctx {
-            0 => default_ctx(selected.iter().map(|d| d.device_local_total()).sum()).min(hp.n_ctx_train),
+            0 => opts.sharing.wanted_ctx(selected.iter().map(|d| d.device_local_total()).sum()).min(hp.n_ctx_train),
             n => n,
         }
         .max(16);
@@ -260,6 +262,7 @@ impl Prepared {
             selected,
             n_ctx,
             auto_ctx,
+            sharing: opts.sharing.clone(),
             layer_weights,
             nextn,
             snaps,
@@ -483,7 +486,8 @@ impl Prepared {
                     }
                 }
             };
-            out.push(PlanDevice { index: d.index, name: d.name.clone(), free: d.device_local_available(), profile, calibration: None });
+            let busy = self.sharing.busy_on(d.index);
+            out.push(PlanDevice { index: d.index, name: d.name.clone(), free: d.device_local_available(), profile, calibration: None, busy });
         }
         Ok(out)
     }
@@ -500,13 +504,14 @@ impl Prepared {
             devices,
             cost: &cost,
             budget: &budget,
-            ctx: if self.auto_ctx { CtxRule::Auto { wanted: self.n_ctx } } else { CtxRule::Fixed(self.n_ctx) },
+            ctx: if self.auto_ctx { CtxRule::Auto { wanted: self.n_ctx, least: self.least_ctx() } } else { CtxRule::Fixed(self.n_ctx) },
             rules: self.rules(),
             draft: self.draft.is_some(),
             request,
             n_batch: self.n_batch,
             chunk,
             placement: opts.placement,
+            shared: self.sharing.coming(),
         };
         Ok(placement::plan(&input))
     }
@@ -533,7 +538,9 @@ impl Prepared {
                 runlog::note!("{line}");
             }
         }
+        let beside = self.sharing.others > 0;
         if plan.candidates.is_empty() {
+            ensure!(!beside, "no devices hold it with {} tokens of context", self.least_ctx());
             runlog::note!("note: the model doesn't fit in the selected devices' VRAM; placing layers by free memory (some of it in system memory)");
             return Ok(None);
         }
@@ -565,6 +572,7 @@ impl Prepared {
                 }
             }
         }
+        ensure!(!beside, "none of the arrangements the planner found loaded");
         runlog::note!("note: no arrangement the planner found loaded; placing layers by free memory");
         Ok(None)
     }
@@ -591,7 +599,10 @@ impl Prepared {
         let mut speeds = None;
         if opts.split.is_none() && selected.len() > 1 {
             // A device that can't be measured leaves placement to free memory.
-            let s: Vec<Option<f64>> = devices.iter().map(|d| read_bandwidth(d.as_ref().unwrap()).ok().flatten()).collect();
+            let s: Vec<Option<f64>> = {
+                let _alone = quiet::measuring();
+                devices.iter().map(|d| read_bandwidth(d.as_ref().unwrap()).ok().flatten()).collect()
+            };
             if let Some(mut s) = s.into_iter().collect::<Option<Vec<f64>>>() {
                 // The output matrix, read every token, goes to the fastest device (last).
                 let fastest = (0..s.len()).max_by(|&a, &b| s[a].total_cmp(&s[b])).unwrap();
@@ -646,6 +657,10 @@ impl Prepared {
             budget = budget_for(n_ctx);
             ranges = place(&budget)?;
         }
+        if self.sharing.others > 0 {
+            let least = self.least_ctx();
+            ensure!(n_ctx >= least && fits_vram(&ranges, &free, &budget), "it doesn't fit in the free VRAM with {least} tokens of context");
+        }
         let shards = self.build_shards(instance, &selected, devices, &ranges, n_ctx, opts)?;
         Ok(Placed { shards, n_ctx, draft_room: draft_room.get(), chosen: None, stream: None })
     }
@@ -661,13 +676,33 @@ impl Prepared {
                 Ok(false)
             }
             (StreamMode::On, Some(_)) => Ok(true),
-            (StreamMode::Auto, Some(_)) => {
-                let b = self.legacy_budget(self.least_ctx(), false);
-                let need = b.layer_weights.iter().chain(&b.layer_cache).sum::<u64>() + b.output_weights + b.output_room + b.scratch;
-                let free: u64 = self.selected.iter().map(|d| d.device_local_available()).sum();
-                Ok(need as f64 > free as f64 * FIT_MARGIN)
-            }
+            (StreamMode::Auto, Some(_)) => Ok(self.exceeds_all_devices().is_some()),
         }
+    }
+
+    /// The bytes needed at least and those free, when all devices together
+    /// can't hold the model with its shortest context, however it is arranged.
+    fn exceeds_all_devices(&self) -> Option<(u64, u64)> {
+        let b = self.legacy_budget(self.least_ctx(), false);
+        let need = b.layer_weights.iter().chain(&b.layer_cache).sum::<u64>() + b.output_weights + b.output_room + b.scratch;
+        let free: u64 = self.selected.iter().map(|d| d.device_local_available()).sum();
+        (need as f64 > free as f64 * FIT_MARGIN).then_some((need, free))
+    }
+
+    /// Loads the model beside others ([`Sharing::others`]): with at least
+    /// [`Sharing::least_ctx`] tokens of context, all of it in VRAM, or not
+    /// at all ([`NoRoom`]).
+    pub fn load_beside(&self, instance: &Arc<Instance>, opts: &LoadOptions) -> Result<Placed> {
+        let least = self.least_ctx();
+        if let Some((need, free)) = self.exceeds_all_devices() {
+            bail!("it needs {:.1} GB with {least} tokens of context, and {:.1} GB are free", need as f64 / 1e9, free as f64 / 1e9);
+        }
+        if let Some(p) = self.load_planned(instance, opts)? {
+            return Ok(p);
+        }
+        // The planner doesn't place this load: one device, an explicit
+        // split, `legacy`, or a device it can't measure.
+        self.load_legacy(instance, &LoadOptions { allow_host_memory: false, ..opts.clone() })
     }
 
     /// Whether to read experts from disk after the planner found no
@@ -685,7 +720,12 @@ impl Prepared {
 
     /// The smallest context this load may end up with.
     fn least_ctx(&self) -> usize {
-        if self.auto_ctx { self.n_ctx.min(AUTO_CTX_MIN) } else { self.n_ctx }
+        if self.auto_ctx {
+            let vram = self.selected.iter().map(|d| d.device_local_total()).sum();
+            self.n_ctx.min(self.sharing.least_ctx(vram))
+        } else {
+            self.n_ctx
+        }
     }
 
     /// Makes the 16- and 32-bit matrices of the layers' attention, dense and
@@ -1097,6 +1137,7 @@ impl Prepared {
         let hp = &self.hp;
         let row = (hp.n_resid() * 4) as f64;
         let overhead = |n: usize| profile.submit.max(0.0) + n as f64 * row * (1.0 / profile.host_read.max(1e6) + 1.0 / profile.host_write.max(1e6));
+        let _alone = quiet::measuring();
         // Input: the embeddings of a sample of real text, so that a mixture
         // of experts routes its tokens as unevenly as real prompts do (random
         // input spreads them over every expert, which is slower). Inkling 2's

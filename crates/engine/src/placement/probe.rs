@@ -147,6 +147,7 @@ fn best_times(dev: &Device, rounds: usize, per_round: usize, mut record: impl Fn
 pub fn measure(dev: &Device) -> Result<DeviceProfile> {
     let info = dev.info().clone();
     ensure!(info.timestamps, "device {} ({}) has no GPU timestamps", info.index, info.name);
+    let _alone = crate::quiet::measuring();
     let sg = info.subgroup_size;
     let mut k = Kernels::new(dev)?;
     k.tune(dev, GPU_TYPES)?;

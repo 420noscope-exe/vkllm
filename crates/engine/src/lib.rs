@@ -16,6 +16,7 @@ pub mod model;
 pub mod output;
 pub mod placement;
 pub mod prompt;
+mod quiet;
 pub mod qwen_vision;
 pub mod reference;
 pub mod sampler;
@@ -27,7 +28,7 @@ pub mod vision_prep;
 pub mod vision;
 
 pub use arch::{Activation, Arch, Gating, HParams, RopeScaling};
-pub use model::{LoadOptions, Model, ModelInfo, ShardInfo};
+pub use model::{LoadOptions, Model, ModelInfo, NoRoom, ShardInfo, Sharing};
 pub use gpu;
 
 /// Whether this engine runs models of `architecture`: the

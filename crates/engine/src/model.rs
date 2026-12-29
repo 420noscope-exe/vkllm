@@ -20,6 +20,7 @@ use crate::arch::{Arch, HParams, LayerAttn, LayerKind};
 use crate::kernels::*;
 pub use crate::placement::AUTO_CTX_MIN;
 use crate::placement::{FIT_MARGIN, Placement};
+use crate::quiet;
 use crate::repack;
 use crate::sampler::Penalties;
 use crate::tokenizer::Tokenizer;
@@ -40,12 +41,14 @@ mod stream;
 mod images;
 mod place;
 mod ple;
+mod share;
 
 pub use images::{IMAGE_EMBD, ProjectorKind, projector_kind};
 pub use draft::MAX_DRAFT;
 pub use cross::cross_images;
 pub use mtp::{MTP_MAX_DRAFT, Nextn, nextn_from_env};
 pub use place::PlaceReport;
+pub use share::{LEAST_CTX_MAX, NoRoom, SHARED_CTX_MIN, Sharing, shared_ctx};
 pub use stream::{parse_size, CoreWeights, StreamMode, StreamOptions, StreamStats};
 
 /// How to load a model.
@@ -98,6 +101,9 @@ pub struct LoadOptions {
     /// under other names (see [`gguf::GgufFile::open_split`]). Empty for a
     /// model in one file, or whose files keep their names.
     pub parts: Vec<std::path::PathBuf>,
+    /// The other models on the same devices, loaded now or meant to be
+    /// (see [`Sharing`]). None by default: the model may fill the devices.
+    pub sharing: Sharing,
 }
 
 impl Default for LoadOptions {
@@ -116,6 +122,7 @@ impl Default for LoadOptions {
             placement: Placement::Auto,
             stream: StreamOptions::default(),
             parts: Vec::new(),
+            sharing: Sharing::default(),
         }
     }
 }
@@ -888,6 +895,11 @@ impl Model {
     /// planner's pick, or the next candidate when something of it doesn't
     /// fit in VRAM after all, else (and with `legacy`) by measured read rate
     /// and free memory as before the planner.
+    ///
+    /// Beside other models ([`Sharing::others`]) it is loaded wholly in VRAM
+    /// or fails with [`NoRoom`]. Anything that goes wrong once the file has
+    /// been read counts as that: with the devices to itself, the load
+    /// either works or says what is wrong.
     pub fn load(instance: &Arc<Instance>, path: &std::path::Path, opts: &LoadOptions) -> Result<Model> {
         let t_start = Instant::now();
         // On the disk before anything is loaded: drivers have taken the whole
@@ -895,7 +907,7 @@ impl Model {
         runlog::record!("opening the model file {}", path.file_name().unwrap_or_default().display());
         let mut prep = place::Prepared::open(instance, path, opts)?;
         runlog::record!(
-            "loading a {} model: {}, {:.1} GB in {} tensors, asked for context {}, batch {}, devices {:?}, split {:?}",
+            "loading a {} model: {}, {:.1} GB in {} tensors, asked for context {}, batch {}, devices {:?}, split {:?}, {} models beside it",
             prep.hp.arch_name,
             prep.gguf.get_u64("general.file_type").map_or("unknown quantization", GgmlType::file_type_name),
             prep.gguf.tensor_bytes() as f64 / 1e9,
@@ -904,12 +916,17 @@ impl Model {
             opts.n_batch,
             opts.devices,
             opts.split,
+            opts.sharing.others,
         );
         runlog::sync();
         let tokenizer = Tokenizer::from_gguf(&prep.gguf)?;
         let embd = tensor_info(&prep.gguf, "token_embd.weight")?.clone();
         ensure!(gguf::dequant::supported(embd.ty), "token embedding type {} is not supported", embd.ty);
-        let placed = if prep.must_stream(opts)? {
+        let beside = opts.sharing.others > 0;
+        let no_room = |e: anyhow::Error| if beside { NoRoom(format!("{e:#}")).into() } else { e };
+        let placed = if beside {
+            prep.load_beside(instance, opts).map_err(no_room)?
+        } else if prep.must_stream(opts)? {
             prep.load_streamed(instance, opts)?
         } else if let Some(p) = prep.load_planned(instance, opts)? {
             p
@@ -926,7 +943,7 @@ impl Model {
         // Llama 3.2 Vision's image encoder, on the device with the output.
         let image = if crate::vision::has_encoder(&gguf) {
             let last = shards.last().context("no device holds the model")?;
-            let encoder = MllamaVision::load(&last.dev, &gguf).context("loading the image encoder")?;
+            let encoder = MllamaVision::load(&last.dev, &gguf).context("loading the image encoder").map_err(no_room)?;
             ensure!(
                 encoder.cfg.n_out == hp.n_embd && encoder.cfg.max_image_tokens() <= hp.n_cross_ctx,
                 "the image encoder's output ({} tokens of {}) doesn't fit the text model",
@@ -941,7 +958,7 @@ impl Model {
         let images = match &projector {
             Some(f) => {
                 let last = shards.last().context("no device holds the model")?;
-                Some(images::Images::load(&last.dev, f, &hp, &tokenizer)?)
+                Some(images::Images::load(&last.dev, f, &hp, &tokenizer).map_err(no_room)?)
             }
             None => None,
         };
@@ -1088,6 +1105,14 @@ impl Model {
         self.shards.iter().map(|s| s.info.clone()).collect()
     }
 
+    /// How this model spreads over its devices: (Vulkan index, share of its
+    /// weights) for each, about the share of its running time the device is
+    /// busy for. For [`Sharing::busy`] of the next model.
+    pub fn device_shares(&self) -> Vec<(usize, f64)> {
+        let total = self.shards.iter().map(|s| s.info.weight_bytes).sum::<u64>().max(1) as f64;
+        self.shards.iter().map(|s| (s.info.device.index, s.info.weight_bytes as f64 / total)).collect()
+    }
+
     /// The planner's pick and its predicted speeds, when the planner placed
     /// the layers (two or more devices, no `--split`, not `legacy`).
     pub fn placement(&self) -> Option<&crate::placement::Chosen> {
@@ -1177,8 +1202,9 @@ impl Model {
     /// tokens are already cached. When a saved snapshot shares a longer
     /// prefix than the current cache, the snapshot is restored; a long cache
     /// that the prompt would mostly discard is saved first (up to
-    /// SNAPSHOT_MAX, least recently used dropped; in VRAM, else system
-    /// memory, else not at all).
+    /// SNAPSHOT_MAX, least recently used dropped; in VRAM, else in system
+    /// memory while an eighth of that stays free, else in the place of the
+    /// least recently used ones, else not at all).
     ///
     /// With Llama 3.2 Vision, a prefix only counts up to the first image
     /// token whose image isn't the prompt's image at that place (the one
@@ -1251,6 +1277,16 @@ impl Model {
         }
     }
 
+    /// Frees the caches of earlier prompts kept aside (see
+    /// [`Model::reuse_prefix`]), so that their memory can go to another
+    /// model. Returns their size in bytes, 0 when there were none. The
+    /// current cache stays.
+    pub fn drop_snapshots(&mut self) -> u64 {
+        let bytes = self.snapshots.iter().flat_map(|s| s.kv.iter().flatten()).map(|(k, v)| k.size() + v.size()).sum();
+        self.snapshots.clear();
+        bytes
+    }
+
     /// Keeps the current cache aside.
     fn save_snapshot(&mut self) -> Result<()> {
         let cache = self.cache.clone();
@@ -1259,6 +1295,33 @@ impl Model {
         if self.snapshots.iter().any(|s| s.tokens.starts_with(&cache)) {
             return Ok(());
         }
+        // Older ones make room for it.
+        let kv = loop {
+            match self.snapshot_buffers(cache.len()) {
+                Some(kv) => break kv,
+                None if self.snapshots.is_empty() => return Ok(()), // no room: just don't keep it
+                None => self.drop_oldest_snapshot(),
+            }
+        };
+        if self.snapshots.len() >= SNAPSHOT_MAX {
+            self.drop_oldest_snapshot();
+        }
+        let tags = self.image.as_ref().map_or(Vec::new(), |i| i.tags.clone());
+        let spans = self.images.as_ref().map_or(Vec::new(), |q| q.spans());
+        self.snapshots.push(Snapshot { tokens: cache, kv, tags, spans, used: Instant::now() });
+        self.copy_snapshot(self.snapshots.len() - 1, true)
+    }
+
+    fn drop_oldest_snapshot(&mut self) {
+        if let Some(old) = (0..self.snapshots.len()).min_by_key(|&i| self.snapshots[i].used) {
+            self.snapshots.remove(old);
+        }
+    }
+
+    /// Room for a snapshot of `len` tokens, by shard and layer: in VRAM, else
+    /// in system memory. Several models keep theirs there and the pages are
+    /// pinned, so an eighth of it stays free.
+    fn snapshot_buffers(&self, len: usize) -> Option<Vec<Vec<(Buffer, Buffer)>>> {
         let mut kv = Vec::new();
         for sh in &self.shards {
             // Cross-attention caches hold the image, not the tokens: not kept
@@ -1266,24 +1329,16 @@ impl Model {
             let sizes: Vec<u64> = sh
                 .layers
                 .iter()
-                .flat_map(|l| [if l.cross.is_some() || l.kv_src.is_some() { 16 } else { (cache.len() * l.attn.head_dim * 2 * l.attn.n_head_kv) as u64 }; 2])
+                .flat_map(|l| [if l.cross.is_some() || l.kv_src.is_some() { 16 } else { (len * l.attn.head_dim * 2 * l.attn.n_head_kv) as u64 }; 2])
                 .collect();
-            let bufs = match sh.dev.create_buffers(&sizes, MemoryKind::Device).or_else(|_| sh.dev.create_buffers(&sizes, MemoryKind::Host)) {
-                Ok(b) => b,
-                Err(_) => return Ok(()), // no room: just don't keep it
-            };
+            let bufs = sh.dev.create_buffers(&sizes, MemoryKind::Device).ok().or_else(|| {
+                let room = crate::stream_io::system_memory().is_none_or(|(total, free)| free >= sizes.iter().sum::<u64>() + total / 8);
+                room.then(|| sh.dev.create_buffers(&sizes, MemoryKind::Host).ok()).flatten()
+            })?;
             let mut it = bufs.into_iter();
             kv.push((0..sh.layers.len()).map(|_| (it.next().unwrap(), it.next().unwrap())).collect());
         }
-        if self.snapshots.len() >= SNAPSHOT_MAX
-            && let Some(old) = (0..self.snapshots.len()).min_by_key(|&i| self.snapshots[i].used)
-        {
-            self.snapshots.remove(old);
-        }
-        let tags = self.image.as_ref().map_or(Vec::new(), |i| i.tags.clone());
-        let spans = self.images.as_ref().map_or(Vec::new(), |q| q.spans());
-        self.snapshots.push(Snapshot { tokens: cache, kv, tags, spans, used: Instant::now() });
-        self.copy_snapshot(self.snapshots.len() - 1, true)
+        Some(kv)
     }
 
     /// Copies the first `tokens.len()` positions of every layer's cache into
@@ -1498,7 +1553,10 @@ impl Model {
             let prepared = img.given.iter().find(|g| g.0 == key).map(|g| &g.1);
             let prepared = prepared.context("the cached prompt's image is not among the images given")?;
             let t = Instant::now();
-            let states = img.encoder.encode(&self.gguf, prepared)?;
+            let states = {
+                let _step = quiet::step();
+                img.encoder.encode(&self.gguf, prepared)?
+            };
             let t_enc = t.elapsed();
             let n_img = states.len() / self.hp.n_embd;
             let at: usize = img.loaded.iter().map(|l| l.1).sum();
@@ -1600,6 +1658,7 @@ impl Model {
     /// top-k candidates of the last token. Devices keep their order per
     /// micro-batch, so every KV cache is written in position order.
     fn forward_pipelined(&mut self, tokens: &[u32], micro: usize, top: TopReq) -> Result<()> {
+        let _step = quiet::step();
         let e = self.hp.n_resid();
         let n_shards = self.shards.len();
         let pos_start = self.cache.len();
@@ -1689,6 +1748,7 @@ impl Model {
     /// experts are read once for all the pieces, while the scratch buffers
     /// stay those of a normal batch.
     fn forward_wide(&mut self, tokens: &[u32], pos0: usize, top: Option<TopReq>) -> Result<()> {
+        let _step = quiet::step();
         let (n, m, e) = (tokens.len(), self.n_batch, self.hp.n_embd);
         self.verify_len = 0;
         self.profile.clear();
@@ -1746,6 +1806,7 @@ impl Model {
     /// Runs one batch (at most `n_batch` tokens) at positions `pos0..`,
     /// ending in hidden states, top-k candidates or (neither) all logits.
     fn forward_mode(&mut self, tokens: &[u32], pos0: usize, hidden: bool, top: Option<TopReq>, snap: usize) -> Result<()> {
+        let _step = quiet::step();
         let bidir = self.is_bidir_batch(tokens);
         for sh in &mut self.shards {
             sh.bidir = bidir;
@@ -2428,10 +2489,13 @@ impl Shard {
         let ple_bytes = if ple.is_some() { ple::device_bytes(hp, layers.len(), n_batch) } else { 0 };
 
         let mut kernels = Kernels::new(&dev)?;
-        gpu::trace::trace(|| "tuning matrix-vector kernels".into());
-        kernels.tune(&dev, &matrix_types)?;
-        gpu::trace::trace(|| "timing the 8-bit prompt path".into());
-        kernels.tune_q8(&dev, &matrix_types)?;
+        {
+            let _alone = quiet::measuring();
+            gpu::trace::trace(|| "tuning matrix-vector kernels".into());
+            kernels.tune(&dev, &matrix_types)?;
+            gpu::trace::trace(|| "timing the 8-bit prompt path".into());
+            kernels.tune_q8(&dev, &matrix_types)?;
+        }
         gpu::trace::trace(|| format!("shard on device {} done", info.index));
         let mut gemv_layout: Vec<(GgmlType, u32)> = matrix_types.iter().map(|&t| (t, kernels.gemv_rows(t))).collect();
         gemv_layout.sort_by_key(|g| g.0.name());

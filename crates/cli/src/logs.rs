@@ -106,7 +106,7 @@ mod tests {
         // Even a prompt that looks like a setting, or stands where the model should.
         assert_eq!(logged(&["vkllm", "run", "qwen3:8b", "42"]), "vkllm run qwen3:8b …");
         assert_eq!(logged(&["vkllm", "run", "tell me a secret"]), "vkllm run …");
-        assert_eq!(logged(&["vkllm", "serve", "--host", "192.0.2.2", "--ctx", "4096"]), "vkllm serve --host … --ctx 4096");
+        assert_eq!(logged(&["vkllm", "serve", "--host", "192.0.2.2", "--ctx", "4096", "--max-models", "2"]), "vkllm serve --host … --ctx 4096 --max-models 2");
         assert_eq!(logged(&["vkllm", "--models", "/mnt/x", "list"]), "vkllm --models … list");
         assert_eq!(logged(&["vkllm", "config", "models", "/mnt/x"]), "vkllm config models …");
     }

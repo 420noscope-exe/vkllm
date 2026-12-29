@@ -42,7 +42,9 @@
 //!    order. Three devices give 12 candidates.
 //! 2. **Context**: a fixed context must fit; an automatic one takes the
 //!    largest multiple of 1,024 tokens, from 4,096 up to the wanted size,
-//!    at which the candidate holds the model ([`shrink_ctx`]).
+//!    at which the candidate holds the model ([`shrink_ctx`]). Beside other
+//!    models a candidate that holds less than [`CtxRule::Auto`]'s `least`
+//!    is out.
 //! 3. **Fit**: every device of the candidate gets at least one layer, each
 //!    device's layers, scratch and (on the output device) output weights,
 //!    image encoder and draft room must fit in [`FIT_MARGIN`] of its free
@@ -62,6 +64,23 @@
 //!    selection order wins, so identical cards don't swap on noise). The
 //!    rest follow in the same order, as fallbacks: `Model::load` tries the
 //!    next when anything of a candidate doesn't fit in VRAM.
+//!
+//! For one of several models meant to stay loaded together
+//! ([`PlanInput::shared`]), only the candidates with the longest context
+//! compete for the pick, by the time they would take with the other models
+//! running too, and by how much they slow those down ([`Candidate::crowded`]):
+//!
+//! * Two models that each run all the time meet on a device for about
+//!   `c = Σ_d busy_d · share_d` of it, with `busy_d` the share of the loaded
+//!   model's time on device `d` ([`PlanDevice::busy`]) and `share_d` the
+//!   candidate's (by weights), and both take `1 + c` times as long. (Two
+//!   models with half of their layers on each of two P40s: 1.5 predicted,
+//!   1.4 and 1.65 measured.) The candidate's own times on those devices
+//!   count `1 + busy_d` times, and its score `1 + c` times for the other's.
+//! * For the `n` models still to come, a candidate may use its part,
+//!   `1 / (n + 1)`, of the free memory for nothing. One that spreads over
+//!   more leaves them no devices of their own, so its score grows with it,
+//!   up to twice for one on every device.
 //!
 //! A model with a draft model is planned first with the draft's room and its
 //! rule ([`Rules::draft_from`]); when no candidate holds it that way, it is
@@ -522,6 +541,10 @@ pub struct PlanDevice {
     pub profile: DeviceProfile,
     /// The model's layers as measured on it, if they were.
     pub calibration: Option<Calibration>,
+    /// How much of the time other loaded models keep it busy when they
+    /// answer (0: not at all). Its GPU times count `1 + busy` times (see the
+    /// module docs).
+    pub busy: f64,
 }
 
 /// What one layer of a model measured on a device: seconds, with each
@@ -586,6 +609,9 @@ pub enum CtxRule {
     Auto {
         /// The size asked for (by total VRAM, capped at the training context).
         wanted: usize,
+        /// A candidate that doesn't hold this much (or `wanted`, if smaller)
+        /// is out: more than [`AUTO_CTX_MIN`] only beside other models.
+        least: usize,
     },
 }
 
@@ -611,6 +637,9 @@ pub struct PlanInput<'a> {
     pub chunk: usize,
     /// Which candidate to pick.
     pub placement: Placement,
+    /// For one of several models meant to stay loaded together: how many of
+    /// them are still to be loaded after it.
+    pub shared: Option<usize>,
 }
 
 /// One arrangement of the model on a set of devices.
@@ -630,6 +659,9 @@ pub struct Candidate {
     pub gen_s: f64,
     /// Predicted seconds of the whole reference request.
     pub score: f64,
+    /// The score it competes with: `score`, or more when it slows other
+    /// models down (see the module docs).
+    pub crowded: f64,
 }
 
 impl Candidate {
@@ -669,6 +701,8 @@ pub struct Plan {
     pub draft_dropped: bool,
     /// The request the scores predict.
     pub request: Request,
+    /// Whether it was planned to share the devices ([`PlanInput::shared`]).
+    pub shared: bool,
 }
 
 /// The arrangement a load used and its predicted speeds (see
@@ -717,18 +751,25 @@ fn gb(bytes: u64) -> String {
     format!("{:.1} GB", bytes as f64 / 1e9)
 }
 
-/// Why `c` ranks below the pick `p` under `placement` (`fastest`: the best score).
-fn lost(c: &Candidate, p: &Candidate, fastest: f64, placement: Placement) -> String {
+/// Why `c` ranks below the pick `p` under `placement` (`fastest`: the best
+/// score, with the other models counted in).
+fn lost(c: &Candidate, p: &Candidate, fastest: f64, placement: Placement, shared: bool) -> String {
     let pct = |a: f64, b: f64| (a / b - 1.0) * 100.0;
     let (n, np) = (c.order.len(), p.order.len());
+    if shared && c.n_ctx < p.n_ctx {
+        return "a shorter context than the pick".to_owned();
+    }
+    if c.score < p.score && c.crowded > p.crowded {
+        return format!("{:.0}% faster than the pick, but it slows the other models down more", pct(p.score, c.score));
+    }
     match placement {
-        Placement::Auto if n < np => format!("{:.0}% slower than the fastest (fewer devices win within {:.0}%)", pct(c.score, fastest), PLACE_MARGIN * 100.0),
-        Placement::Auto if n > np && c.score < p.score => {
-            format!("{:.1}% faster than the pick, within the {:.0}% where fewer devices win", pct(p.score, c.score), PLACE_MARGIN * 100.0)
+        Placement::Auto if n < np => format!("{:.0}% slower than the fastest (fewer devices win within {:.0}%)", pct(c.crowded, fastest), PLACE_MARGIN * 100.0),
+        Placement::Auto if n > np && c.crowded < p.crowded => {
+            format!("{:.1}% faster than the pick, within the {:.0}% where fewer devices win", pct(p.crowded, c.crowded), PLACE_MARGIN * 100.0)
         }
         Placement::Fewest | Placement::Legacy if n > np => "more devices than the pick".to_owned(),
-        _ if c.score <= p.score * (1.0 + SAME_SCORE) => "as fast as the pick (the selection order decides)".to_owned(),
-        _ => format!("{:.0}% slower than the pick", pct(c.score, p.score)),
+        _ if c.crowded <= p.crowded * (1.0 + SAME_SCORE) => "as fast as the pick (the selection order decides)".to_owned(),
+        _ => format!("{:.0}% slower than the pick", pct(c.crowded, p.crowded)),
     }
 }
 
@@ -740,16 +781,18 @@ pub fn describe(plan: &Plan, devices: &[PlanDevice], placement: Placement) -> Ve
     let mut out = Vec::new();
     let r = plan.request;
     out.push(format!(
-        "placement {placement}: predicted time of a {}-token prompt and {} generated tokens{}",
+        "placement {placement}{}: predicted time of a {}-token prompt and {} generated tokens{}",
+        if plan.shared { ", devices shared with other models" } else { "" },
         r.prompt,
         r.generate,
         if plan.draft_dropped { " (the draft model doesn't fit beside the model: not loaded)" } else { "" }
     ));
-    let fastest = plan.candidates.iter().map(|c| c.score).fold(f64::INFINITY, f64::min);
+    let longest = plan.candidates.first().map_or(0, |c| c.n_ctx);
+    let fastest = plan.candidates.iter().filter(|c| !plan.shared || c.n_ctx == longest).map(|c| c.crowded).fold(f64::INFINITY, f64::min);
     for (i, c) in plan.candidates.iter().enumerate() {
         let devs: Vec<String> = c.order.iter().map(|&p| devices[p].index.to_string()).collect();
         let layers: Vec<String> = c.ranges.iter().map(|r| format!("{}..{}", r.start, r.end)).collect();
-        let why = if i == 0 { "pick".to_owned() } else { lost(c, &plan.candidates[0], fastest, placement) };
+        let why = if i == 0 { "pick".to_owned() } else { lost(c, &plan.candidates[0], fastest, placement, plan.shared) };
         out.push(format!(
             "  {:<2} devices {:<9} layers {:<18} ctx {:>6}  prompt {:>6.0} tok/s  gen {:>6.1} tok/s  {:>7.2} s  {why}",
             if i == 0 { "*" } else { "" },
@@ -891,6 +934,12 @@ impl<'a> Scorer<'a> {
                         measured[l] = true;
                     }
                 }
+                // Other models' work takes its turns between this one's.
+                let slow = 1.0 + d.busy.max(0.0);
+                if slow > 1.0 {
+                    token.iter_mut().for_each(|t| *t *= slow);
+                    f_batch.iter_mut().chain(&mut f_micro).chain(head_products.values_mut()).for_each(|f| *f *= slow);
+                }
                 let out_rec = (cost.output.dispatches as f64 + cost.head.as_ref().map_or(0.0, |h| h.dispatches as f64)) * RECORD_DISPATCH;
                 DevTimes {
                     token,
@@ -899,12 +948,12 @@ impl<'a> Scorer<'a> {
                     f_batch,
                     f_micro,
                     measured,
-                    out_gen: cost.output.gen_time(p, gen_pos) + cost.head.as_ref().map_or(0.0, |h| h.gen_time(p, gen_pos)),
+                    out_gen: slow * (cost.output.gen_time(p, gen_pos) + cost.head.as_ref().map_or(0.0, |h| h.gen_time(p, gen_pos))),
                     products,
                     head_products,
-                    out_row: cost.output.gen_time(p, 0.0),
+                    out_row: slow * cost.output.gen_time(p, 0.0),
                     attn,
-                    head_attn: cost.head.as_ref().map_or(0.0, |h| h.attn_coef(p)),
+                    head_attn: slow * cost.head.as_ref().map_or(0.0, |h| h.attn_coef(p)),
                     submit: p.submit.max(0.0),
                     host_write: p.host_write.max(1e6),
                     host_read: p.host_read.max(1e6),
@@ -1162,6 +1211,19 @@ fn orders(n: usize) -> Vec<Vec<usize>> {
     out
 }
 
+/// How much the score of `order` of the devices with `weights` bytes on each
+/// grows for what it costs the other models (see the module docs).
+fn crowding(input: &PlanInput, order: &[usize], weights: &[u64]) -> f64 {
+    let sum = weights.iter().sum::<u64>().max(1) as f64;
+    let meet: f64 = order.iter().zip(weights).map(|(&p, &w)| input.devices[p].busy.max(0.0) * w as f64 / sum).sum();
+    let loaded = 1.0 + meet;
+    let Some(coming) = input.shared.filter(|&n| n > 0) else { return loaded };
+    let all: u64 = input.devices.iter().map(|d| d.free).sum();
+    let used: u64 = order.iter().map(|&p| input.devices[p].free).sum();
+    let part = 1.0 / (coming + 1) as f64;
+    loaded * (1.0 + ((used as f64 / all.max(1) as f64 - part) / (1.0 - part)).clamp(0.0, 1.0))
+}
+
 /// Plans every candidate with or without the draft's room and rule.
 fn evaluate(input: &PlanInput, draft: bool) -> (Vec<Candidate>, Vec<Rejected>) {
     let scorer = Scorer::new(input);
@@ -1177,7 +1239,7 @@ fn evaluate(input: &PlanInput, draft: bool) -> (Vec<Candidate>, Vec<Rejected>) {
         };
         let n_ctx = match input.ctx {
             CtxRule::Fixed(c) => c,
-            CtxRule::Auto { wanted } => {
+            CtxRule::Auto { wanted, .. } => {
                 if feasible(&budget_at(wanted)) {
                     wanted
                 } else {
@@ -1187,6 +1249,14 @@ fn evaluate(input: &PlanInput, draft: bool) -> (Vec<Candidate>, Vec<Rejected>) {
         };
         let budget = budget_at(n_ctx);
         let fitter = Fitter { input, order: &order, budget: &budget, draft, n_layer };
+        if let CtxRule::Auto { wanted, least } = input.ctx
+            && n_ctx < least.min(wanted)
+            && feasible(&budget)
+        {
+            let reason = format!("holds the model with a {n_ctx}-token context at most, less than the {} wanted beside other models", least.min(wanted));
+            rejected.push(Rejected { order, reason });
+            continue;
+        }
         let starts: Vec<Vec<usize>> = [fitter.greedy(true), fitter.greedy(false), fitter.proportional(&scorer)].into_iter().flatten().collect();
         if starts.is_empty() {
             // Boundaries the rules leave, with and without the draft's.
@@ -1215,7 +1285,9 @@ fn evaluate(input: &PlanInput, draft: bool) -> (Vec<Candidate>, Vec<Rejected>) {
             .unwrap();
         let ranges = to_ranges(&ends, n_layer);
         let need = order.iter().zip(&ranges).enumerate().map(|(i, (&p, r))| budget.need(p, r.clone(), i + 1 == order.len(), draft)).collect();
-        found.push(Candidate { order, ranges, n_ctx, need, prompt_s, gen_s, score });
+        let weights: Vec<u64> = ranges.iter().map(|r| budget.layer_weights[r.clone()].iter().sum()).collect();
+        let crowded = score * crowding(input, &order, &weights);
+        found.push(Candidate { order, ranges, n_ctx, need, prompt_s, gen_s, score, crowded });
     }
     (found, rejected)
 }
@@ -1224,19 +1296,28 @@ fn evaluate(input: &PlanInput, draft: bool) -> (Vec<Candidate>, Vec<Rejected>) {
 /// identical devices follows their selection order rather than noise.
 pub const SAME_SCORE: f64 = 0.005;
 
-/// Sorts `c` into the order to try them under `placement` (see the module docs).
-fn rank(mut c: Vec<Candidate>, placement: Placement) -> Vec<Candidate> {
+/// Sorts `c` into the order to try them under `placement` (see the module
+/// docs); `shared`: the longest context first.
+fn rank(mut c: Vec<Candidate>, placement: Placement, shared: bool) -> Vec<Candidate> {
     let mut out = Vec::with_capacity(c.len());
+    if shared {
+        while let Some(longest) = c.iter().map(|x| x.n_ctx).max() {
+            let (now, later) = c.into_iter().partition(|x| x.n_ctx == longest);
+            out.extend(rank(now, placement, false));
+            c = later;
+        }
+        return out;
+    }
     while !c.is_empty() {
-        let best = c.iter().map(|x| x.score).fold(f64::INFINITY, f64::min);
+        let best = c.iter().map(|x| x.crowded).fold(f64::INFINITY, f64::min);
         // Eligible under `auto`: no candidate is PLACE_MARGIN or more faster
         // (in speed: requests per second).
-        let eligible: Vec<usize> = (0..c.len()).filter(|&i| placement != Placement::Auto || c[i].score < (1.0 + PLACE_MARGIN) * best).collect();
+        let eligible: Vec<usize> = (0..c.len()).filter(|&i| placement != Placement::Auto || c[i].crowded < (1.0 + PLACE_MARGIN) * best).collect();
         let fewest = eligible.iter().map(|&i| c[i].order.len()).min().unwrap();
-        let fastest = eligible.iter().filter(|&&i| c[i].order.len() == fewest).map(|&i| c[i].score).fold(f64::INFINITY, f64::min);
+        let fastest = eligible.iter().filter(|&&i| c[i].order.len() == fewest).map(|&i| c[i].crowded).fold(f64::INFINITY, f64::min);
         let pick = eligible
             .into_iter()
-            .filter(|&i| c[i].order.len() == fewest && c[i].score <= fastest * (1.0 + SAME_SCORE))
+            .filter(|&i| c[i].order.len() == fewest && c[i].crowded <= fastest * (1.0 + SAME_SCORE))
             .min_by(|&a, &b| c[a].order.cmp(&c[b].order))
             .unwrap();
         out.push(c.swap_remove(pick));
@@ -1252,7 +1333,14 @@ pub fn plan(input: &PlanInput) -> Plan {
         (found, rejected) = evaluate(input, false);
         draft = false;
     }
-    Plan { candidates: rank(found, input.placement), rejected, draft, draft_dropped: input.draft && !draft, request: input.request }
+    Plan {
+        candidates: rank(found, input.placement, input.shared.is_some()),
+        rejected,
+        draft,
+        draft_dropped: input.draft && !draft,
+        request: input.request,
+        shared: input.shared.is_some(),
+    }
 }
 
 #[cfg(test)]

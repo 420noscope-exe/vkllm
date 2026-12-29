@@ -157,6 +157,7 @@ impl Encoder {
 
     /// The embeddings of a prepared image, row by row.
     fn encode(&mut self, img: &Prepared) -> Result<Vec<f32>> {
+        let _step = crate::quiet::step();
         match (self, img) {
             (Encoder::Qwen(e), Prepared::Qwen(i)) => e.encode(i),
             (Encoder::Gemma(e), Prepared::Gemma(i)) => e.encode(i),
@@ -468,7 +469,10 @@ impl Model {
                         let img = e.prepared.take().context("image vanished")?;
                         let t0 = Instant::now();
                         let embd = match &img {
-                            Prepared::Audio(clip) => q.audio.as_mut().context("no audio encoder")?.0.encode(clip)?,
+                            Prepared::Audio(clip) => {
+                                let _step = crate::quiet::step();
+                                q.audio.as_mut().context("no audio encoder")?.0.encode(clip)?
+                            }
                             _ => q.encoder.encode(&img)?,
                         };
                         ensure!(embd.len() == len * n_embd, "the encoder returned {} values, expected {}", embd.len(), len * n_embd);

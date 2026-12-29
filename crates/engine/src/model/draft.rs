@@ -329,6 +329,7 @@ impl Model {
         let pos0 = self.cache.len();
         self.forward_mode(tokens, pos0, true, None, 0)?;
         self.cache.extend_from_slice(tokens);
+        let _step = quiet::step();
         let n_vocab = self.hp.n_vocab;
         let softcap = self.hp.logit_softcap;
         let e = self.hp.n_embd;
@@ -396,6 +397,7 @@ impl Model {
             return self.nextn_next(tok, pos);
         }
         ensure!(!self.has_spark(), "the DSpark draft drafts a block at a time (draft_block)");
+        let _step = quiet::step();
         let be = self.hp.n_embd;
         // Main model's embedding of `tok`, scaled as its input is.
         {

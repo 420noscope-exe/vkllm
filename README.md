@@ -152,7 +152,7 @@ is in [docs/reference.md](docs/reference.md).
 | `pull <model>` | download from Ollama's registry (`qwen2.5:0.5b`, `user/model:tag`) or [Hugging Face](#models-from-hugging-face) (`hf.co/org/repo:Q4_K_M`, or a link); resumes and verifies sha256. `--list` shows a Hugging Face repository's quantizations |
 | `list` | downloaded models, with their architecture (`*` marks ones not supported yet) |
 | `run <model> [prompt]` | chat (or one prompt); `--system`, `--raw`, `--think true\|false\|low\|medium\|high`, `--temperature`, `--seed`, `-n`, `--ctx`, `-v` timings, `--profile` per-kernel GPU time (`VKLLM_DEBUG_PROMPT=1` prints the rendered prompt), `--image photo.jpg` (models that [take images](#asking-about-images); `--audio speech.wav` for those that [take audio](#asking-about-audio)). Image models: `--width`, `--height`, `--steps`, `--seed`, `-o file.png` (`VKLLM_IMAGE_SYNC=1` waits for each piece of GPU work, prints the slowest per stage and names the stage that fails) |
-| `serve` | Ollama-compatible server (`--host`, `--ctx`, `--batch`, `--keep-alive`, `--gpu`, `--split`, `--placement`, `--no-host-memory`) |
+| `serve` | Ollama-compatible server (`--host`, `--ctx`, `--batch`, `--keep-alive`, `--max-models`, `--gpu`, `--split`, `--placement`, `--no-host-memory`) |
 | `bench <model>` | prompt-processing and generation speed (best/median of `-r` runs) |
 | `inspect <model\|file.gguf> [--tensors]` | GGUF metadata and tensor types |
 | `link <name> <file.gguf>` | give a GGUF file kept elsewhere (or the first of a split model's files) a name in the model store, without copying it (`--draft`, `--projector`, `--digest`) |
@@ -177,8 +177,8 @@ and address:
   device's speed, and save them as the defaults that `vkllm serve` and
   `vkllm run` use.
 * **Server**: start and stop `vkllm serve` (address, context length,
-  keep-alive) and watch what it prints. **Open log folder** shows the log files
-  for [bug reports](#reporting-a-problem).
+  keep-alive, models at once) and watch what it prints. **Open log folder**
+  shows the log files for [bug reports](#reporting-a-problem).
 * **Models**: choose the model folders (where models are read from and
   which one downloads go to; read-only drives work), list and delete models,
   pull them from Ollama's registry or [Hugging Face](#models-from-hugging-face)
@@ -216,8 +216,9 @@ one device (the first of `--gpu`, else the GPU with the most free memory) with
 `Q8_A` format) and needs about 12 GB, so it is placed across GPUs like an LLM:
 text encoder, then transformer layers, then VAE, each GPU filled to 85% of its
 free memory, the hidden state handed over once per step. Both decode large
-images in overlapping 512-pixel tiles so memory stays flat. Like LLMs, an
-image model is unloaded when another model loads. Details:
+images in overlapping 512-pixel tiles so memory stays flat. In the server, an
+image model has the GPUs to itself: other models are unloaded first, and it is
+when another one loads. Details:
 [docs/reference.md](docs/reference.md#image-generation).
 
 ### Asking about images
@@ -368,8 +369,8 @@ details.
 ## Ollama API compatibility
 
 `vkllm serve` listens on `$OLLAMA_HOST` (default `127.0.0.1:11434`) and honours
-`OLLAMA_CONTEXT_LENGTH`, `OLLAMA_KEEP_ALIVE` and `OLLAMA_ORIGINS`. It reports
-Ollama version 0.12.6.
+`OLLAMA_CONTEXT_LENGTH`, `OLLAMA_KEEP_ALIVE`, `OLLAMA_MAX_LOADED_MODELS` and
+`OLLAMA_ORIGINS`. It reports Ollama version 0.12.6.
 
 | endpoint | status |
 |---|---|
@@ -396,11 +397,12 @@ MiniCPM5's (see the
 `tojson` (`ensure_ascii`, `indent`, `separators`, `sort_keys`) and tools in
 Ollama's key order.
 
-Behaviour follows Ollama: one request runs at a time (others queue), a model
+Behaviour follows Ollama: several models can be loaded and answer [at the same
+time](#several-models-at-once), each one request at a time (others queue), a model
 stays loaded for `keep_alive` (default 5m; `0` unloads immediately, negative
 keeps it forever), an empty prompt just loads or unloads, KV-cache prefixes are
 reused between requests (up to 4 earlier caches of 256+ tokens are kept aside,
-in VRAM or else system memory, so a long chat survives Open WebUI's title, tag
+in VRAM or else free system memory, so a long chat survives Open WebUI's title, tag
 and follow-up requests in between), and a model created from another one with the same
 weights reuses the loaded GPU copy.
 
@@ -412,7 +414,28 @@ quickly. A prompt longer than the context keeps its start and end; when
 generation fills the context, the first `num_keep` tokens stay, the older half
 of the rest is dropped and generation continues (Ollama's context shift).
 
-Known gaps:
+### Several models at once
+
+The server keeps several models loaded and answers on all of them at the same
+time, for example an orchestrator and the agent model it calls. By default it
+finds out by itself: a second model is loaded beside the first if it fits in
+the VRAM that is left, and when two models keep taking each other's place, each
+is loaded for its share of the VRAM instead. If you know how many you want, say
+so, and they share from the first load on:
+
+```sh
+vkllm serve --max-models 2
+```
+
+Each model then goes onto GPUs of its own where it can, so that they don't slow
+each other down, with a shorter automatic context than a model alone gets
+(32K tokens each for two models on 48 to 95 GiB; `num_ctx` and `--ctx` still
+set any other). When a model doesn't fit beside the others, the one used least
+recently is unloaded. `--max-models 1` keeps one model at a time. `/api/ps`
+lists what is loaded. Details:
+[docs/reference.md](docs/reference.md#several-models-at-once).
+
+### Known gaps
 
 * **Images**: the models in [Asking about images](#asking-about-images)
   take them; others with vision in Ollama (MiniCPM-V, Qwen3-VL) answer
@@ -814,7 +837,8 @@ crates/
              json.rs      JSON-constrained sampling
              reference.rs CPU forward pass used by tests
   registry/  downloads from Ollama's registry and Hugging Face, and the model store
-  server/    HTTP/1.1 server, Ollama /api routes, OpenAI /v1 routes, model manager
+  server/    HTTP/1.1 server, Ollama /api routes, OpenAI /v1 routes, scheduler
+             (which models are loaded, several at once), model manager
   cli/       the `vkllm` binary
   ui/        the `vkllm-ui` desktop window (iced)
 docs/
@@ -863,7 +887,10 @@ VKLLM_TEST_DEVICE=1 cargo test --release -p engine --test kernels   # on another
   vocabulary, and MLX 4-bit → Q4_1 and 8-bit → Q8_A conversion against MLX's
   own dequantization;
 * `engine/tests/model.rs`: GPU logits vs. the CPU reference forward pass for
-  each downloaded model, batched vs. token-by-token runs, and VRAM release;
+  each downloaded model, batched vs. token-by-token runs, VRAM release, and
+  two models that compute at the same time (each gives what it gives alone);
+* `server/src/scheduler/tests.rs`: which models are loaded and unloaded, and
+  which requests run when, with pretend models (no GPU needed);
 * `engine/tests/tokenizer.rs`: round trips and known token ids, and Gemma 4
   and Gemma 3 against llama.cpp's Gemma 4 test vectors
   (`VKLLM_TEST_GEMMA4=<any gemma4 GGUF>`, `VKLLM_TEST_GEMMA3=<any gemma3 GGUF>`);

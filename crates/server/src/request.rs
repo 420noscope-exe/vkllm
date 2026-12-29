@@ -8,7 +8,7 @@ use engine::output::OutputParser;
 use engine::prompt::Think;
 use serde_json::Value;
 
-use crate::manager::{ApiError, Loaded, Manager, fim_tokens};
+use crate::manager::{About, ApiError, Loaded, fim_tokens};
 use crate::util::KeepAlive;
 
 pub enum Input {
@@ -98,186 +98,173 @@ fn tagged_images(input: &Input, images: &[String]) -> Result<Vec<Vec<u8>>, ApiEr
 /// Builds prompt text for the request. Returns (text, extra leading tokens).
 /// `images` are `/api/generate`'s (base64), for templates that place them.
 fn build_prompt(l: &Loaded, input: &Input, think: Option<&Think>, images: &[String]) -> Result<(String, Vec<u32>), ApiError> {
+    let About { name, format, system: default_system, .. } = &l.about;
     match input {
         Input::Chat { messages, tools } => {
             let mut msgs = messages.clone();
             if !msgs.iter().any(|m| m.role == "system")
-                && let Some(s) = &l.system
+                && let Some(s) = default_system
             {
                 msgs.insert(0, Message::new("system", s));
             }
-            Ok((l.format.chat(&msgs, tools.as_ref(), think).map_err(bad)?, Vec::new()))
+            Ok((format.chat(&msgs, tools.as_ref(), think).map_err(bad)?, Vec::new()))
         }
         Input::Prompt { prompt, suffix, system, template, raw, context } => {
             if *raw {
                 return Ok((prompt.clone(), context.clone()));
             }
-            let system = system.clone().or_else(|| l.system.clone()).unwrap_or_default();
+            let system = system.clone().or_else(|| default_system.clone()).unwrap_or_default();
             if let Some(t) = template {
                 let f = engine::prompt::PromptFormat::new(Some(t), None, "", "").map_err(bad)?;
                 return Ok((f.generate(&system, prompt, suffix, think, images).map_err(bad)?, context.clone()));
             }
-            if !suffix.is_empty() && !l.format.supports_suffix() {
+            if !suffix.is_empty() && !format.supports_suffix() {
                 // No template support: use the vocabulary's fill-in-the-middle tokens.
                 let Some((p, s, m)) = fim_tokens(&l.model.tokenizer) else {
-                    return Err(ApiError::bad(format!("{} does not support insert", l.name.display())));
+                    return Err(ApiError::bad(format!("{} does not support insert", name.display())));
                 };
                 return Ok((format!("{p}{prompt}{s}{suffix}{m}"), context.clone()));
             }
-            Ok((l.format.generate(&system, prompt, suffix, think, images).map_err(bad)?, context.clone()))
+            Ok((format.generate(&system, prompt, suffix, think, images).map_err(bad)?, context.clone()))
         }
     }
 }
 
-/// Runs the request, reporting progress through `send` (which returns false
-/// once the client has gone away, cancelling generation).
-pub fn run(mgr: &mut Manager, mut req: GenRequest, send: &mut dyn FnMut(Event) -> bool) -> Result<(), ApiError> {
+impl GenRequest {
+    /// Whether it asks for nothing: it then only loads the model.
+    fn is_empty(&self) -> bool {
+        match &self.input {
+            Input::Chat { messages, .. } => messages.is_empty(),
+            Input::Prompt { prompt, suffix, .. } => prompt.is_empty() && suffix.is_empty(),
+        }
+    }
+
+    /// Whether it asks for nothing and to keep the model for no time: it
+    /// then unloads the model.
+    pub fn unloads(&self) -> bool {
+        self.is_empty() && self.keep_alive == Some(KeepAlive::For(Duration::ZERO))
+    }
+}
+
+/// Runs the request on its model, which took `load` to load for it,
+/// reporting progress through `send` (which returns false once the client has
+/// gone away, cancelling generation).
+pub fn run(l: &mut Loaded, load: Duration, mut req: GenRequest, send: &mut dyn FnMut(Event) -> bool) -> Result<(), ApiError> {
+    // Loading counts towards the total, waiting for other requests doesn't.
     let t0 = Instant::now();
-    let empty = match &req.input {
-        Input::Chat { messages, .. } => messages.is_empty(),
-        Input::Prompt { prompt, suffix, .. } => prompt.is_empty() && suffix.is_empty(),
+    if req.is_empty() {
+        send(Event::Done(Done { reason: "load".into(), load, total: load, ..Default::default() }));
+        return Ok(());
+    }
+    if l.model.image_tags() {
+        // Models with a projector: any number of images, placed by `[img-N]` tags.
+        let images = tagged_images(&req.input, &req.images)?;
+        l.model.set_images(&images.iter().map(Vec::as_slice).collect::<Vec<_>>()).map_err(bad)?;
+    } else {
+        let images = place_images(&mut req.input, &req.images)?;
+        if !images.is_empty() && !l.model.supports_images() {
+            return Err(ApiError::bad(format!("{} does not support images", req.model)));
+        }
+        l.model.set_images(&images.iter().map(Vec::as_slice).collect::<Vec<_>>()).map_err(bad)?;
+    }
+    let caps_think = l.about.capabilities.contains(&"thinking");
+    if req.think.as_ref().is_some_and(Think::enabled) && !caps_think {
+        return Err(ApiError::bad(format!("\"{}\" does not support thinking", req.model)));
+    }
+    let think = if caps_think { req.think.clone() } else { None };
+    let gen_images = if l.model.image_tags() { &req.images[..] } else { &[] };
+    let (text, mut tokens) = build_prompt(l, &req.input, think.as_ref(), gen_images)?;
+    let raw = matches!(req.input, Input::Prompt { raw: true, .. });
+    let encoded = if tokens.is_empty() || l.model.image_tags() {
+        engine::prompt::encode_prompt(&l.model, &text).map_err(bad)?
+    } else {
+        l.model.tokenizer.encode(&text, false, true)
     };
-    // An empty request only loads (or, with keep_alive 0, unloads) the model.
-    if empty && req.keep_alive == Some(KeepAlive::For(Duration::ZERO)) {
-        mgr.resolve(&req.model)?;
-        if mgr.loaded.as_ref().is_some_and(|l| l.name.display() == registry::ModelName::parse(&req.model).map(|n| n.display()).unwrap_or_default()) {
-            mgr.unload();
+    tokens.extend(encoded);
+
+    let mut params = l.about.defaults.clone();
+    apply_options(&mut params, &req.options);
+    params.json = matches!(&req.format, Some(Value::String(s)) if s == "json") || matches!(&req.format, Some(Value::Object(_)));
+
+    let has_tools = matches!(&req.input, Input::Chat { tools: Some(Value::Array(a)), .. } if !a.is_empty());
+    let output = if raw { engine::output::OutputFormat::Plain } else { l.about.output };
+    params.special = output.needs_special();
+    let tool_defs = match &req.input {
+        Input::Chat { tools, .. } => tools.as_ref(),
+        _ => None,
+    };
+    let mut parser = OutputParser::with_format(
+        output,
+        caps_think && think.as_ref() != Some(&Think::Off) && !raw,
+        engine::output::OutputFormat::think_open(&text),
+        has_tools,
+    )
+    .with_tool_schemas(tool_defs);
+    let mut alive = true;
+    let streamed = l.model.stream_stats();
+    let g = generate(&mut l.model, &tokens, &params, &mut |s| {
+        let (thinking, content) = parser.push(s);
+        if !thinking.is_empty() || !content.is_empty() {
+            alive = send(Event::Delta { content, thinking });
         }
-        send(Event::Done(Done { reason: "unload".into(), total: t0.elapsed(), ..Default::default() }));
+        alive
+    })?;
+    if !alive {
+        runlog::note!("{}: client stopped reading after {} tokens; generation cancelled", req.model, g.stats.gen_tokens);
         return Ok(());
     }
-    let load = mgr.load(&req.model, &req.options)?;
-    if empty {
-        mgr.touch(req.keep_alive);
-        send(Event::Done(Done { reason: "load".into(), load, total: t0.elapsed(), ..Default::default() }));
+    runlog::note!(
+        "{}: {} prompt tokens ({} cached), {} generated, stopped by {:?}",
+        req.model, g.stats.prompt_tokens, g.stats.prompt_cached, g.stats.gen_tokens, g.reason
+    );
+    if let (Some(before), Some(now)) = (&streamed, &l.model.stream_stats()) {
+        runlog::note!("{}: {}", req.model, now.since(before));
+    }
+    let (thinking, content, calls) = parser.finish();
+    if (!thinking.is_empty() || !content.is_empty()) && !send(Event::Delta { content, thinking }) {
         return Ok(());
     }
-    let result = (|| -> Result<(), ApiError> {
-        let l = mgr.current();
-        if l.model.image_tags() {
-            // Models with a projector: any number of images, placed by `[img-N]` tags.
-            let images = tagged_images(&req.input, &req.images)?;
-            l.model.set_images(&images.iter().map(Vec::as_slice).collect::<Vec<_>>()).map_err(bad)?;
-        } else {
-            let images = place_images(&mut req.input, &req.images)?;
-            if !images.is_empty() && !l.model.supports_images() {
-                return Err(ApiError::bad(format!("{} does not support images", req.model)));
-            }
-            l.model.set_images(&images.iter().map(Vec::as_slice).collect::<Vec<_>>()).map_err(bad)?;
-        }
-        let caps_think = l.capabilities.contains(&"thinking");
-        if req.think.as_ref().is_some_and(Think::enabled) && !caps_think {
-            return Err(ApiError::bad(format!("\"{}\" does not support thinking", req.model)));
-        }
-        let think = if caps_think { req.think.clone() } else { None };
-        let gen_images = if l.model.image_tags() { &req.images[..] } else { &[] };
-        let (text, mut tokens) = build_prompt(l, &req.input, think.as_ref(), gen_images)?;
-        let raw = matches!(req.input, Input::Prompt { raw: true, .. });
-        let encoded = if tokens.is_empty() || l.model.image_tags() {
-            engine::prompt::encode_prompt(&l.model, &text).map_err(bad)?
-        } else {
-            l.model.tokenizer.encode(&text, false, true)
-        };
-        tokens.extend(encoded);
-
-        let mut params = l.defaults.clone();
-        apply_options(&mut params, &req.options);
-        params.json = matches!(&req.format, Some(Value::String(s)) if s == "json") || matches!(&req.format, Some(Value::Object(_)));
-
-        let has_tools = matches!(&req.input, Input::Chat { tools: Some(Value::Array(a)), .. } if !a.is_empty());
-        let output = if raw { engine::output::OutputFormat::Plain } else { l.output };
-        params.special = output.needs_special();
-        let tool_defs = match &req.input {
-            Input::Chat { tools, .. } => tools.as_ref(),
-            _ => None,
-        };
-        let mut parser = OutputParser::with_format(
-            output,
-            caps_think && think.as_ref() != Some(&Think::Off) && !raw,
-            engine::output::OutputFormat::think_open(&text),
-            has_tools,
-        )
-        .with_tool_schemas(tool_defs);
-        let mut alive = true;
-        let streamed = l.model.stream_stats();
-        let g = generate(&mut l.model, &tokens, &params, &mut |s| {
-            let (thinking, content) = parser.push(s);
-            if !thinking.is_empty() || !content.is_empty() {
-                alive = send(Event::Delta { content, thinking });
-            }
-            alive
-        })?;
-        if !alive {
-            runlog::note!("{}: client stopped reading after {} tokens; generation cancelled", req.model, g.stats.gen_tokens);
-            return Ok(());
-        }
-        runlog::note!(
-            "{}: {} prompt tokens ({} cached), {} generated, stopped by {:?}",
-            req.model, g.stats.prompt_tokens, g.stats.prompt_cached, g.stats.gen_tokens, g.reason
-        );
-        if let (Some(before), Some(now)) = (&streamed, &l.model.stream_stats()) {
-            runlog::note!("{}: {}", req.model, now.since(before));
-        }
-        let (thinking, content, calls) = parser.finish();
-        if (!thinking.is_empty() || !content.is_empty()) && !send(Event::Delta { content, thinking }) {
-            return Ok(());
-        }
-        if !calls.is_empty() && !send(Event::ToolCalls(calls)) {
-            return Ok(());
-        }
-        let s = &g.stats;
-        send(Event::Done(Done {
-            reason: match g.reason {
-                DoneReason::Length => "length".into(),
-                _ => "stop".into(),
-            },
-            context: g.context,
-            total: t0.elapsed(),
-            load,
-            prompt_eval_count: s.prompt_tokens - s.prompt_cached,
-            prompt_eval_duration: s.prompt_time,
-            eval_count: s.gen_tokens,
-            eval_duration: s.gen_time,
-        }));
-        Ok(())
-    })();
-    mgr.touch(req.keep_alive);
-    result
+    if !calls.is_empty() && !send(Event::ToolCalls(calls)) {
+        return Ok(());
+    }
+    let s = &g.stats;
+    send(Event::Done(Done {
+        reason: match g.reason {
+            DoneReason::Length => "length".into(),
+            _ => "stop".into(),
+        },
+        context: g.context,
+        total: load + t0.elapsed(),
+        load,
+        prompt_eval_count: s.prompt_tokens - s.prompt_cached,
+        prompt_eval_duration: s.prompt_time,
+        eval_count: s.gen_tokens,
+        eval_duration: s.gen_time,
+    }));
+    Ok(())
 }
 
-/// Embeds each input (mean pooling). Returns (vectors, total tokens, load time).
-pub fn embed(
-    mgr: &mut Manager,
-    model: &str,
-    inputs: &[String],
-    options: &Value,
-    truncate: bool,
-    keep_alive: Option<KeepAlive>,
-) -> Result<(Vec<Vec<f32>>, usize, Duration), ApiError> {
-    let load = mgr.load(model, options)?;
-    let result = (|| {
-        let l = mgr.current();
-        runlog::record!("{}: embedding {} texts", l.name.display(), inputs.len());
-        let mut out = Vec::with_capacity(inputs.len());
-        let mut total = 0;
-        for text in inputs {
-            let mut tokens = engine::prompt::encode(&l.model, text);
-            if tokens.len() > l.n_ctx {
-                if !truncate {
-                    return Err(ApiError::bad("input length exceeds the context length"));
-                }
-                tokens.truncate(l.n_ctx);
+/// Embeds each input (mean pooling). Returns (vectors, total tokens).
+pub fn embed(l: &mut Loaded, inputs: &[String], truncate: bool) -> Result<(Vec<Vec<f32>>, usize), ApiError> {
+    let n_ctx = l.model.n_ctx;
+    runlog::record!("{}: embedding {} texts", l.about.name.display(), inputs.len());
+    let mut out = Vec::with_capacity(inputs.len());
+    let mut total = 0;
+    for text in inputs {
+        let mut tokens = engine::prompt::encode(&l.model, text);
+        if tokens.len() > n_ctx {
+            if !truncate {
+                return Err(ApiError::bad("input length exceeds the context length"));
             }
-            if tokens.is_empty() {
-                return Err(ApiError::bad("empty input"));
-            }
-            total += tokens.len();
-            out.push(l.model.embed(&tokens)?);
+            tokens.truncate(n_ctx);
         }
-        Ok((out, total, load))
-    })();
-    mgr.touch(keep_alive);
-    result
+        if tokens.is_empty() {
+            return Err(ApiError::bad("empty input"));
+        }
+        total += tokens.len();
+        out.push(l.model.embed(&tokens)?);
+    }
+    Ok((out, total))
 }
 
 pub fn normalize(v: &mut [f32]) {

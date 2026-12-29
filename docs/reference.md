@@ -20,6 +20,7 @@ overview; this page is the complete list. Facts here are taken from the source
   * [Allocation blocks](#allocation-blocks)
     * [Finding a load crash](#finding-a-load-crash)
 * [Experts streamed from disk](#experts-streamed-from-disk)
+* [Several models at once](#several-models-at-once)
 * [Context length, truncation and context shift](#context-length-truncation-and-context-shift)
 * [Ring KV caches (Gemma 3 and 4, Inkling 2)](#ring-kv-caches-gemma-3-and-4-inkling-2)
 * [Recurrent state (Nemotron-H, Qwen 3.5, 3.6 and 4)](#recurrent-state-nemotron-h-qwen-35-36-and-4)
@@ -176,7 +177,9 @@ work on the memory bus); compare best or median of several reps.
 ### `vkllm serve`
 
 Serves the Ollama API and the OpenAI-compatible `/v1` routes (see the README
-for the endpoint list). One request runs at a time; others queue.
+for the endpoint list). Requests for one model run one at a time, in the order
+they came; requests for different loaded models run at the same time (see
+[Several models at once](#several-models-at-once)).
 
 | flag | default | meaning |
 |---|---|---|
@@ -187,6 +190,7 @@ for the endpoint list). One request runs at a time; others queue.
 | `--ctx <N>` | `$OLLAMA_CONTEXT_LENGTH`, config, `0` | Default context length; `0` = by VRAM. A request's `options.num_ctx` overrides it for that load. |
 | `--batch <N>` | `512` | Default prompt batch; `options.num_batch` overrides it. |
 | `--keep-alive <DUR>` | `$OLLAMA_KEEP_ALIVE`, config, `5m` | How long an idle model stays loaded. Seconds (`300`), or units `h`, `m`, `s`, `ms` combined (`1h30m`, `2.5s`); `0` unloads right after each request; any negative value keeps it forever. A request's `keep_alive` overrides it. |
+| `--max-models <N>` | `$VKLLM_MAX_MODELS`, `$OLLAMA_MAX_LOADED_MODELS`, config, `0` | How many models may be loaded [at once](#several-models-at-once). `0`: as many as fit in VRAM. `1`: a model is unloaded before the next one loads. `2` or more: at most that many, each loaded for its share of the VRAM from the start. |
 | `--no-host-memory` | off | Fail a load instead of putting weights, KV cache or scratch buffers in system memory when VRAM is full. |
 | `--validate` | off | Khronos validation layer. |
 | `--stream-experts <MODE>`, `--stream-ram <SIZE>`, `--stream-vram <SIZE>`, `--stream-core <TYPE>`, `--stream-mirror <FILE>` | see there | For every model the server loads: [Experts streamed from disk](#experts-streamed-from-disk). |
@@ -200,9 +204,11 @@ notices](#licensing-and-release-notices)).
 A request whose `num_ctx` differs from the loaded copy's reloads the model
 (`num_ctx` 0 matches whatever the loaded model got); `num_batch` only applies
 when a load happens anyway. A model created from another one with the same
-weights (`/api/create`) reuses the loaded GPU copy and KV cache. Loading
-another model, or an image model, unloads the current one first. A request
-that panics unloads the model so the next one starts clean.
+weights (`/api/create`) reuses the loaded GPU copy and KV cache. Another model
+is loaded beside the loaded ones when it fits in the VRAM they leave, else in
+the place of the one that was used least recently; an image model has the
+devices to itself. A request that panics unloads its model so the next one
+starts clean; the other models stay.
 
 ### `vkllm place <MODEL>`
 
@@ -220,6 +226,7 @@ legacy`), to show the numbers, and says so.
 | `--placement <RULE>` | `$VKLLM_PLACEMENT`, config, `auto` | The rule to pick by. |
 | `--ctx <N>` | `0` | Context length; `0` is automatic, as for `run`. |
 | `--batch <N>` | `512` | Prompt batch size, as for `run`. |
+| `--max-models <N>` | `0` | From 2 up: plan it as the first of this many models that share the devices, as `serve --max-models` does (see [Several models at once](#several-models-at-once)). |
 
 The first line names the rule and the reference request (`$VKLLM_PLACE_REQUEST`)
 and whether the draft model was left out because it fits nowhere beside the
@@ -230,7 +237,9 @@ context, the predicted prompt and generation speeds and the whole request's
 seconds, and why it lost (`N% slower than the fastest (fewer devices win
 within 3%)`, `N% faster than the pick, within the 3% where fewer devices
 win`, `N% slower than the pick`, `as fast as the pick (the selection order
-decides)`, or `more devices than the pick` under `fewest`). Under each, the memory it needs on each device and that device's
+decides)`, or `more devices than the pick` under `fewest`; with
+`--max-models`, also `a shorter context than the pick` and `N% faster than the
+pick, but it slows the other models down more`). Under each, the memory it needs on each device and that device's
 free memory. Device sets that can't hold the model follow with `-` and the
 reason. A model nothing holds ends with a line saying a load would place it by
 free memory, partly in system memory.
@@ -335,7 +344,8 @@ The last line is the address to report problems at.
 ### `vkllm-ui`
 
 The desktop window (see README). It saves `devices`, `split`, `placement`,
-`host`, `num_ctx` and `keep_alive` into the config file, and runs `vkllm
+`host`, `num_ctx`, `keep_alive` and `max_models` (the Server tab's **Models at
+once**, empty for automatic) into the config file, and runs `vkllm
 serve` (the binary next to it) as a child process, with `--placement` set to
 the Devices tab's choice.
 
@@ -444,6 +454,8 @@ User-facing:
 | `OLLAMA_HOST` | `serve` | address | Default `--host`. |
 | `OLLAMA_CONTEXT_LENGTH` | `serve` | integer | Default `--ctx` (ignored if not a number). |
 | `OLLAMA_KEEP_ALIVE` | `serve` | duration | Default `--keep-alive`. |
+| `VKLLM_MAX_MODELS` | `serve` | integer | Default `--max-models`; anything but a number is an error. |
+| `OLLAMA_MAX_LOADED_MODELS` | `serve` | integer | Default `--max-models` without `$VKLLM_MAX_MODELS` (ignored if not a number). |
 | `OLLAMA_ORIGINS` | `serve` | comma list | Extra allowed CORS origins; `*` allows all, a trailing `*` is a prefix match. Localhost, `127.0.0.1`, `0.0.0.0`, `[::1]` and `app://`, `file://`, `tauri://`, `vscode-webview://`, `vscode-file://` origins are always allowed; a request carrying any other `Origin` header gets 403. |
 | `OLLAMA_MODELS` | all commands | directory | An Ollama store searched read-only (as are `~/.ollama/models` and `/usr/share/ollama/.ollama/models`). |
 | `HF_TOKEN` | `pull`, `run`, `serve`, UI | access token | Hugging Face access token for gated and private repositories. This and the next three are the variables of Hugging Face's own tools; see [Models from Hugging Face](#models-from-hugging-face). |
@@ -549,7 +561,8 @@ Every key is optional:
   "placement": "auto",
   "host": "0.0.0.0:11434",
   "num_ctx": 8192,
-  "keep_alive": "30m"
+  "keep_alive": "30m",
+  "max_models": 2
 }
 ```
 
@@ -569,6 +582,7 @@ First match wins:
 | context | request `num_ctx`, `--ctx`, `$OLLAMA_CONTEXT_LENGTH`, config `num_ctx`, by VRAM | `--ctx`, by VRAM (bench: fixed) |
 | address | `--host`, `$OLLAMA_HOST`, config `host`, `127.0.0.1:11434` | |
 | keep-alive | request `keep_alive`, `--keep-alive`, `$OLLAMA_KEEP_ALIVE`, config, `5m` | |
+| models at once | `--max-models`, `$VKLLM_MAX_MODELS`, `$OLLAMA_MAX_LOADED_MODELS`, config `max_models`, `0` | |
 | model dirs | `--models`, `$VKLLM_MODELS`, config `models`, default | same |
 
 The default model directory is `$XDG_DATA_HOME/vkllm/models`
@@ -633,12 +647,15 @@ code, mostly the graphics driver, is logged by a signal handler (`SIGSEGV`,
 Windows, with the address, the thread's name (Linux) and up to 48 stack frames
 as `library+offset`: the library shows whose code it was, and `addr2line -Cfe
 vkllm <offset>` finds the line in a `vkllm` built from the same commit in the
-same way. A stack overflow shows as `SIGSEGV` with one frame repeating, then
-`SIGABRT`, on Linux and as `stack overflow` on Windows. The program then ends as
-it would have without the log, core dump included. Either way it prints where
-the log is and where to report it. Not caught: a program that is killed
-(`SIGKILL`, the Task Manager, Linux out of memory) and Windows' fail-fast exits
-(`abort`, a damaged heap); their logs just stop.
+same way. In `serve` the thread has the name of the model it runs (on Linux a
+crash in native code shows its first 15 characters), so with several models
+loaded the log shows which one it was. A stack overflow shows as `SIGSEGV` with
+one frame repeating, then `SIGABRT`, on Linux and as `stack overflow` on
+Windows. The program then ends as it would have without the log, core dump
+included. Either way it prints where the log is and where to report it. Not
+caught: a program that is killed (`SIGKILL`, the Task Manager, Linux out of
+memory) and Windows' fail-fast exits (`abort`, a damaged heap); their logs just
+stop.
 
 **On the disk.** Each line is written to the file at once, so it survives the
 program. Before a model is loaded the file is also flushed to the disk, so that
@@ -925,6 +942,10 @@ row alone. On two or more devices the prompt runs in micro-batches
 ([pipelined](#pipelined-prompts-across-devices)); in wave `w` device `i` works
 on micro-batch `w − i`, starting once the host has recorded the devices before
 it (`start_d`), and copies its input from host memory and its output back.
+
+**Other models.** A load beside other models, or for a share of the devices,
+also counts what the models cost each other: see [Several models at
+once](#several-models-at-once).
 
 **Loading.** The candidates are tried in their ranked order, with nothing
 allowed in system memory: one that fails to allocate (the free memory changed,
@@ -1267,11 +1288,133 @@ Tokens the model still has from the request before aren't read again, so a
 follow-up question only costs its own tokens. `serve --keep-alive` with a long
 time (or `-1`) keeps it loaded in between.
 
+## Several models at once
+
+`vkllm serve` keeps several models loaded, for example an orchestrator and the
+agent it calls, and lets them answer at the same time. Each model has a thread
+of its own, which loads it, runs its requests one after another and unloads
+it. A scheduler thread decides what they do (`crates/server/src/scheduler.rs`).
+
+**How many** is up to `--max-models`:
+
+* `0` (the default) loads as many as fit. A model that has the devices to
+  itself is loaded as ever, with the longest context they hold, which can
+  leave no room for a second one: it then takes the first one's place. If the
+  first is wanted again before its keep-alive would have ended, and the
+  weights of both fit in 90% of the devices' VRAM, vkllm takes it that they
+  are used together: from then on, until no model is left, each is loaded for
+  its share of the VRAM. So the first exchanges cost a few loads.
+* `2` or more loads at most that many, each for its share of the VRAM from the
+  first load on. Use this when you know how many models you want side by
+  side: there are no loads to find it out, and the first one leaves whole
+  devices to the others.
+* `1` unloads a model before the next one loads, as vkllm did before it could
+  load several.
+
+**A model's share.** With `n` models to share the VRAM, the automatic context
+(no `num_ctx`, no `--ctx`) is what a model alone gets with 1/n of the
+devices' VRAM (see [Context
+length](#context-length-truncation-and-context-shift)), but at least 16,384
+tokens, and never more than one alone gets. A model that is loaded beside
+others must fit with at least half of that (at least 4,096, and 32,768 is
+always enough), entirely in VRAM: it never goes partly to system memory, nor reads its experts from disk. If it
+doesn't fit, the log says what it needs and what is free, and another model
+makes room. An explicit `num_ctx` or `--ctx` is kept as given for every
+model, so a long one may leave no room for a second model.
+
+| VRAM of the devices | alone | two models | three models |
+|---|---|---|---|
+| 24 GiB | 32,768 | 16,384 (at least 8,192) | 16,384 (at least 8,192) |
+| 48 GiB | 262,144 | 32,768 (at least 16,384) | 16,384 (at least 8,192) |
+| 72 GiB | 262,144 | 32,768 (at least 16,384) | 32,768 (at least 16,384) |
+| 96 GiB | 262,144 | 262,144 (at least 32,768) | 32,768 (at least 16,384) |
+
+**Where they go.** Models on devices of their own don't slow each other down;
+on the same device, each submission waits for the other model's. [Automatic
+placement](#automatic-placement) counts that in:
+
+* The devices the loaded models use count as slower. A model keeps device `d`
+  busy for the share of its weights that is there, `busy_d` (added up over the
+  loaded models), and a candidate's GPU times on it count `1 + busy_d` times.
+* The candidate slows the loaded ones down as much: with `share_d` of its own
+  weights on device `d`, its score counts `1 + Σ_d busy_d · share_d` times.
+  For two models with half of their layers on each of two P40s that is 1.5
+  times as long; measured: 1.4 and 1.65 times.
+* While `m` more models are to come (`--max-models`), a candidate's part of
+  the devices is `1/(m + 1)`, by free memory. One on devices with more than
+  that leaves the others too few of their own: its score grows with it, up to
+  twice for one that uses all of them.
+* Only the candidates with the longest context compete, when the VRAM is
+  shared.
+
+`vkllm place --max-models 2 <model>` shows the result for the first model. A
+fixed `--split` puts every model on the devices as it says. With
+`--placement legacy`, layers follow the free memory, and the models meet on
+most devices.
+
+**Who makes room.** When a model doesn't fit beside the loaded ones:
+
+1. idle models give up the [snapshots](#kv-cache-prefix-reuse-and-snapshots)
+   of earlier prompts, and the load is tried again if that freed anything;
+2. the idle model that was used least recently is unloaded; if all of them are
+   answering, the least recently used one, once it is done. This repeats until
+   the new one fits or is alone. A model alone may use system memory or read
+   its experts from disk, as ever.
+
+A model that has to go still answers the requests that came before the one
+that needs its place, and none that came later: two models that don't fit
+together take turns in the order of their requests.
+
+**Models that need the devices to themselves**: [image
+models](#image-generation), and every model with `--stream-experts on` (which
+keeps experts in all the VRAM there is). They wait for the others to be done
+and unload them; the next model unloads them in turn. With `auto`, a
+mixture-of-experts model that doesn't fit beside the others is tried alone
+first, and [streams](#experts-streamed-from-disk) only if it doesn't fit then.
+
+**In the API.** `/api/ps` lists every loaded model, the one that stays longest
+first; `keep_alive` counts for each on its own, and `keep_alive` 0 unloads the
+model of that request only. The log names the devices and the neighbours at
+each load (`loaded gemma4:26b in 52.45s on device 4, context 32768, beside
+qwen3-coder:30b`). One model loads at a time, while the others go on
+answering. [Automatic placement](#automatic-placement)'s one-time
+measurements (a new device, or a new model on a type of device) need quiet
+devices: other models pause between two steps while they run (a few seconds
+each), so that the results that are kept are right. They also pause while a
+load times the kernels it can choose from on each device (well under a second,
+see [Kernel selection](#kernel-selection)).
+
+**Speed.** A GTX 1070, a GTX 1660 SUPER, an RX 590 and two P40s with
+`--max-models 2`: a new prompt of 2,100 tokens and 200 generated tokens, sent
+to each model alone and to both at the same time (both loaded all along).
+
+| loaded together | on | prompt tok/s, alone / both | generated tok/s, alone / both |
+|---|---|---|---|
+| qwen3-coder:30b | 1070, P40 | 554 / 618 | 43.7 / 44.0 |
+| gemma4:26b | other P40 | 537 / 563 | 32.1 / 32.2 |
+| qwen3.6:35b | 1070, 1660 SUPER, P40 | 603 / 633 | 36.3 / 36.1 |
+| qwen3-coder:30b | RX 590, other P40 | 454 / 471 | 42.3 / 42.7 |
+
+So two models on GPUs of their own cost each other nothing (the differences are
+noise). With qwen3-coder:30b and gemma4:26b both spread over the same two P40s
+instead, each ran at 51 to 72% of its speed alone. A model
+alone on all the devices reads prompts faster than one with half of them
+(qwen3-coder:30b: about 780 tok/s on both P40s): that, and the shorter
+context, is what `--max-models 2` costs while only one model is in use. With `0`
+the first model loses nothing, but one loaded beside it gets only what is left,
+even while the first is idle: gemma4:26b beside qwen3.6:35b read prompts at 555
+tok/s instead of 720 and generated 29 instead of 31. In exchange, going back to
+the first takes no loading (a minute or more here). `--max-models 1` is for
+those who use one model at a time and want all the devices for it. Three models
+(qwen3.6:35b, qwen3-coder:30b and gpt-oss:20b) also fit in these 72 GB (67 GiB) and
+answered together at 24, 30 and 36 tok/s, sharing some of the cards.
+
 ## Context length, truncation and context shift
 
 `n_ctx` 0 (the default) means: by total VRAM of the selected devices, like
 Ollama: 4,096 tokens under 24 GiB, 32,768 under 48 GiB, 262,144 above, never
-more than the model's training context, and at least 16. If the model and
+more than the model's training context, and at least 16. Models that [share the
+devices](#several-models-at-once) get what their share of the VRAM gives. If the model and
 that context's KV cache then don't fit in VRAM (each device's layers, KV
 cache and scratch, plus the output on the last one, within 95% of its free
 memory), the context is shrunk in steps of 1,024 to the largest that fits,
@@ -1355,7 +1498,10 @@ tag and follow-up requests):
 * a snapshot is restored when it shares at least 32 more tokens with the
   prompt than the current cache does;
 * snapshots covered by a longer one are dropped; past 4, the least recently
-  used goes; each lives in VRAM, else system memory, else isn't kept;
+  used goes; each lives in VRAM, else in system memory as long as an eighth of
+  that stays free, else in the place of the least recently used ones, else
+  isn't kept. A model that needs room beside others makes idle ones drop
+  theirs;
 * models with [ring caches](#ring-kv-caches-gemma-3-and-4-inkling-2) (Gemma 3 and 4,
   Inkling 2) keep no snapshots and reuse a prefix only within the ring's reach; models
   with a [recurrent state](#recurrent-state-nemotron-h-qwen-35-36-and-4) (Nemotron-H, Qwen 3.5, 3.6 and 4) keep no

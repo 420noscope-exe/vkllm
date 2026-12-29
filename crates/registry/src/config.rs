@@ -36,6 +36,10 @@ pub struct Config {
     /// Default keep-alive (as `serve --keep-alive`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_alive: Option<String>,
+    /// Default number of models loaded at once (as `serve --max-models`; 0
+    /// or not set: as many as fit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_models: Option<usize>,
 }
 
 impl Config {

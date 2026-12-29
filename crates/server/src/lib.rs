@@ -3,6 +3,9 @@
 //! Serves Ollama's native API (`/api/generate`, `/api/chat`, `/api/tags`,
 //! `/api/pull`, ...) and the OpenAI-compatible routes (`/v1/chat/completions`,
 //! ...) on Ollama's default address, so existing clients work unchanged.
+//!
+//! Each connection has a thread, which hands its request to the scheduler;
+//! that keeps one or several models loaded, each with a thread of its own.
 
 mod request;
 mod http;
@@ -10,12 +13,11 @@ mod image;
 mod manager;
 mod ollama;
 mod openai;
+mod scheduler;
 mod util;
 
 use std::net::{TcpListener, ToSocketAddrs};
-use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use engine::gpu::Instance;
@@ -23,7 +25,8 @@ use registry::Store;
 use serde_json::{Value, json};
 
 pub use manager::ServerConfig;
-use manager::{ApiError, Manager};
+use manager::{ApiError, Models};
+use scheduler::Scheduler;
 pub use util::{KeepAlive, parse_duration};
 
 /// The Ollama version we report; clients use it to detect features.
@@ -41,8 +44,6 @@ pub const SOURCE_URL: &str = env!("CARGO_PKG_REPOSITORY");
 /// by `GET /api/version`.
 pub const LICENSE: &str = env!("CARGO_PKG_LICENSE");
 
-type Job = Box<dyn FnOnce(&mut Manager) + Send>;
-
 /// The body of `GET /api/version`: Ollama's `version` (the API level clients
 /// check, [`OLLAMA_VERSION`]) plus vkllm's own version, [`LICENSE`] and
 /// [`SOURCE_URL`]. Ollama clients read only `version` and ignore the rest.
@@ -55,20 +56,14 @@ pub fn version_info() -> Value {
     })
 }
 
-/// Shared state of the HTTP threads: the model store and the queue of jobs
-/// for the single model worker thread.
+/// Shared state of the HTTP threads: the model store, and the scheduler that
+/// loads models and runs requests on them.
 pub struct Server {
     /// Where models are read from and pulled to.
     pub store: Store,
-    jobs: mpsc::Sender<Job>,
-    ps: Arc<Mutex<Vec<Value>>>,
+    cfg: ServerConfig,
+    models: Scheduler<Models>,
     origins: Vec<String>,
-}
-
-impl Server {
-    fn submit(&self, job: Job) {
-        let _ = self.jobs.send(job);
-    }
 }
 
 /// `OLLAMA_HOST`-style address: `host`, `host:port`, `:port`, with optional scheme.
@@ -123,7 +118,7 @@ impl Reply<'_> {
     }
 }
 
-/// Starts the worker thread and serves HTTP on `addr` until the process exits.
+/// Starts the scheduler and serves HTTP on `addr` until the process exits.
 pub fn serve(addr: &str, store: Store, cfg: ServerConfig, validation: bool) -> Result<()> {
     let ro = if store.writable() { "" } else { ", read-only here: pull, create, copy, delete and blob uploads fail" };
     runlog::note!("models: {} ({}{ro})", store.root.display(), store.origin.describe());
@@ -131,31 +126,13 @@ pub fn serve(addr: &str, store: Store, cfg: ServerConfig, validation: bool) -> R
         runlog::note!("        {} (read-only)", d.display());
     }
     let instance = Instance::new(validation)?;
-    let ps = Arc::new(Mutex::new(Vec::new()));
-    let (tx, rx) = mpsc::channel::<Job>();
-    let mut mgr = Manager::new(store.clone(), instance, cfg, ps.clone());
-    std::thread::Builder::new().name("model-worker".into()).spawn(move || {
-        loop {
-            let wait = mgr.deadline().map(|d| d.saturating_duration_since(Instant::now())).unwrap_or(Duration::from_secs(3600));
-            match rx.recv_timeout(wait) {
-                Ok(job) => {
-                    // A panic inside a request must not take the server down.
-                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&mut mgr)));
-                    if r.is_err() {
-                        runlog::note!("request panicked; unloading the model to reset state");
-                        mgr.unload();
-                    }
-                }
-                Err(RecvTimeoutError::Timeout) => mgr.expire(),
-                Err(RecvTimeoutError::Disconnected) => break,
-            }
-        }
-    })?;
+    let host = Models::new(store.clone(), instance, cfg.clone())?;
+    let models = Scheduler::start(host, cfg.max_models, cfg.keep_alive)?;
 
     let origins = std::env::var("OLLAMA_ORIGINS")
         .map(|s| s.split(',').map(|o| o.trim().to_owned()).filter(|o| !o.is_empty()).collect())
         .unwrap_or_default();
-    let server = Arc::new(Server { store, jobs: tx, ps, origins });
+    let server = Arc::new(Server { store, cfg, models, origins });
     let sock = addr.to_socket_addrs().with_context(|| format!("resolving {addr}"))?.next().context("no address")?;
     let listener = TcpListener::bind(sock).with_context(|| format!("listening on {sock} (is Ollama already running?)"))?;
     runlog::note!("Listening on {sock} (Ollama API {OLLAMA_VERSION} compatible)");

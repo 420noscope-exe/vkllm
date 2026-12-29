@@ -1,7 +1,7 @@
 //! End-to-end numerical checks on downloaded models (skipped when absent):
 //! GPU logits vs. the CPU reference, and batched vs. token-by-token runs.
 
-use engine::{LoadOptions, Model};
+use engine::{LoadOptions, Model, NoRoom, Sharing};
 
 /// GPU memory usage is process-wide, so these tests must not overlap.
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -73,6 +73,55 @@ fn unloading_returns_all_vram() {
         assert!(loaded > baseline + (100 << 20), "model memory not visible in the budget");
         assert!(after <= baseline + (4 << 20), "VRAM not returned after dropping the model");
     }
+}
+
+/// Two models on the same devices, each on a thread of its own, compute what
+/// each computes alone; and one that doesn't fit beside the other says so and
+/// leaves nothing behind.
+#[test]
+fn two_models_at_the_same_time() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let found: Vec<_> = ["qwen2.5:0.5b", "gemma3:270m", "smollm2:135m", "qwen3.5:0.8b"].into_iter().filter_map(|n| Some((n, model_path(n)?))).collect();
+    let [(a, path_a), .., (b, path_b)] = &found[..] else {
+        eprintln!("skipping: needs two small models");
+        return;
+    };
+    let inst = engine::gpu::Instance::new(false).unwrap();
+    // One at a time, then in one batch: single tokens take other kernels.
+    let run = |m: &mut Model| {
+        m.truncate(0);
+        let tokens = m.tokenizer.encode("The capital of France is Paris. The capital of Italy is", true, false);
+        let one = tokens.iter().map(|&t| m.eval(&[t]).unwrap().to_vec()).next_back().unwrap();
+        m.truncate(0);
+        (one, m.eval(&tokens).unwrap().to_vec())
+    };
+    let options = |sharing: Sharing| LoadOptions { n_ctx: 512, allow_host_memory: false, sharing, ..Default::default() };
+    let mut first = Model::load(&inst, path_a, &options(Sharing { models: 2, ..Default::default() })).unwrap();
+    let beside = Sharing { models: 2, others: 1, busy: first.device_shares() };
+    assert!((beside.busy.iter().map(|b| b.1).sum::<f64>() - 1.0).abs() < 1e-6);
+    let alone_a = run(&mut first);
+
+    // The second loads while the first computes.
+    let mut second = std::thread::scope(|s| {
+        let t = s.spawn(|| Model::load(&inst, path_b, &options(beside.clone())).unwrap());
+        while !t.is_finished() {
+            assert!(run(&mut first) == alone_a, "{a} changed while {b} loaded");
+        }
+        t.join().unwrap()
+    });
+    let alone_b = run(&mut second);
+    std::thread::scope(|s| {
+        s.spawn(|| (0..20).for_each(|i| assert!(run(&mut first) == alone_a, "{a} beside {b}, round {i}")));
+        s.spawn(|| (0..20).for_each(|i| assert!(run(&mut second) == alone_b, "{b} beside {a}, round {i}")));
+    });
+    drop(second);
+
+    // A context that no device holds, which a model alone would put in system memory.
+    let huge = LoadOptions { n_ctx: 1 << 28, allow_host_memory: true, ..options(beside) };
+    let err = Model::load(&inst, path_b, &huge).err().expect("doesn't fit");
+    eprintln!("{err:#}");
+    assert!(err.downcast_ref::<NoRoom>().is_some(), "{err:#}");
+    assert!(run(&mut first) == alone_a);
 }
 
 /// The GPU's penalized top-k candidates match a CPU selection over the full logits.

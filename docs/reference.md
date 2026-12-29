@@ -17,6 +17,7 @@ overview; this page is the complete list. Facts here are taken from the source
 * [Memory: weights, KV cache and scratch buffers](#memory-weights-kv-cache-and-scratch-buffers)
   * [Allocation blocks](#allocation-blocks)
     * [Finding a load crash](#finding-a-load-crash)
+* [Experts streamed from disk](#experts-streamed-from-disk)
 * [Context length, truncation and context shift](#context-length-truncation-and-context-shift)
 * [Ring KV caches (Gemma 3 and 4, Inkling 2)](#ring-kv-caches-gemma-3-and-4-inkling-2)
 * [Recurrent state (Nemotron-H, Qwen 3.5, 3.6 and 4)](#recurrent-state-nemotron-h-qwen-35-36-and-4)
@@ -31,12 +32,14 @@ overview; this page is the complete list. Facts here are taken from the source
   * [Qwen 4 (hyper-connections, Gated DeltaNet, QSA, Engram)](#qwen-4-hyper-connections-gated-deltanet-qsa-engram)
   * [MiniCPM5](#minicpm5)
   * [Inkling 2 Mini](#inkling-2-mini)
+  * [Amazon Ergo](#amazon-ergo)
   * [Llama 3.2 Vision](#llama-32-vision)
   * [Images through a vision projector](#images-through-a-vision-projector)
-  * [Weight layouts (Q4_K, Q6_K, IQ4_NL, NVFP4)](#weight-layouts-q4_k-q6_k-iq4_nl-nvfp4)
+  * [Weight layouts (Q4_K, Q6_K, IQ4_NL, IQ2_XXS, NVFP4)](#weight-layouts-q4_k-q6_k-iq4_nl-iq2_xxs-nvfp4)
   * [Gemma 4 mixture of experts (26B-A4B)](#gemma-4-mixture-of-experts-26b-a4b)
   * [Speculative decoding with Gemma 4's draft model](#speculative-decoding-with-gemma-4s-draft-model)
   * [Speculative decoding with Inkling 2's draft model](#speculative-decoding-with-inkling-2s-draft-model)
+  * [Speculative decoding with Ergo's draft model](#speculative-decoding-with-ergos-draft-model)
   * [Draft length](#draft-length)
   * [Multi-token prediction (Nemotron 3.5)](#multi-token-prediction-nemotron-35)
   * [Multi-token prediction (Qwen 3.5 and 3.6)](#multi-token-prediction-qwen-35-and-36)
@@ -103,6 +106,8 @@ or a path to a `.gguf` file. A name that isn't downloaded yet is pulled first.
 | `--steps <N>` | model's | Image models: denoising steps (clamped to 1..100). Default: 4 for FLUX.2 [klein], 9 for Z-Image-Turbo. |
 | `-o`, `--output <FILE>` | from prompt | Image models: PNG to write. Default: the first 40 characters of the prompt, lower-cased, non-alphanumerics as `-`, plus `.png`. |
 | `-i`, `--image <FILE>` (alias `--audio`) | none | [Llama 3.2 Vision](#llama-32-vision) and the models with a [vision projector](#images-through-a-vision-projector) (Qwen 3.5, 3.6 and 4, Gemma 3 and 4, LLaVA): a PNG, JPEG or WebP to ask about; for Gemma 4 E2B and E4B also a WAV, MP3 or FLAC file ([audio](#gemma-4-audio)). It goes with the first message, and again with the first after `/clear`. Other models refuse it. |
+| `--draft <FILE>` | the store's | Draft model for [speculative decoding](#speculative-decoding-with-ergos-draft-model) when `MODEL` is a `.gguf` file (models of the store bring their own). |
+| `--stream-experts <MODE>`, `--stream-ram <SIZE>`, `--stream-vram <SIZE>`, `--stream-core <TYPE>`, `--stream-mirror <FILE>` | see there | Mixture-of-experts models larger than VRAM: read experts from disk as they are needed, see [Experts streamed from disk](#experts-streamed-from-disk). |
 
 Other sampling options (top-k, top-p, penalties, stop strings, …) come from
 the model's Ollama `params` layer; `run` has no flags for them (the server
@@ -143,6 +148,7 @@ Measures prompt processing and generation speed. Runs one warm-up pass, then
 | `-n`, `--gen <N>` | `128` | Generated tokens per pass. |
 | `-r`, `--reps <N>` | `5` | Measured passes (must be at least 1). |
 | `--batch <N>` | `512` | Prompt batch size, as for `run`. |
+| `--draft <FILE>`, `--stream-…` | | As for `run`. |
 
 How it measures: the prompt is pseudo-random (xorshift, fixed seed) non-control
 tokens from the first 32,000 ids, so runs are repeatable. Each pass clears the
@@ -179,6 +185,7 @@ for the endpoint list). One request runs at a time; others queue.
 | `--keep-alive <DUR>` | `$OLLAMA_KEEP_ALIVE`, config, `5m` | How long an idle model stays loaded. Seconds (`300`), or units `h`, `m`, `s`, `ms` combined (`1h30m`, `2.5s`); `0` unloads right after each request; any negative value keeps it forever. A request's `keep_alive` overrides it. |
 | `--no-host-memory` | off | Fail a load instead of putting weights, KV cache or scratch buffers in system memory when VRAM is full. |
 | `--validate` | off | Khronos validation layer. |
+| `--stream-experts <MODE>`, `--stream-ram <SIZE>`, `--stream-vram <SIZE>`, `--stream-core <TYPE>`, `--stream-mirror <FILE>` | see there | For every model the server loads: [Experts streamed from disk](#experts-streamed-from-disk). |
 
 `GET /api/version` answers with Ollama's `version` (`0.12.6`, the Ollama API
 level vkllm matches; Ollama clients read only this), `vkllm` (vkllm's own
@@ -245,6 +252,27 @@ directory. Resumes partial downloads and verifies every blob's sha256. Blobs
 already in any model directory (including read-only ones) are not downloaded
 again. If the first directory is [read-only](#read-only-model-folders), it
 fails at once with a message saying how to add a writable one.
+
+### `vkllm link <NAME> <FILE.gguf>`
+
+Gives a GGUF file kept anywhere a name in the model store, so that the server
+and `vkllm-ui` can use it too, without copying it: the store gets a link to the
+file (a symbolic one; on Windows, where making those needs a privilege, else a
+hard link, which works on the same drive only) and a manifest. `vkllm rm`
+removes the link and leaves the file alone. If the file moves, link it again
+under the same name.
+
+| flag | meaning |
+|---|---|
+| `--draft <FILE>` | A draft model for [speculative decoding](#speculative-decoding-with-ergos-draft-model) that goes with it. |
+| `--projector <FILE>` | A [vision projector](#images-through-a-vision-projector) that goes with it. |
+| `--digest <SHA256>` | The model file's SHA-256, if you know it. The store names files by it, so without this flag the whole file is read once, which also shows how far it is. It is not checked. |
+
+A model split into several files can't be linked; run it by its path.
+
+```bash
+vkllm link ergo /mnt/ergo/Ergo-IQ2_XXS-Q2_K.gguf
+```
 
 ### `vkllm list` (alias `ls`)
 
@@ -356,6 +384,10 @@ User-facing:
 | `OLLAMA_KEEP_ALIVE` | `serve` | duration | Default `--keep-alive`. |
 | `OLLAMA_ORIGINS` | `serve` | comma list | Extra allowed CORS origins; `*` allows all, a trailing `*` is a prefix match. Localhost, `127.0.0.1`, `0.0.0.0`, `[::1]` and `app://`, `file://`, `tauri://`, `vscode-webview://`, `vscode-file://` origins are always allowed; a request carrying any other `Origin` header gets 403. |
 | `OLLAMA_MODELS` | all commands | directory | An Ollama store searched read-only (as are `~/.ollama/models` and `/usr/share/ollama/.ollama/models`). |
+| `VKLLM_STREAM_EXPERTS` | `run`, `bench`, `serve` | `auto`, `on`, `off` | Default `--stream-experts`. This and the next four are described under [Experts streamed from disk](#experts-streamed-from-disk); a value that can't be read is an error. |
+| `VKLLM_STREAM_RAM`, `VKLLM_STREAM_VRAM` | `run`, `bench`, `serve` | size, e.g. `16G` | Default `--stream-ram` and `--stream-vram`. |
+| `VKLLM_STREAM_CORE` | `run`, `bench`, `serve` | `auto`, `q8`, `file` | Default `--stream-core`. |
+| `VKLLM_STREAM_MIRRORS` | `run`, `bench`, `serve` | path list (`;` on Windows, `:` elsewhere) | Default `--stream-mirror`. |
 | `VKLLM_VISION` | `run`, `serve` | `0` | Don't load the [vision projector](#images-through-a-vision-projector) beside a model (Qwen 3.5, 3.6 and 4, Gemma 3 and 4, LLaVA, Inkling 2; saves its VRAM; requests with images or audio are then refused and `/api/show` drops `vision` and `audio`). Any other value or unset: load it when the model has one. |
 | `VKLLM_CROSS_IMAGES` | `run`, `serve` | positive integer, default `2` | [Llama 3.2 Vision](#llama-32-vision): room in the cross-attention caches for this many images in a row (image tokens next to each other, seen together), counted as full-size 4-tile images (a 1-tile image takes a quarter). Each costs about 210 MB of VRAM (11b); a group that doesn't fit is an error. |
 
@@ -370,7 +402,7 @@ Performance switches (read when a model loads; they apply per device):
 | `VKLLM_GEMV_ROWS` | `1`, `2`, `4` | Fix the matrix-vector rows per subgroup for every format (skips tuning). Any other value fails the load. |
 | `VKLLM_SMALL_MATMUL` | integer | Largest batch that uses the 32-token-tile matmul (default 32; `0` turns it off). Also the cut-off below which the 8-bit path is not used. |
 | `VKLLM_PIPELINE_CHUNK` | integer | Micro-batch size for [pipelined prompts](#pipelined-prompts-across-devices) on 2+ devices (default 128, or 256 for mixture-of-experts models; capped at `--batch`; `0` turns pipelining off). Read once per process. |
-| `VKLLM_DRAFT` | integer | [Speculative decoding](#speculative-decoding-with-gemma-4s-draft-model) with a draft model ([Gemma 4's](#speculative-decoding-with-gemma-4s-draft-model), [Inkling 2's](#speculative-decoding-with-inkling-2s-draft-model)) or a multi-token prediction head ([Nemotron 3.5](#multi-token-prediction-nemotron-35), [Qwen 3.5 and 3.6](#multi-token-prediction-qwen-35-and-36)): a fixed number of tokens drafted per round (at most 8 with Gemma 4's draft model, 7 with Inkling 2's, 4 with a head). Wins over the request's `draft_num_predict` option, which is instead the most a round drafts (the [draft length](#draft-length) tuner picks each round's count). Unset and without the option: up to 3 at temperature ≤ 0.5, off above. `0` loads neither the draft model nor a head. Qwen 3.5/3.6's head is loaded unless this is `0`; Nemotron 3.5's only when it is 1 or more. |
+| `VKLLM_DRAFT` | integer | [Speculative decoding](#speculative-decoding-with-gemma-4s-draft-model) with a draft model ([Gemma 4's](#speculative-decoding-with-gemma-4s-draft-model), [Inkling 2's](#speculative-decoding-with-inkling-2s-draft-model), [Ergo's](#speculative-decoding-with-ergos-draft-model)) or a multi-token prediction head ([Nemotron 3.5](#multi-token-prediction-nemotron-35), [Qwen 3.5 and 3.6](#multi-token-prediction-qwen-35-and-36)): a fixed number of tokens drafted per round (at most 8 with Gemma 4's draft model, 7 with Inkling 2's, 8 with Ergo's, 4 with a head). Wins over the request's `draft_num_predict` option, which is instead the most a round drafts (the [draft length](#draft-length) tuner picks each round's count). Unset and without the option: up to 3 at temperature ≤ 0.5, off above, but with Ergo's draft model up to 8 at any temperature. `0` loads neither the draft model nor a head. Qwen 3.5/3.6's head is loaded unless this is `0`; Nemotron 3.5's only when it is 1 or more. |
 
 Diagnostics:
 
@@ -380,7 +412,7 @@ Diagnostics:
 | `VKLLM_LOG_REQUESTS` | `serve`: print each request's method, path and first 4,000 characters of its body. |
 | `VKLLM_CPU_SAMPLING` | Any value but `0`: read back every logit and sample on the CPU (normally only the top-k candidates cross to the host). |
 | `VKLLM_PROFILE_SHAPES` | With `--profile`: name matrix products by `m×k×n` as well as kernel. |
-| `VKLLM_DRAFT_TIMING` | `run` and `serve` with a draft model or prediction head: print the time spent drafting and verifying, and the [draft length](#draft-length) tuner's step times and acceptance counts. |
+| `VKLLM_DRAFT_TIMING` | `run` and `serve` with a draft model or prediction head: print the time spent drafting and verifying, and the [draft length](#draft-length) tuner's step times and acceptance counts. `2` also prints each step of a draft model that tells its confidence (Ergo's): the drafts verified and accepted, the time, and the confidence in each. |
 | `VKLLM_PROFILE_PROMPT` | With `--profile`: also count prompt batches, which `--profile` otherwise skips. The "per generated token" averages then cover every batch (plain path only, not pipelined prompts). |
 | `VKLLM_IMAGE_SYNC` | Image models: wait for each piece of GPU work, print per-stage submissions, total and slowest time, and name the stage that fails. Slower. |
 | `VKLLM_VERBOSE` | Print [automatic placement](#automatic-placement)'s table of candidates at each load (as `vkllm place` shows it); total load time (LLM and image models); for Z-Image also the placement and each device's weights in VRAM and host memory; for models with a vision projector each image's token grid and encoder time (and each sound file's tokens and encoder time); for Llama 3.2 Vision each image's tokens and encoder time. |
@@ -429,9 +461,13 @@ Build, UI and tests:
 | `VKLLM_TEST_QWEN35_MTP=<file.gguf>` | `qwen35_mtp` test: a Qwen 3.6 GGUF with a multi-token prediction block (qwen3.6:27b or 35b), whole: with `VKLLM_TEST_QWEN35_MTP_REF`, the trunk's pick and the head's three drafts and their logits against llama.cpp (prompts in batches of 16 and of 512); greedy output with 1, 2 and 4 drafts against plain; and drafts with one wrong token at every place, after which the recurrent states and the head's cache must match a fresh run's. |
 | `VKLLM_TEST_QWEN35_MTP_REF=<dir>` | `qwen35_mtp` test: `ref.log` from llama.cpp's head run as its `draft-mtp` driver does (lines `IDS n: <ids>`, `NEXT <id>`, `DRAFTS: <ids>`) and `draft_logits.bin`, the head's f32 logits for each draft. Drafts must be llama.cpp's, logits within a tenth of their range (mean within a fiftieth). |
 | `VKLLM_TEST_GREEDY_MIN=<n>` | `qwen35`, `minicpm5`, `inkling`, `vision`, `audio` and `gemma4_e4b` tests: how many of llama.cpp's greedy tokens vkllm's continuation must repeat before it may part (default: all of them). A near-tie between two tokens, such as 0.06 apart in a logit range of 38, can flip with rounding. |
-| `VKLLM_TEST_DEVICES=<i,j>` | `qwen4`, `qwen35`, `vision`, `audio`, `gemma4_e4b`, `qwen35_mtp` and `placement` tests: the devices to load on (default: every usable one). |
+| `VKLLM_TEST_DEVICES=<i,j>` | `ergo`, `qwen4`, `qwen35`, `vision`, `audio`, `gemma4_e4b`, `qwen35_mtp` and `placement` tests: the devices to load on (default: every usable one). |
 | `VKLLM_TEST_PLACEMENT=a,b` | `placement` test: models (names in the model store, loaded with their draft models and projectors, or GGUF paths) to place automatically on `VKLLM_TEST_DEVICES`: the load must use the planned devices and layers with nothing in system memory, and give the same logits as `fewest`. |
 | `VKLLM_TEST_WINDOW=<n>` | Loading: overrides the sliding-window size of every windowed layer (tests use it to make Gemma 3's and 4's ring caches wrap on short inputs; it changes the model's output, so not for real use). |
+| `VKLLM_STREAM_MODELS=a,b` | `stream` test: mixture-of-experts models (names in the model store, or GGUF paths) that fit in VRAM. Each is loaded whole and with its [experts streamed](#experts-streamed-from-disk), and must give the same logits, bit for bit, for prompts in batches and for single tokens. (With `VKLLM_STREAM_CORE=q8` it prints what an 8-bit core changes instead.) |
+| `VKLLM_STREAM_VRAM_MB`, `VKLLM_STREAM_RAM_MB` | `stream` test: the room for experts in VRAM per device (default 1500) and in system memory (default 1000): small, so that experts come and go and large batches take several passes. |
+| `VKLLM_STREAM_DEVICES=<i,j>` | `stream` test: devices to split the layers over evenly (default: every usable one). |
+| `VKLLM_ERGO_KEEP=<dir>` | `ergo` test: keep the tiny random [Ergo](#amazon-ergo) model and draft model it makes, with its tokens (`ids.txt`), the CPU reference's logits (`logits.bin`, f32, one row per token) and drafts (`drafts.txt`), to check the reference against another engine. |
 | `VKLLM_GPTOSS_OLD`, `VKLLM_GPTOSS_NEW` | `gptoss_compat` test: the two gpt-oss conversions to compare. |
 | `VKLLM_TEMPLATE_DIR=<dir>` | `templates` test: directory of Ollama `*.template` files. |
 
@@ -736,7 +772,7 @@ Per device, in allocation order:
   tensors are split into chunks of whole experts of at most one
   [allocation block](#allocation-blocks) (64 MiB). Some formats
   are repacked on upload (unaligned blocks unpadded; Q4_K and Q6_K widened with
-  pre-multiplied scales, see [weight layouts](#weight-layouts-q4_k-q6_k-iq4_nl-nvfp4)).
+  pre-multiplied scales, see [weight layouts](#weight-layouts-q4_k-q6_k-iq4_nl-iq2_xxs-nvfp4)).
   Layer placement counts the widened sizes. Uploads go straight into mapped memory, or through a 32 MB
   staging buffer. If they don't fit in VRAM they go to host-visible system
   memory (computed on the GPU, slower) with a warning, unless `serve
@@ -802,6 +838,21 @@ Per device, in allocation order:
 Dropping a model frees all of it; allocations are checked against the heap
 budget (`VK_EXT_memory_budget`) first, so an oversized model fails cleanly.
 
+On NVIDIA cards everything in system memory that the GPU reads (staging
+buffers, inputs, whatever didn't fit in VRAM) is in *CPU-cached* memory
+(`pick_type` in `gpu/src/memory.rs`). The driver's uncached,
+write-combined kind was used until 2026-12, and is not safe to rely on: on a
+Tesla P40 with the Linux driver 580.178.04, a copy now and then found old
+zeros in place of what the CPU had just written, in whole 64-byte cache lines.
+Nothing reports that; a weight or an input is simply wrong. Loading a tiny
+model over and over and evaluating it gave wrong logits in 41 of 464 runs with
+uncached memory, and in none of 674 with cached memory.
+
+The same driver sometimes fails to create a device on such a card
+(`VK_ERROR_INITIALIZATION_FAILED`, with an `Xid 13` or `Xid 32` in the kernel
+log) and succeeds on the next try, so vkllm tries up to four times
+(`gpu/src/device.rs`).
+
 ### Allocation blocks
 
 Buffers created together (a device's weights, its KV cache, its scratch) are
@@ -818,7 +869,7 @@ cards, GTX 1070 and 1660 SUPER, driver 581.80), loading 20 GB models
 (gemma4:31b, deepseek-r1:32b) across all four cards then killed a card on the
 first copy into a fresh block, sometimes taking Windows down with it (bugcheck
 0x10E, video memory manager). 256 MiB blocks loaded them cleanly until the
-Q4_K/Q6_K blocks were widened on upload ([layouts](#weight-layouts-q4_k-q6_k-iq4_nl-nvfp4)),
+Q4_K/Q6_K blocks were widened on upload ([layouts](#weight-layouts-q4_k-q6_k-iq4_nl-iq2_xxs-nvfp4)),
 which changed the block sizes and brought the failure back for gemma4:31b;
 64 MiB blocks load it cleanly again, at the same speed, so 64 is the default
 now. `VKLLM_BLOCK_MB=<MiB>` sets another size, e.g. `VKLLM_BLOCK_MB=1024`
@@ -858,6 +909,117 @@ layer placement and the kernel timing at the end of each shard. It costs a
 disk flush per line, so loads get slower; unset, it costs nothing. Run the
 load detached from the terminal session so the process outlives it, e.g.
 `VKLLM_LOAD_TRACE=trace.txt vkllm run <model> Hello -n 8 -v`.
+
+## Experts streamed from disk
+
+A mixture-of-experts model uses a small part of its weights for each token:
+Amazon Ergo is 368 GB as a 2-bit GGUF, of which every token needs the same 42
+GB, or 22 GB once those are 8-bit, plus 504 of its 16,128 experts of 19.7 MB. vkllm can
+keep what every token needs (the *core*) on the GPUs and read experts from
+disk when a token is routed to them (`engine/src/model/stream.rs`,
+`engine/src/stream_io.rs`). The results are the same, bit for bit, as with all
+experts in VRAM and the core kept in the same types; only the speed differs.
+
+| flag | variable | default | meaning |
+|---|---|---|---|
+| `--stream-experts <MODE>` | `VKLLM_STREAM_EXPERTS` | `auto` | `auto`: when the model doesn't fit in the selected devices' VRAM. `on`: always (mixture-of-experts models only). `off`: never; what doesn't fit goes to system memory, as for other models. |
+| `--stream-ram <SIZE>` | `VKLLM_STREAM_RAM` | ¾ of what is free | Most system memory to cache experts in. `0` turns this cache off. The default leaves at least 6.4 GB free when loading. |
+| `--stream-vram <SIZE>` | `VKLLM_STREAM_VRAM` | what is left | Most VRAM per device to keep experts in. |
+| `--stream-core <TYPE>` | `VKLLM_STREAM_CORE` | `auto` | How the core is kept: `q8` converts its 16- and 32-bit matrices to 8-bit (Q8_0) as they are loaded, which leaves more room for experts, and `file` keeps them as they are in the file. `auto` is `q8` for Ergo and `file` for all others. |
+| `--stream-mirror <FILE>` | `VKLLM_STREAM_MIRRORS` | none | A copy of the model on another drive (of a split model, its first file), to read from both at once. Repeatable; the variable takes a path list. |
+
+Sizes are bytes, or have a unit: `16G`, `1500M` (powers of 1024).
+
+**An 8-bit core** halves what a 16-bit one takes. Ergo's is 42 GB, which would
+leave 48 GB of VRAM with 4 GB for experts; as 8-bit it leaves 23.5 GB. On 256
+tokens of text that cost nothing measurable: a mean loss of 1.195 against 1.199
+with the file's BF16, a Kullback-Leibler divergence of 0.0014 between the two
+and the same first choice for 253 of the tokens. Other models may mind more (on
+gpt-oss:20b the divergence was 0.09, and 4 of 26 first choices changed), so
+there it is only done when asked for.
+
+**What happens in a step.** Each device has a *bank* of expert slots in the
+VRAM the rest of its layers leaves free. After a layer's router has run, the
+GPU stops, the CPU looks up the experts chosen, and those not in a slot are
+uploaded, from the cache in system memory or as the drive delivers them, piece
+by piece, so that little is left to upload when the last one is read. The
+expert products then run on slot numbers instead of expert numbers. A prompt
+batch that needs more experts than there are slots to spare runs its products
+in several passes, each with the experts that are in.
+
+**Long prompts.** 512 tokens of text use about 84% of Ergo's experts, so batch
+after batch would read most of the model each time. Instead every layer takes
+up to 4,096 tokens (`WIDE_BATCH`), in pieces of `--batch`, before the next
+layer starts, and reads each of its experts once for all of them: they keep
+their slots until the last piece has passed, if there are enough. The hidden
+states wait in a buffer of their own between layers; everything else stays the
+size of one piece. This covers the architectures that run on the common
+transformer code (Ergo, gpt-oss, Qwen 3 MoE, Gemma 4 26B); the others, and
+Ergo with its draft model, take `--batch` tokens at a time, where a larger
+`--batch` helps in the same way for more VRAM.
+
+**Which experts stay** is decided by recent use: each use adds to an expert's
+score, and a use counts half after a number of tokens that follows the size of
+the caches: 3 times as many as they could hold all experts of (13 for Ergo with
+44 GB of cache), within 4 and 512. A new expert takes the slot of the one with
+the lowest score, so experts used once replace each other and those the text
+keeps coming back to stay. Replaying the experts Ergo picks for 1,024 tokens of
+text through caches that hold 14% of them, 36% of the uses need the drive with
+this rule, 52% when uses count half after 512 tokens, and 19% if the caches
+could see into the future. System memory holds the best of those the bank
+doesn't.
+If the file lists the experts to load first
+(`{arch}.expert_preload_order`), system memory is filled with those, then with
+others, in the background while nothing else is read.
+
+**System memory.** The cache gives memory back when other programs need it: it
+is checked once a second while the model runs, and keeps 1.6 GB free. Files are
+read past the operating system's own cache (`O_DIRECT` on Linux, unbuffered
+reads on Windows), which would only hold second copies.
+
+**Reading.** Eight threads read pieces of 2 MB, enough to get a drive's full
+speed. Each piece goes to the GPU as soon as it is there. With mirrors, each expert is read from the drive expected to deliver it
+first, going by the speed of each so far, so a slow drive helps without holding
+up a fast one. A RAID 0 of the drives does the same without a second copy.
+
+**Loading** reads the core through the operating system's cache, with a thread
+that stays up to 256 MB ahead (`ReadAhead` in `gguf/src/lib.rs`), so that the
+drive goes on while weights are converted to 8-bit and uploaded.
+
+**A failing drive.** A read is tried three times and then ends the request with
+an error that names the file; the model stays loaded and the next request tries
+again. Weights the model reads later on (rows of the token embedding) aren't
+read through a memory mapping either, since a mapped page a drive can't deliver
+would kill the process.
+
+**Placement.** All selected devices get layers in proportion to their free
+VRAM, so that each can hold about the same share of its layers' experts. A
+device with less than a quarter of the largest one's free VRAM is left out,
+unless `--gpu` names it: its buffers would take most of what it adds. An
+automatic context is at most 32,768 tokens, and its KV cache at most a tenth of
+the VRAM, because every token of it takes room from experts. `--ctx` sets
+another. `--split` sets the shares of the layers as for other models;
+`--placement` has no say.
+
+`run -v`, `bench` and the server's log say where the experts came from:
+
+```text
+experts: 40050 used, 39% in VRAM, 10% in system memory, 51% from disk (404.7 GB), waited 1155.4s; caching 23.0 GB in VRAM and 20.0 GB in system memory of 317.6 GB
+```
+
+**Speed** is the drive's as long as experts are missing. Ergo on two 24 GB cards
+with 32 GB of system memory, from a drive that reads 350 MB/s:
+
+| | |
+|---|---|
+| Loading | 2 minutes |
+| A prompt of 70 tokens | 7 minutes |
+| A prompt of 3,643 tokens | 20 minutes |
+| Each token of the answer | 12 seconds (6 of 10 experts were cached; the others are 4 GB) |
+
+Tokens the model still has from the request before aren't read again, so a
+follow-up question only costs its own tokens. `serve --keep-alive` with a long
+time (or `-1`) keeps it loaded in between.
 
 ## Context length, truncation and context shift
 
@@ -1637,6 +1799,52 @@ is in `engine/src/model/inkling.rs`, after llama.cpp's
   (see [matrix-vector kernels](#matrix-vector-kernels-and-rows-per-subgroup)),
   generation ran at 18.5 tokens/s.
 
+### Amazon Ergo
+
+`ergo`: 64 layers of 8,192 wide hidden states, the first dense and the rest
+with 256 experts (8 per token) and a shared one, a vocabulary of 262,144 and
+about 1.1 trillion weights. It needs its [experts streamed from
+disk](#experts-streamed-from-disk) on anything but a very large machine. Text
+only, like the model itself. The graph follows llama.cpp's
+(`engine/src/model/ergo.rs`):
+
+* **Norms**: every sub-block's input and output are RMS-normed, and each
+  residual is scaled per channel. The norms have no epsilon to speak of
+  (1e-12).
+* **Attention**: 64 heads of 128 with 8 key/value heads, queries and keys
+  RMS-normed per head. Three layers of four look back 512 tokens, with RoPE;
+  every fourth sees the whole context and has no positional encoding.
+* **Feed-forward**: `down(relu(up(x))²)`, no gate. An expert is 4,096 wide,
+  the shared one 8,192, the dense layer 32,768.
+* **Routing**: sigmoid weights; the 8 best after adding a bias per expert,
+  whose own weights are then divided by their sum and scaled by √8. Each
+  expert's output goes through an RMS norm with weights of its own before it is
+  added.
+
+Two conversions exist, and both load: llama.cpp's, and antirez's
+(`antirez/ergo-gguf`), which names some tensors differently, fuses the query,
+key and value matrices, and keeps the original model's residual gates where
+llama.cpp's has the two scales each stands for (`normalize` turns them into
+those). `antirez/ergo-gguf`'s `Ergo-IQ2_XXS-Q2_K.gguf` (368 GB) is the one the
+speeds here are measured with: experts IQ2_XXS and Q2_K, the core BF16 (kept
+as 8-bit unless `--stream-core file` is given), the token embedding F32 (8.6 GB, never
+loaded: its rows are read as they are needed).
+
+**Prompts** are rendered by `engine/src/prompt/ergo.rs`, with Amazon's
+default system prompt when there is none. Thinking is on unless `--think
+false` (or the API's `think: false`); tools are offered and called in the
+model's own format, and `engine/src/output.rs` separates the reasoning, the
+answer and the tool calls.
+
+**The tokenizer** (`engine/src/tokenizer.rs`) is a byte-fallback BPE over
+whole lines of text with `▁` for spaces, and splits text as the model's own
+`tokenizer.json` does.
+
+The `ergo` test makes a tiny random model in both conversions and checks its
+logits against a CPU reference written out in the test, with the experts in
+VRAM and streamed, and with the core as in the file and as 8-bit. llama.cpp
+gives the same logits for that model to within 0.1% of their range.
+
 ### Llama 3.2 Vision
 
 Architecture `mllama` (llama3.2-vision:11b), following Meta's reference
@@ -2061,7 +2269,7 @@ the image encoder. vkllm runs it as llama.cpp's `mtmd` does (code in
   tokens; the MP3 (a reading about a 1969 newspaper) the same 24. Not yet: `/v1/audio/transcriptions` and `/v1/audio/translations`
   (Ollama's speech-to-text routes).
 
-### Weight layouts (Q4_K, Q6_K, IQ4_NL, NVFP4)
+### Weight layouts (Q4_K, Q6_K, IQ4_NL, IQ2_XXS, NVFP4)
 
 The matrix-vector kernels for the K-quants were limited by their decoding
 arithmetic, not by memory (on a GTX 1070, Q4_K read at 170 GB/s and Q6_K at
@@ -2083,7 +2291,12 @@ tok/s instead of 38.0. VRAM for those tensors grows by 11% (Q4_K) and 7%
 (Q6_K).
 
 IQ4_NL is repacked like Q4_0 (block bodies first, then the f16 scales
-packed two per word). NVFP4 (64-element blocks: four unsigned E4M3 scales,
+packed two per word). So is IQ2_XXS (256-element blocks of 66 bytes, 2.06 bits
+per weight): each 8 weights are an index into a codebook of 256 patterns of
+magnitudes (8, 25 or 43) and 7 sign bits, the eighth making the number of
+negative ones even, and each 32 weights share a 4-bit scale. The codebook is
+llama.cpp's; kernels copy it to workgroup memory first
+(`shaders/quant/iq2_xxs.wgsl`). NVFP4 (64-element blocks: four unsigned E4M3 scales,
 one per 16 elements, then 32 bytes of e2m1 codes, 36 bytes in all) is
 uploaded unchanged; robit's Inkling 2 conversions add an F32 scale per
 expert (`ffn_*_exps.scale`), applied to each expert's product.
@@ -2249,6 +2462,43 @@ or 1, at 21.2–22.1 (through `serve`, where its measurements carry over
 between requests, 21.1–21.5 against 21.2–21.3 without the draft and
 21.2–21.8 with one). The draft costs about 1 GB of VRAM on the last device.
 
+### Speculative decoding with Ergo's draft model
+
+Ergo's DSpark draft model (`Ergo-dspark-Q8_0.gguf`, 3.4 GB) is a separate
+file: `vkllm run Ergo-IQ2_XXS-Q2_K.gguf --draft Ergo-dspark-Q8_0.gguf`. It is
+5 layers like the main model's dense one (`dflash`, `engine/src/model/spark.rs`), and
+is loaded onto the last device, where it takes the room of about 180 experts.
+
+* **Features**: it reads the hidden states going into layers 2, 17, 32, 47 and
+  62 of every token the main model runs, side by side, through one projection
+  (`fc`) and an RMS norm. Each of its layers turns that into keys and values in
+  its own cache. The main model's layers are spread over the devices, so each
+  copies the states of its own to host memory, and the draft model takes them
+  in after the batch, 128 tokens at a time.
+* **A block** drafts up to 8 tokens in one submission: a row with the token
+  sampled last and rows with the mask token, attending to the cache and to
+  each other without a causal mask, then the main model's output matrix.
+* **The Markov head** picks the drafts one after the other, adding to a row's
+  logits a bias that depends on the token before (`markov_w2 · markov_w1[token]`).
+* **The confidence head** estimates for each draft how likely the main model is
+  to accept it if it accepted those before.
+* **Large values**: the weights were trained in BF16, and the last layers'
+  attention values reach beyond 100,000, more than the f16 the KV caches hold
+  (65,504). They are cached divided by 256 (`vnorm` 2 of `qk_rope_store`), and
+  attention's output is multiplied by it again.
+
+The main model then verifies the drafts in one batch, as with [Inkling 2's
+draft model](#speculative-decoding-with-inkling-2s-draft-model).
+
+**It doesn't pay while experts come from a drive.** Writing a short function
+and explaining it, 45 of 50 drafts were accepted, and yet tokens came no faster
+than without the draft model: the drive is what everything
+waits for, and each drafted token needs its own experts from it (a step that
+verifies 8 drafts took 7 times as long as one without any). It also takes the
+VRAM of about 180 experts, and keeps long prompts from being read [layer by
+layer](#experts-streamed-from-disk). It is for machines that hold the experts
+in memory.
+
 ### Draft length
 
 How many tokens pay to draft depends on the model, the hardware and the
@@ -2273,6 +2523,17 @@ model's `draft_num_predict`, else 3 at temperature ≤ 0.5):
 * what it measured stays with the loaded model, so the next request starts
   from it (the acceptance counts at reduced weight, at most 16 tries' worth:
   the next text may be different, or at another temperature).
+
+Ergo's draft model tells how sure it is of each draft, so its count is picked
+otherwise (`DraftTuner::keep`): it always drafts the most (8, or the
+`draft_num_predict` option), which next to reading experts from disk costs
+nothing, then only the first drafts of the block that are worth it are
+verified: the count `n` with the most expected tokens per second,
+`(1 + p₁ + p₁p₂ + …) / (1 + c · n)`. The chances `p` are the confidences,
+scaled by how the last ones turned out (which also covers temperature), and
+`c`, what one more token adds to a step, comes from a line fitted to the
+steps' times (0.6 of a step without drafts before any were timed: a token
+shares few of its experts with its neighbours).
 
 `VKLLM_DRAFT_TIMING=1` prints the step times and acceptance counts after
 each response. Measured over four prompts (code, a story, an explanation, a

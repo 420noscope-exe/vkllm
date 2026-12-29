@@ -3,15 +3,19 @@
 // The weight tensor holds all experts' rows back to back (expert e owns rows
 // e*m .. (e+1)*m); this chunk holds experts e0 .. e1. One workgroup row (y)
 // per pair, so the expert is uniform within a workgroup.
+//
+// Streamed experts (see model/stream.rs) list the pairs of each chunk, sorted
+// by expert, after the ids: workgroup row y then takes the pair IDS[e1 + y],
+// and a dispatch covers only the pairs whose experts this chunk holds.
 struct Params {
     m: u32,        // rows per expert
     k: u32,        // row length
-    pairs: u32,    // tokens * experts used
+    pairs: u32,    // tokens * experts used; with flag 2, the pairs in the list
     d_off: u32,
     x_div: u32,    // pairs per input row (experts used for gate/up, 1 for down)
     e0: u32,       // first expert in this weight chunk
-    e1: u32,       // one past the last
-    flags: u32,    // 1: add bias
+    e1: u32,       // one past the last; with flag 2, where the pair list starts in IDS
+    flags: u32,    // 1: add bias, 2: take pairs from a list
 }
 var<immediate> P: Params;
 
@@ -37,9 +41,13 @@ fn main(
     @builtin(local_invocation_index) li: u32,
 ) {
     quant_init(li);
-    let pair = wg.y;
+    let listed = (P.flags & 2u) != 0u;
+    var pair = wg.y;
+    if (listed) {
+        pair = IDS[P.e1 + wg.y];
+    }
     let e = IDS[pair];
-    if (pair >= P.pairs || e < P.e0 || e >= P.e1) {
+    if (e < P.e0 || (!listed && (pair >= P.pairs || e >= P.e1))) {
         return;
     }
     let bpr = P.k / QK;

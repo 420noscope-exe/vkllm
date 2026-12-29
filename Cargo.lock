@@ -880,6 +880,7 @@ dependencies = [
  "gpu",
  "half",
  "image",
+ "libc",
  "memmap2",
  "minijinja",
  "minijinja-contrib",
@@ -3588,6 +3589,7 @@ dependencies = [
  "registry",
  "serde_json",
  "server",
+ "sha2",
 ]
 
 [[package]]

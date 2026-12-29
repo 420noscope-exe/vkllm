@@ -266,7 +266,9 @@ pub fn generate(model: &mut Model, prompt: &[u32], params: &GenerateParams, on_t
 /// drafting off; at most [`Model::max_draft`].
 /// Without either, it drafts up to 3 only at temperature ≤ 0.5: on
 /// gemma4:31b that made greedy code 26% faster, while at temperature 1 too
-/// few drafts were accepted to pay for verifying them.
+/// few drafts were accepted to pay for verifying them. A draft model that
+/// tells how sure it is (Ergo's) drafts as many as it can at any temperature,
+/// since [`DraftTuner::keep`] then drops those not worth verifying.
 /// Returns the count and whether it is fixed.
 fn draft_tokens(model: &Model, params: &GenerateParams, sampler: &Sampler, k: usize) -> Option<(usize, bool)> {
     let window = sampler.penalty_window()?;
@@ -276,6 +278,7 @@ fn draft_tokens(model: &Model, params: &GenerateParams, sampler: &Sampler, k: us
     let (n, fixed) = match (std::env::var("VKLLM_DRAFT").ok().and_then(|v| v.parse::<usize>().ok()), params.draft) {
         (Some(n), _) => (n, true),
         (None, Some(n)) => (n, params.draft_fixed),
+        _ if model.draft_tells_confidence() => (model.max_draft(), false),
         _ if sampler.params.temperature <= 0.5 => (3, false),
         _ => (0, false),
     };
@@ -293,7 +296,23 @@ pub struct DraftStats {
     /// For draft i (from 0): (accepted, tried), tried only when the drafts
     /// before it were accepted.
     acc: Vec<(f64, f64)>,
+    /// With a draft model that tells its confidence ([`DraftTuner::keep`]):
+    /// decayed sums over the steps of 1, n, n², seconds and n · seconds, for
+    /// the line that step time follows in the count n of drafts verified.
+    line: [f64; 5],
+    /// Decayed sums of (accepted, the confidence in) the drafts tried.
+    trust: (f64, f64),
 }
+
+/// Share of a step's time that verifying one draft more is taken to add
+/// before steps were timed: most of a token's experts are its own.
+const DRAFT_COST: f64 = 0.6;
+/// Steps' worth of weight that guess keeps beside the measured times.
+const LINE_PRIOR: f64 = 4.0;
+/// What each step leaves of the weight of those before it.
+const LINE_DECAY: f64 = 0.97;
+/// What each tried draft leaves of the weight of those before it.
+const TRUST_DECAY: f64 = 0.98;
 
 /// Picks how many tokens to draft each step of speculative decoding: the count
 /// expected to give the most tokens per second, from each count's measured
@@ -310,6 +329,10 @@ pub struct DraftStats {
 /// drafts cost 31% of plain decoding's speed at temperature 1, where the
 /// tuner settles on one or none. A fixed count (`$VKLLM_DRAFT`) is used as
 /// is.
+///
+/// A draft model that tells how sure it is of each draft (Ergo's) always
+/// drafts the most, which costs it next to nothing, and [`DraftTuner::keep`]
+/// decides from that how many of them are worth verifying.
 pub struct DraftTuner {
     max: usize,
     fixed: bool,
@@ -381,6 +404,70 @@ impl DraftTuner {
         b
     }
 
+    /// The most drafts a step may have.
+    pub fn max(&self) -> usize {
+        self.max
+    }
+
+    /// What verifying one more draft adds to a step's time, as a share of a
+    /// step without drafts: from the line fitted to the steps so far, which
+    /// counts as much as [`LINE_PRIOR`] steps would at [`DRAFT_COST`].
+    fn draft_cost(&self) -> f64 {
+        let [w, n, nn, t, nt] = self.stats.line;
+        if w < 1.0 {
+            return DRAFT_COST;
+        }
+        // Imagined steps with none and with `max` drafts, on a line through
+        // the measured mean, keep the fit sensible until counts vary.
+        let (mean_n, mean_t, m) = (n / w, t / w, self.max as f64);
+        let base = mean_t / (1.0 + DRAFT_COST * mean_n);
+        let (w, n, nn) = (w + LINE_PRIOR, n + LINE_PRIOR / 2.0 * m, nn + LINE_PRIOR / 2.0 * m * m);
+        let full = base * (1.0 + DRAFT_COST * m);
+        let (t, nt) = (t + LINE_PRIOR / 2.0 * (base + full), nt + LINE_PRIOR / 2.0 * m * full);
+        let slope = (w * nt - n * t) / (w * nn - n * n);
+        let at0 = (t - slope * n) / w;
+        if slope <= 0.0 || at0 <= 0.0 { DRAFT_COST } else { slope / at0 }
+    }
+
+    /// How many of the drafts just made to verify, given how sure the draft
+    /// model is of each (`confidence`: the chance that it is accepted if
+    /// those before it are): the count that promises the most tokens per
+    /// second. Confidences are scaled by how they did so far.
+    pub fn keep(&self, confidence: &[f32]) -> usize {
+        if self.fixed {
+            return confidence.len();
+        }
+        let (a, c) = self.stats.trust;
+        let scale = (a + 4.0) / (c + 4.0);
+        let cost = self.draft_cost();
+        let (mut best, mut best_rate) = (0, 1.0);
+        let (mut reach, mut tokens) = (1.0, 1.0);
+        for (i, &p) in confidence.iter().enumerate() {
+            reach *= (p as f64 * scale).clamp(0.0, 1.0);
+            tokens += reach;
+            let rate = tokens / (1.0 + cost * (i + 1) as f64);
+            if rate > best_rate {
+                (best, best_rate) = (i + 1, rate);
+            }
+        }
+        best
+    }
+
+    /// [`DraftTuner::record`] for a step whose drafts [`DraftTuner::keep`] picked.
+    pub fn record_kept(&mut self, confidence: &[f32], a: usize, secs: f64) {
+        let n = confidence.len();
+        self.record(n, a, secs);
+        let x = n as f64;
+        for (sum, v) in self.stats.line.iter_mut().zip([1.0, x, x * x, secs, x * secs]) {
+            *sum = *sum * LINE_DECAY + v;
+        }
+        for (i, &p) in confidence.iter().enumerate().take(a + 1) {
+            let (acc, conf) = &mut self.stats.trust;
+            *acc = *acc * TRUST_DECAY + if i < a { 1.0 } else { 0.0 };
+            *conf = *conf * TRUST_DECAY + p as f64;
+        }
+    }
+
     /// Records a step with `n` drafts, `a` of them accepted, that took `secs`.
     pub fn record(&mut self, n: usize, a: usize, secs: f64) {
         self.steps += 1;
@@ -425,6 +512,9 @@ fn generate_spec(
     model.draft_seed(0)?;
     stats.prompt_time = t0.elapsed();
 
+    // Whether the draft model tells how sure it is of its drafts.
+    let sure = model.draft_tells_confidence();
+    let timing_steps = std::env::var("VKLLM_DRAFT_TIMING").as_deref() == Ok("2");
     let mut utf8 = Utf8Stream::default();
     let mut stop = StopFilter { stops: params.stop.iter().filter(|s| !s.is_empty()).cloned().collect(), pending: String::new() };
     let mut text = String::new();
@@ -458,12 +548,18 @@ fn generate_spec(
         if room < 2 {
             break DoneReason::Length;
         }
-        let nd = tuner.pick().min(room - 1);
+        let mut nd = if sure { tuner.max() } else { tuner.pick() }.min(room - 1);
         // Draft, then verify `next` + drafts in one batch.
         let mut batch = vec![next];
         let td = Instant::now();
+        let mut confidence = Vec::new();
         if nd > 0 {
             batch.extend(model.draft_block(next, nd)?);
+            if sure {
+                confidence.extend_from_slice(model.draft_confidence());
+                nd = tuner.keep(&confidence);
+                batch.truncate(1 + nd);
+            }
         }
         t_draft += td.elapsed();
         drafted += nd;
@@ -498,7 +594,14 @@ fn generate_spec(
             pick = sampler.sample_top(&sampler.penalize_top(&rows[a], &context));
         }
         accepted += a;
-        tuner.record(nd, a, t_step);
+        if sure {
+            if timing_steps {
+                eprintln!("draft step: {nd} of {} verified, {a} accepted, {t_step:.3} s, confidence {confidence:.2?}", confidence.len());
+            }
+            tuner.record_kept(&confidence[..nd], a, t_step);
+        } else {
+            tuner.record(nd, a, t_step);
+        }
         // Keep `next` and the accepted drafts in the cache; the row after
         // them seeds the next round.
         model.uncache(nd - a)?;
@@ -645,5 +748,47 @@ mod tests {
         let mut f = StopFilter { stops: vec!["<end>".into()], pending: String::new() };
         assert_eq!(f.push("a <"), ("a ".into(), false));
         assert_eq!(f.push("b"), ("<b".into(), false));
+    }
+
+    /// Runs `keep` on steps that take `1 + slope · n` seconds, with drafts
+    /// accepted as often as the confidence says times `truth`.
+    fn trained(slope: f64, truth: f64) -> DraftTuner {
+        let mut t = DraftTuner::new(8, false, DraftStats::default());
+        let mut seed = 1u32;
+        for i in 0..200 {
+            let conf = vec![0.8f32; [0, 2, 5, 8][i % 4]];
+            let mut a = 0;
+            while a < conf.len() {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                if (seed >> 8) as f64 / (1u32 << 24) as f64 >= 0.8 * truth {
+                    break;
+                }
+                a += 1;
+            }
+            t.record_kept(&conf, a, 1.0 + slope * conf.len() as f64);
+        }
+        t
+    }
+
+    #[test]
+    fn confidence_decides_the_drafts() {
+        let sure = [0.99, 0.95, 0.9, 0.5, 0.9];
+        // Before anything is timed: a draft must be likelier than its share of a step.
+        let fresh = DraftTuner::new(8, false, DraftStats::default());
+        assert_eq!(fresh.keep(&sure), 3);
+        assert_eq!(fresh.keep(&[0.3, 0.99]), 0);
+        assert_eq!(fresh.keep(&[]), 0);
+        // Verifying is found to cost little: more drafts pay; or a lot: none does.
+        let cheap = trained(0.05, 1.0);
+        assert!((cheap.draft_cost() - 0.05).abs() < 0.06, "{}", cheap.draft_cost());
+        assert!(cheap.keep(&sure) > 3);
+        let dear = trained(1.0, 1.0);
+        assert!((dear.draft_cost() - 1.0).abs() < 0.1, "{}", dear.draft_cost());
+        assert_eq!(dear.keep(&sure), 0);
+        // A draft model surer than it should be is believed less.
+        assert_eq!(trained(0.5, 1.0).keep(&[0.7]), 1);
+        assert_eq!(trained(0.5, 0.5).keep(&[0.7]), 0);
+        // A fixed count stays.
+        assert_eq!(DraftTuner::new(8, true, DraftStats::default()).keep(&[0.1, 0.1]), 2);
     }
 }

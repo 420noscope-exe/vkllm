@@ -47,7 +47,7 @@ const SCAN_MAX_STATE: usize = 128;
 const CONV_MAX: usize = 8;
 /// The smallest sum Nemotron-H's expert weights are divided by (llama.cpp
 /// clamps it to the smallest normal f16).
-const SIGMOID_ROUTE_FLOOR: f32 = 6.103515625e-5;
+pub(super) const SIGMOID_ROUTE_FLOOR: f32 = 6.103515625e-5;
 
 /// A Mamba2 mixer's weights and its recurrent state.
 pub(super) struct Mamba {
@@ -525,12 +525,14 @@ impl Shard {
             [(n as u32).div_ceil(64), 1, 1],
         )?;
         let sz = (n, kx, hp.n_expert);
-        Self::sort_experts(rec, k, q8, ma, &[&m.up_exps, &m.down_exps], n, hp.n_expert, kx)?;
-        Self::experts(rec, k, dummy, q8, sg, ma, &m.up_exps, None, &act.cur, &ma.gate, sz, kx as u32, false)?;
-        let gn = pairs as u64 * hp.n_ff_exp as u64;
-        let gp = GluParams { n: gn as u32, mode: 3, alpha: 0.0, limit: 0.0 };
-        rec.dispatch(&k.glu, &[ma.gate.whole(), dummy.whole()], gp.bytes(), groups_1d(gn, 256))?;
-        Self::experts(rec, k, dummy, q8, sg, ma, &m.down_exps, None, &ma.gate, &ma.down, sz, 1, false)?;
+        Self::with_experts(rec, k, q8, ma, &[&m.up_exps, &m.down_exps], sz, |rec| {
+            Self::experts(rec, k, dummy, q8, sg, ma, &m.up_exps, None, &act.cur, &ma.gate, sz, kx as u32, false)?;
+            let gn = pairs as u64 * hp.n_ff_exp as u64;
+            let gp = GluParams { n: gn as u32, mode: 3, alpha: 0.0, limit: 0.0 };
+            rec.dispatch(&k.glu, &[ma.gate.whole(), dummy.whole()], gp.bytes(), groups_1d(gn, 256))?;
+            Self::experts(rec, k, dummy, q8, sg, ma, &m.down_exps, None, &ma.gate, &ma.down, sz, 1, false)?;
+            Ok(())
+        })?;
         let cp = CombineParams { n_tok: n as u32, n: e as u32, k: kx as u32 };
         rec.dispatch(&k.moe_combine, &[act.x.whole(), ma.down.whole(), ma.wts.whole()], cp.bytes(), groups_1d((n * e) as u64, 256))?;
         // The shared expert reads the same normed input.

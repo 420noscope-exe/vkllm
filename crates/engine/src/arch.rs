@@ -60,13 +60,19 @@ pub enum Arch {
     /// layers run several times, its later passes steered by the previous
     /// pass (see [`InklingShape`] and `model/inkling.rs`).
     Inkling2,
+    /// Amazon Ergo (`ergo`): norms on both sides of attention and the FFN,
+    /// per-channel residual scales, sliding-window layers with RoPE and a
+    /// global layer without it in every four, ungated ReLU² feed-forward
+    /// networks, and sigmoid-routed experts whose outputs are normed one by
+    /// one, with a shared expert (see `model/ergo.rs`).
+    Ergo,
 }
 
 impl Arch {
     /// The family for a GGUF architecture name (`llama`, `mistral`, `qwen2`,
     /// `qwen3`, `qwen3moe`, `gpt-oss`, `gptoss`, `gemma3`, `gemma4`,
     /// `nemotron_h`, `nemotron_h_moe`, `mllama`, `qwen4exp`, `qwen35`,
-    /// `qwen35moe`, `inkling2`, `inkling2_loop`), or `None` if unsupported.
+    /// `qwen35moe`, `inkling2`, `inkling2_loop`, `ergo`), or `None` if unsupported.
     pub fn from_name(name: &str) -> Option<Self> {
         Some(match name {
             "llama" | "mistral" => Arch::Llama,
@@ -81,6 +87,7 @@ impl Arch {
             "qwen4exp" => Arch::Qwen4,
             "qwen35" | "qwen35moe" => Arch::Qwen35,
             "inkling2" | "inkling2_loop" => Arch::Inkling2,
+            "ergo" => Arch::Ergo,
             _ => return None,
         })
     }
@@ -93,7 +100,7 @@ pub enum Gating {
     SoftmaxTopK { norm: bool },
     /// Keep the top k logits, softmax over those.
     TopKSoftmax,
-    /// Nemotron-H: each expert's weight is sigmoid(logit); the top k are
+    /// Nemotron-H, Inkling 2 and Ergo: each expert's weight is sigmoid(logit); the top k are
     /// picked by weight plus the layer's selection bias (`exp_probs_b`), then
     /// their unbiased weights are renormalised (if `norm`) and multiplied by `scale`.
     Sigmoid { norm: bool, scale: f32 },
@@ -108,7 +115,7 @@ pub enum Activation {
     SwiGluOai { alpha: f32, limit: f32 },
     /// gelu(gate) * up, GELU with the tanh approximation (Gemma).
     GeGlu,
-    /// relu(up)², with no gate (Nemotron-H).
+    /// relu(up)², with no gate (Nemotron-H, Ergo).
     ReluSqr,
 }
 
@@ -632,6 +639,9 @@ pub struct HParams {
     pub n_expert_used: usize,
     /// Feed-forward hidden size of each expert.
     pub n_ff_exp: usize,
+    /// First layers with a dense feed-forward network in a mixture of
+    /// experts (`leading_dense_block_count`; Ergo).
+    pub n_dense_lead: usize,
     /// How router logits become expert weights.
     pub gating: Gating,
     /// Feed-forward activation.
@@ -649,7 +659,7 @@ pub struct HParams {
     /// Values are RMS-normalized (without weights) before caching (Gemma 4).
     pub v_norm: bool,
     /// Norms on the attention and FFN outputs before the residual add
-    /// (`post_attention_norm`, `post_ffw_norm`; Gemma 3 and 4), and Gemma 4's
+    /// (`post_attention_norm`, `post_ffw_norm`; Gemma 3 and 4, Ergo), and Gemma 4's
     /// per-layer output scale.
     pub sandwich_norms: bool,
     /// Final logits become `cap * tanh(logits / cap)` (0: off; Gemma 4: 30;
@@ -659,7 +669,7 @@ pub struct HParams {
     pub kinds: Vec<LayerKind>,
     /// Mamba2 shapes, for models with [`LayerKind::Mamba`] blocks.
     pub ssm: Option<Ssm>,
-    /// Feed-forward width of the shared expert next to the routed ones (Nemotron-H MoE; 0: none).
+    /// Feed-forward width of the shared expert next to the routed ones (Nemotron-H MoE, Ergo; 0: none).
     pub n_ff_shexp: usize,
     /// Positions each cross-attention layer's cache holds: the most image
     /// tokens one image yields (Llama 3.2 Vision: 4 tiles of 1601; 0 without
@@ -705,7 +715,7 @@ impl HParams {
     pub fn from_gguf(f: &GgufFile) -> Result<Self> {
         let arch_name = f.architecture().context("GGUF has no general.architecture")?.to_owned();
         let Some(arch) = Arch::from_name(&arch_name) else {
-            bail!("architecture {arch_name:?} is not supported yet (supported: llama, mistral, qwen2, qwen3, qwen3moe, gpt-oss, gemma3, gemma4, nemotron_h, nemotron_h_moe, mllama, qwen4exp, qwen35, qwen35moe, inkling2, inkling2_loop)");
+            bail!("architecture {arch_name:?} is not supported yet (supported: llama, mistral, qwen2, qwen3, qwen3moe, gpt-oss, gemma3, gemma4, nemotron_h, nemotron_h_moe, mllama, qwen4exp, qwen35, qwen35moe, inkling2, inkling2_loop, ergo)");
         };
         let key = |k: &str| format!("{arch_name}.{k}");
         let req = |k: &str| f.get_u64(&key(k)).map(|v| v as usize).with_context(|| format!("missing {}", key(k)));
@@ -860,7 +870,8 @@ impl HParams {
         let sliding_window = f.get_u64(&key("attention.sliding_window")).unwrap_or(0) as usize;
         // Gemma 4 lists which layers are windowed; gpt-oss alternates, starting
         // windowed; Gemma 3 has a global layer after every five windowed ones
-        // (or every n-th layer for a single `sliding_window_pattern` n, as in llama.cpp).
+        // (or every n-th layer for a single `sliding_window_pattern` n, as in llama.cpp),
+        // Ergo after every three (antirez's files say `global_period`).
         let swa_pattern: Vec<bool> = match f.get_array(&key("attention.sliding_window_pattern")) {
             Some(gguf::Array::Bool(v)) => {
                 ensure!(v.len() == n_layer, "bad {}", key("attention.sliding_window_pattern"));
@@ -870,6 +881,10 @@ impl HParams {
                 let period = match arch {
                     Arch::GptOss => 2,
                     Arch::Gemma3 => f.get_u64(&key("attention.sliding_window_pattern")).map_or(6, |v| v as usize),
+                    Arch::Ergo => f
+                        .get_u64(&key("attention.sliding_window_pattern"))
+                        .or_else(|| f.get_u64(&key("attention.global_period")))
+                        .map_or(4, |v| v as usize),
                     _ => 0,
                 };
                 (0..n_layer).map(|l| period > 0 && (l + 1) % period != 0).collect()
@@ -901,7 +916,8 @@ impl HParams {
                     return LayerAttn { rope_base: rope_base_swa, rope_scaled: false, ..shape };
                 }
                 // Nemotron-H's attention has no positional encoding.
-                if hybrid {
+                // Nor have Ergo's global layers.
+                if hybrid || (arch == Arch::Ergo && !swa) {
                     return LayerAttn { n_rot: 0, ..shape };
                 }
                 if arch != Arch::Gemma4 {
@@ -941,7 +957,7 @@ impl HParams {
             // Qwen 3.5's and 4's interleaved M-RoPE is plain NeoX RoPE for
             // text, whose position is the same in every section.
             rope_mode: match arch {
-                Arch::Llama | Arch::Mllama => 0,
+                Arch::Llama | Arch::Mllama | Arch::Ergo => 0,
                 Arch::Qwen2
                 | Arch::Qwen3
                 | Arch::Qwen3Moe
@@ -958,10 +974,16 @@ impl HParams {
             n_expert,
             n_expert_used: f.get_u64(&key("expert_used_count")).unwrap_or(0) as usize,
             n_ff_exp: f.get_u64(&key("expert_feed_forward_length")).map_or(0, |v| v as usize),
+            n_dense_lead: if arch == Arch::Ergo { f.get_u64(&key("leading_dense_block_count")).unwrap_or(0) as usize } else { 0 },
             gating: match arch {
                 Arch::GptOss => Gating::TopKSoftmax,
                 Arch::NemotronH => Gating::Sigmoid {
                     norm: f.get_bool(&key("expert_weights_norm")).unwrap_or(false),
+                    scale: f.get_f32(&key("expert_weights_scale")).filter(|&s| s > 0.0).unwrap_or(1.0),
+                },
+                // antirez's files leave out the renormalisation, which Ergo always has.
+                Arch::Ergo => Gating::Sigmoid {
+                    norm: f.get_bool(&key("expert_weights_norm")).unwrap_or(true),
                     scale: f.get_f32(&key("expert_weights_scale")).filter(|&s| s > 0.0).unwrap_or(1.0),
                 },
                 // Qwen 3.5 and 4 always renormalise (llama.cpp passes norm_w = true).
@@ -973,7 +995,7 @@ impl HParams {
             activation: match arch {
                 Arch::GptOss => Activation::SwiGluOai { alpha: 1.702, limit: 7.0 },
                 Arch::Gemma3 | Arch::Gemma4 => Activation::GeGlu,
-                Arch::NemotronH => Activation::ReluSqr,
+                Arch::NemotronH | Arch::Ergo => Activation::ReluSqr,
                 _ => Activation::SwiGlu,
             },
             sliding_window,
@@ -989,11 +1011,11 @@ impl HParams {
                 _ => None,
             },
             v_norm: gemma4,
-            sandwich_norms: gemma,
+            sandwich_norms: gemma || arch == Arch::Ergo,
             logit_softcap: if gemma || arch == Arch::Inkling2 { f.get_f32(&key("final_logit_softcapping")).unwrap_or(0.0).max(0.0) } else { 0.0 },
             kinds,
             ssm,
-            n_ff_shexp: if hybrid || gdn { f.get_u64(&key("expert_shared_feed_forward_length")).unwrap_or(0) as usize } else { 0 },
+            n_ff_shexp: if hybrid || gdn || arch == Arch::Ergo { f.get_u64(&key("expert_shared_feed_forward_length")).unwrap_or(0) as usize } else { 0 },
             n_cross_ctx,
             n_nextn,
             nextn_head_kv,
@@ -1026,6 +1048,11 @@ impl HParams {
         }
         if (matches!(hp.arch, Arch::Qwen3Moe | Arch::GptOss) || hp.arch_name == "qwen35moe") && hp.n_expert == 0 {
             bail!("{} model has no experts", hp.arch_name);
+        }
+        if hp.arch == Arch::Ergo {
+            ensure!(f.get_u64(&key("expert_gating_func")).unwrap_or(2) == 2, "Ergo with other than sigmoid expert gating is not supported");
+            ensure!(hp.n_expert > 0 && hp.n_ff_shexp > 0, "Ergo without experts and a shared expert is not supported");
+            ensure!(hp.n_embd <= hp.n_head * hp.head_dim && hp.n_embd <= hp.n_ff.max(hp.n_ff_shexp), "unsupported Ergo shape: {} wide with {} heads of {}", hp.n_embd, hp.n_head, hp.head_dim);
         }
         if hp.arch_name == "qwen35" {
             ensure!(hp.n_expert == 0 && hp.n_ff > 0, "qwen35 model without a dense feed-forward network");

@@ -84,6 +84,28 @@ with a note. Weights, KV cache or scratch that still don't fit in VRAM go to
 system memory (still computed on the GPU, but much slower), with a warning;
 `serve --no-host-memory` turns that off.
 
+### Models larger than VRAM
+
+A mixture-of-experts model that doesn't fit in VRAM is read from disk while it
+runs: what every token needs stays on the GPUs, and the experts a token is
+routed to are read as they are needed, with the popular ones cached in the VRAM
+and system memory left over. That is how Amazon Ergo (a 368 GB file) runs on
+two 24 GB cards and 32 GB of system memory:
+
+```bash
+vkllm run /mnt/ergo/Ergo-IQ2_XXS-Q2_K.gguf
+vkllm link ergo /mnt/ergo/Ergo-IQ2_XXS-Q2_K.gguf   # now `run ergo`, the server and the UI find it too
+```
+
+It is as fast as the drive: an Ergo token needs 9.9 GB of experts, less what is
+cached. From a drive that reads 350 MB/s that is about 12 seconds per token, so
+a fast NVMe drive makes the difference. `--stream-mirror <copy>` reads from a
+copy on a second drive at the same time. `--stream-ram` and `--stream-vram`
+limit the caches, and `--stream-experts off` puts what doesn't fit in system
+memory instead. Ergo's draft model works (`--draft <file>`), but makes nothing
+faster while experts come from a drive. The
+[reference](docs/reference.md#experts-streamed-from-disk) has the details.
+
 ## Commands
 
 This is a summary. Every flag, environment variable and config key, and how
@@ -100,13 +122,15 @@ is in [docs/reference.md](docs/reference.md).
 | `serve` | Ollama-compatible server (`--host`, `--ctx`, `--batch`, `--keep-alive`, `--gpu`, `--split`, `--placement`, `--no-host-memory`) |
 | `bench <model>` | prompt-processing and generation speed (best/median of `-r` runs) |
 | `inspect <model\|file.gguf> [--tensors]` | GGUF metadata and tensor types |
+| `link <name> <file.gguf>` | give a GGUF file kept elsewhere a name in the model store, without copying it (`--draft`, `--projector`, `--digest`) |
 | `rm`, `cp` | delete / copy models |
 | `config [models <DIR>... \| models --reset]` | show or change where models are stored |
 
 All commands accept `--models <DIR>` to use other model directories for that run.
 
 `run` and `serve` accept `--validate` to run under the Khronos validation layer.
-`run`, `bench` and `serve` take `--gpu`/`-g`, `--split`, `--placement` and `--batch`.
+`run`, `bench` and `serve` take `--gpu`/`-g`, `--split`, `--placement`, `--batch`
+and the `--stream-…` flags for [models larger than VRAM](#models-larger-than-vram).
 
 ### Desktop UI
 
@@ -255,7 +279,8 @@ Ollama's own stores (`$OLLAMA_MODELS`, `~/.ollama/models`,
 `/usr/share/ollama/.ollama/models`) are always searched read-only as well, so
 models Ollama downloaded are found without downloading again. Loose `.gguf`
 files (not in Ollama's layout) don't appear in `list`, but run directly by path:
-`vkllm run D:\models\some-model.gguf`.
+`vkllm run D:\models\some-model.gguf`. `vkllm link <name> <file.gguf>` gives
+one a name, without copying it, for the server and `vkllm-ui` to use.
 
 ## Ollama API compatibility
 
@@ -383,7 +408,13 @@ sixth, 8 of 128 experts in IQ4_NL; images through the vision projector
 beside the model; the bundled DSpark draft model drafts tokens for
 speculative decoding; thinking with effort levels and JSON tool calls
 through ports of Ollama's `inkling2` renderer and parser; see the
-[reference](docs/reference.md#inkling-2-mini)), **mllama** (Llama
+[reference](docs/reference.md#inkling-2-mini)), **ergo** (Amazon Ergo: 64
+layers with 8 of 256 experts per token and a shared one, sliding-window
+layers with a full-attention layer every fourth, norms on both sides of every
+sub-block; from the GGUF file, in llama.cpp's and antirez's conversions;
+its experts are [read from disk](#models-larger-than-vram) as they are needed; speculative
+decoding with its DSpark draft model; thinking and tool calls; see the
+[reference](docs/reference.md#amazon-ergo)), **mllama** (Llama
 3.2 Vision 11B: Llama 3.1's text layers with gated cross-attention layers
 reading an image encoder's states, any number of images; the 32+8-layer encoder with Meta's tiling
 of up to four 560-pixel tiles runs on the GPU; see the
@@ -392,10 +423,12 @@ and proportional rope frequency factors, linear and YaRN rope scaling,
 GQA/MQA, partial rotary and per-layer head shapes are handled.
 
 Weight formats with GPU kernels: F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0,
-Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, MXFP4, NVFP4 (all Ollama `Q*_K_M/S`,
-`Q4_0`, `Q8_0`, `F16` and gpt-oss tags, inkling-2-mini's IQ4_NL experts),
-plus vkllm's own Q8_A for image models' MLX 8-bit weights. Other IQ*
-formats (IQ2, IQ3, IQ4_XS) are not supported yet.
+Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ4_NL, MXFP4, NVFP4 (all Ollama
+`Q*_K_M/S`, `Q4_0`, `Q8_0`, `F16` and gpt-oss tags, inkling-2-mini's IQ4_NL
+and Ergo's IQ2_XXS experts), plus vkllm's own Q8_A for image models' MLX 8-bit
+weights. Other IQ* formats (IQ1, IQ2_XS, IQ3, IQ4_XS) are not supported yet.
+Models split into several GGUF files (`…-00001-of-00007.gguf`) load from the
+first one.
 
 qwen3moe, gpt-oss, gemma3 and both Nemotron-H variants are checked against
 the CPU reference on their real weights (a few layers, see Testing).
@@ -678,6 +711,9 @@ crates/
   engine/    shaders/*.wgsl → SPIR-V (build.rs, one matmul kernel per format)
              arch.rs      hyperparameters from GGUF
              model.rs     loading, layer split across devices, forward pass
+             model/stream.rs  experts read from disk: slots in VRAM, cache in
+                          system memory
+             stream_io.rs the threads that read them
              kernels.rs   pipelines + typed push constants, kernel selection
              devices.rs   --gpu spec parsing
              image/       FLUX.2 [klein], Z-Image: tensor files, Qwen3 text
@@ -945,6 +981,21 @@ VKLLM_TEST_DEVICE=1 cargo test --release -p engine --test kernels   # on another
   VKLLM_TEST_PLACEMENT=qwen2.5:7b,gemma4:26b,inkling-2-mini VKLLM_TEST_DEVICES=0,1,2 \
       cargo test --release -p engine --test placement -- --nocapture --test-threads 1
   ```
+
+* `engine/tests/stream.rs`: experts read from disk. Each mixture-of-experts
+  model in `VKLLM_STREAM_MODELS` (names in the model store, or GGUF paths; it
+  must fit in VRAM) is loaded whole and with its experts streamed through
+  small caches, and must give the same logits for a short prompt, a long one
+  and single tokens:
+
+  ```bash
+  VKLLM_STREAM_MODELS=gpt-oss:20b,qwen3-coder:30b VKLLM_STREAM_DEVICES=1,2 \
+      cargo test --release -p engine --test stream -- --nocapture
+  ```
+
+* `engine/tests/ergo.rs`: Amazon Ergo on a tiny random model it writes itself,
+  in both conversions in use, against a CPU reference: experts in VRAM and
+  streamed, the core as it is and as 8-bit, and its draft model.
 
 ## Next steps
 

@@ -1,7 +1,9 @@
 //! `vkllm` command-line interface.
 
+mod link;
 mod progress;
 mod run;
+mod stream;
 
 pub use run::RunArgs;
 
@@ -50,6 +52,9 @@ enum Command {
     Cp { source: String, destination: String },
     /// Download a model from the Ollama registry (e.g. `qwen2.5:0.5b`).
     Pull { model: String },
+    /// Name a GGUF file kept anywhere, so that the server and `run` find it
+    /// (the file isn't copied).
+    Link(link::LinkArgs),
     /// List downloaded models.
     #[command(alias = "ls")]
     List,
@@ -115,6 +120,7 @@ fn main() -> Result<()> {
             println!("copied '{source}' to '{destination}'");
             Ok(())
         }
+        Command::Link(args) => link::cmd_link(&store, args),
         Command::List => cmd_list(&store),
         Command::Inspect { model, tensors } => cmd_inspect(&store, &model, tensors),
     }
@@ -152,6 +158,8 @@ struct ServeArgs {
     /// Enable the Vulkan validation layer.
     #[arg(long)]
     validate: bool,
+    #[command(flatten)]
+    stream: stream::StreamArgs,
 }
 
 /// `vkllm serve`: resolves each setting (flag, then environment, then the
@@ -188,6 +196,7 @@ fn cmd_serve(store: Store, a: ServeArgs) -> Result<()> {
         num_batch: a.batch,
         keep_alive,
         allow_host_memory: !a.no_host_memory,
+        stream: a.stream.options()?,
     };
     server::serve(&addr, store, cfg, a.validate)
 }

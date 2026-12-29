@@ -1458,7 +1458,10 @@ fn stream_request(url: &str, body: &Value, tx: &Sender<Event>) -> Result<String,
             let secs = |k: &str| v[k].as_f64().unwrap_or(0.0) / 1e9;
             let n = v["eval_count"].as_f64().unwrap_or(0.0);
             summary = if n > 0.0 && secs("eval_duration") > 0.0 {
-                format!("{n:.0} tokens at {:.1} tok/s", n / secs("eval_duration"))
+                let rate = n / secs("eval_duration");
+                // Experts read from disk make for well under one.
+                let digits = if rate < 1.0 { 3 } else { 1 };
+                format!("{n:.0} tokens at {rate:.digits$} tok/s")
             } else {
                 format!("Done in {:.1} s", secs("total_duration"))
             };

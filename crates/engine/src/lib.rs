@@ -19,6 +19,7 @@ pub mod prompt;
 pub mod qwen_vision;
 pub mod reference;
 pub mod sampler;
+mod stream_io;
 pub mod repack;
 pub mod tokenizer;
 pub mod vision_prep;

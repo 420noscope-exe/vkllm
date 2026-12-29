@@ -92,7 +92,7 @@ fn upload_info(dev: &Device, gguf: &GgufFile, t: &TensorInfo) -> Result<Tensor> 
         upload(dev, &mut rec, &mut staging, p.ty, s, &mut buf).with_context(|| format!("uploading {}", t.name))?;
         chunks.push(Chunk { buf, row0, rows, d_off: repack::scale_offset_words(p.ty, row_blocks * rows as usize) });
     }
-    Ok(Tensor { ty: p.ty, k: p.k, rows_per_expert: 0, chunks })
+    Ok(Tensor { ty: p.ty, k: p.k, rows_per_expert: 0, chunks, stream: None })
 }
 
 /// The per-layer inputs of the device holding `layers`, if the model has them.
@@ -121,7 +121,7 @@ pub(super) fn build(dev: &Device, gguf: &GgufFile, hp: &HParams, layers: Range<u
     let bytes: Vec<u8> = v.iter().flat_map(|x| (x / 2f32.sqrt()).to_le_bytes()).collect();
     let mut nbuf = dev.create_buffer(bytes.len() as u64, MemoryKind::Device)?;
     upload(dev, &mut dev.recorder()?, &mut None, GgmlType::F32, &bytes, &mut nbuf)?;
-    let norm = Tensor { ty: GgmlType::F32, k: w as u32, rows_per_expert: 0, chunks: vec![Chunk { buf: nbuf, row0: 0, rows: 1, d_off: 0 }] };
+    let norm = Tensor { ty: GgmlType::F32, k: w as u32, rows_per_expert: 0, chunks: vec![Chunk { buf: nbuf, row0: 0, rows: 1, d_off: 0 }], stream: None };
 
     let table = tensor_info(gguf, "per_layer_token_embd.weight")?;
     ensure!(

@@ -111,7 +111,38 @@ pub(super) struct Prepared {
     pub draft: Option<PathBuf>,
     /// Whether that draft is Inkling 2's DSpark draft.
     pub spark: bool,
+    /// Where the experts are on disk, for reading them from there (`None`:
+    /// the model has none).
+    pub experts: Option<Arc<stream::Layout>>,
 }
+
+/// What `Shard::create` needs to leave a model's experts on disk.
+pub(super) struct Streaming {
+    /// Where they are.
+    pub layout: Arc<stream::Layout>,
+    /// The state the devices share.
+    pub handle: stream::Handle,
+    /// VRAM to leave free on the last device for what is loaded after the
+    /// shards: image encoder, draft model, `reserve_last`.
+    pub last_room: u64,
+}
+
+impl Streaming {
+    /// VRAM to leave free on a device once its experts' slots are allocated.
+    pub fn headroom(&self, d: &DeviceInfo, last: bool) -> u64 {
+        (d.device_local_total() / 50).max(256 << 20) + if last { self.last_room } else { 0 }
+    }
+}
+
+/// Longest automatic context when experts are streamed: every token of it
+/// takes VRAM from the experts' slots.
+const STREAM_CTX_MAX: usize = 32768;
+/// Largest share of the VRAM an automatic context's caches take from them.
+const STREAM_CTX_SHARE: u64 = 10;
+/// Devices with less than this share of the largest one's free VRAM hold no
+/// layers when experts are streamed, unless they were asked for: their
+/// buffers take most of what they would add.
+const STREAM_SMALLEST: f64 = 0.25;
 
 /// Shards placed and built, and how.
 pub(super) struct Placed {
@@ -123,13 +154,18 @@ pub(super) struct Placed {
     pub draft_room: bool,
     /// The planner's pick, when it placed them.
     pub chosen: Option<placement::Chosen>,
+    /// The state the devices share when experts are streamed.
+    pub stream: Option<stream::Handle>,
 }
 
 impl Prepared {
     /// Opens `path` and its projector and works out what each part needs.
     pub fn open(instance: &Arc<Instance>, path: &std::path::Path, opts: &LoadOptions) -> Result<Prepared> {
-        let gguf = GgufFile::open(path)?;
+        let mut gguf = GgufFile::open(path)?;
         let mut hp = HParams::from_gguf(&gguf)?;
+        if hp.arch == Arch::Ergo {
+            ergo::normalize(&mut gguf, &hp)?;
+        }
         // Tests: a small sliding window exercises the ring caches on short inputs.
         if let Some(w) = std::env::var("VKLLM_TEST_WINDOW").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&w| w > 0) {
             hp.sliding_window = w;
@@ -209,6 +245,10 @@ impl Prepared {
                 Some(p) => images::gpu_bytes(p)?,
                 None => 0,
             };
+        let experts = stream::Layout::new(&gguf, &hp)?.map(Arc::new);
+        // A drive that fails while experts are read should fail the request
+        // that needed them, not the process: no reads through the mapping.
+        gguf.set_checked_reads(experts.is_some() && opts.stream.mode != StreamMode::Off);
         let spark = hp.inkling.is_some() && draft::is_spark(opts.draft.as_deref());
         Ok(Prepared {
             path: path.to_owned(),
@@ -227,6 +267,7 @@ impl Prepared {
             output_room,
             draft: opts.draft.clone(),
             spark,
+            experts,
         })
     }
 
@@ -516,7 +557,7 @@ impl Prepared {
                     if self.auto_ctx && c.n_ctx < self.n_ctx {
                         eprintln!("note: a {}-token context doesn't fit in VRAM with this model; using {} (--ctx or num_ctx sets it)", self.n_ctx, c.n_ctx);
                     }
-                    return Ok(Some(Placed { shards, n_ctx: c.n_ctx, draft_room: plan.draft, chosen: Some(chosen) }));
+                    return Ok(Some(Placed { shards, n_ctx: c.n_ctx, draft_room: plan.draft, chosen: Some(chosen), stream: None }));
                 }
                 Err(e) => {
                     let devs: Vec<String> = infos.iter().map(|d| d.index.to_string()).collect();
@@ -606,7 +647,136 @@ impl Prepared {
             ranges = place(&budget)?;
         }
         let shards = self.build_shards(instance, &selected, devices, &ranges, n_ctx, opts)?;
-        Ok(Placed { shards, n_ctx, draft_room: draft_room.get(), chosen: None })
+        Ok(Placed { shards, n_ctx, draft_room: draft_room.get(), chosen: None, stream: None })
+    }
+
+    /// Whether experts are read from disk whatever the planner says: when
+    /// asked for, or when the devices can't hold the model however it is
+    /// arranged.
+    pub fn must_stream(&self, opts: &LoadOptions) -> Result<bool> {
+        match (opts.stream.mode, &self.experts) {
+            (StreamMode::Off, _) | (StreamMode::Auto, None) => Ok(false),
+            (StreamMode::On, None) => {
+                eprintln!("note: this model has no experts to stream from disk");
+                Ok(false)
+            }
+            (StreamMode::On, Some(_)) => Ok(true),
+            (StreamMode::Auto, Some(_)) => {
+                let b = self.legacy_budget(self.least_ctx(), false);
+                let need = b.layer_weights.iter().chain(&b.layer_cache).sum::<u64>() + b.output_weights + b.output_room + b.scratch;
+                let free: u64 = self.selected.iter().map(|d| d.device_local_available()).sum();
+                Ok(need as f64 > free as f64 * FIT_MARGIN)
+            }
+        }
+    }
+
+    /// Whether to read experts from disk after the planner found no
+    /// arrangement (or wasn't asked): when layers dealt out by free memory
+    /// don't fit either.
+    pub fn should_stream(&self, opts: &LoadOptions) -> Result<bool> {
+        if self.experts.is_none() || opts.stream.mode != StreamMode::Auto {
+            return Ok(false);
+        }
+        let b = self.legacy_budget(self.least_ctx(), false);
+        let free: Vec<u64> = self.selected.iter().map(|d| d.device_local_available()).collect();
+        let r = Model::split_layers(&self.hp, &self.selected, opts.split.as_deref(), &b)?;
+        Ok(!fits_vram(&r, &free, &b))
+    }
+
+    /// The smallest context this load may end up with.
+    fn least_ctx(&self) -> usize {
+        if self.auto_ctx { self.n_ctx.min(AUTO_CTX_MIN) } else { self.n_ctx }
+    }
+
+    /// Makes the 16- and 32-bit matrices of the layers' attention, dense and
+    /// shared-expert feed-forward blocks, and the output matrix, load as
+    /// 8-bit ones, so that more experts fit next to them.
+    fn shrink_core(&mut self) -> Result<()> {
+        const BLOCKS: [&str; 10] =
+            ["attn_q", "attn_k", "attn_v", "attn_output", "ffn_up", "ffn_gate", "ffn_down", "ffn_up_shexp", "ffn_gate_shexp", "ffn_down_shexp"];
+        let layer = |name: &str| -> Option<usize> {
+            let (l, rest) = name.strip_prefix("blk.")?.split_once('.')?;
+            let block = rest.strip_suffix(".weight")?;
+            l.parse().ok().filter(|&l: &usize| l < self.hp.n_layer && BLOCKS.contains(&block))
+        };
+        let wide: Vec<(String, Option<usize>)> = self
+            .gguf
+            .tensors
+            .iter()
+            .filter(|t| matches!(t.ty, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16) && t.dims.len() == 2 && t.n_rows() > 1 && t.row_len().is_multiple_of(32))
+            .filter_map(|t| match layer(&t.name) {
+                Some(l) => Some((t.name.clone(), Some(l))),
+                None if t.name == "output.weight" => Some((t.name.clone(), None)),
+                None => None,
+            })
+            .collect();
+        for (name, l) in wide {
+            let size = |f: &GgufFile| gpu_bytes_of(f, std::slice::from_ref(&name));
+            let before = size(&self.gguf)?;
+            self.gguf.store_as_q8_0(&name)?;
+            let saved = before - size(&self.gguf)?;
+            match l {
+                Some(l) => self.layer_weights[l] -= saved,
+                None => self.output_weights -= saved,
+            }
+        }
+        Ok(())
+    }
+
+    /// Loads all but the experts, which stay on disk, with the layers dealt
+    /// out by free memory, so that every device can cache about the same
+    /// share of its layers' experts.
+    pub fn load_streamed(&mut self, instance: &Arc<Instance>, opts: &LoadOptions) -> Result<Placed> {
+        if opts.stream.core == CoreWeights::Q8 || opts.stream.core == CoreWeights::Auto && self.hp.arch == Arch::Ergo {
+            self.shrink_core()?;
+        }
+        let hp = &self.hp;
+        let layout = self.experts.clone().context("this model has no experts to stream")?;
+        let free = |d: &DeviceInfo| d.device_local_available();
+        let mut selected = self.selected.clone();
+        let mut split = opts.split.clone();
+        if split.is_none() {
+            if opts.devices.is_empty() {
+                let largest = selected.iter().map(free).max().unwrap_or(0) as f64;
+                selected.retain(|d| free(d) as f64 >= largest * STREAM_SMALLEST);
+            }
+            // The one with the most room last, where the output and a draft model go.
+            if let Some(i) = (0..selected.len()).max_by_key(|&i| free(&selected[i])) {
+                selected[i..].rotate_left(1);
+            }
+        } else if let Some(s) = &mut split {
+            ensure!(s.len() == selected.len(), "--split needs one value per device ({})", selected.len());
+        }
+        let core: Vec<u64> = (0..hp.n_layer).map(|l| self.layer_weights[l].saturating_sub(layout.layer_bytes(l))).collect();
+        let budget = |n_ctx: usize| Budget { layer_weights: core.clone(), ..self.legacy_budget(n_ctx, self.draft.is_some()) };
+        let room: Vec<u64> = selected.iter().map(free).collect();
+        let place = |b: &Budget| -> Result<Vec<Range<usize>>> {
+            let mut r = Model::split_layers(hp, &selected, split.as_deref(), b)?;
+            keep_kv_sources(hp, &mut r);
+            inkling::keep_loop_core(hp, &mut r);
+            Ok(r)
+        };
+        let mut n_ctx = self.n_ctx;
+        if self.auto_ctx {
+            n_ctx = placement::shrink_ctx(n_ctx.min(STREAM_CTX_MAX), |c| {
+                let b = budget(c);
+                Ok(fits_vram(&place(&b)?, &room, &b) && b.layer_cache.iter().sum::<u64>() <= room.iter().sum::<u64>() / STREAM_CTX_SHARE)
+            })?;
+        }
+        let b = budget(n_ctx);
+        let ranges = place(&b)?;
+        let handle = stream::Handle::new(layout.clone(), &opts.stream)?;
+        let last_room = self.output_room + opts.reserve_last + draft::reserve_bytes(self.draft.as_deref(), n_ctx, self.n_batch);
+        let s = Streaming { layout, handle: handle.clone(), last_room };
+        let none = (0..selected.len()).map(|_| None).collect();
+        let shards = self.build(instance, &selected, none, &ranges, n_ctx, opts, Some(&s))?;
+        let st = handle.stats();
+        eprintln!(
+            "note: reading experts from disk as they are needed: {:.1} of their {:.1} GB fit in VRAM",
+            st.vram_bytes as f64 / 1e9,
+            st.total_bytes as f64 / 1e9
+        );
+        Ok(Placed { shards, n_ctx, draft_room: self.draft.is_some(), chosen: None, stream: Some(handle) })
     }
 
     /// The rotary tables (one per distinct size, base and factors), which
@@ -647,10 +817,25 @@ impl Prepared {
         &self,
         instance: &Arc<Instance>,
         infos: &[DeviceInfo],
+        devices: Vec<Option<Device>>,
+        ranges: &[Range<usize>],
+        n_ctx: usize,
+        opts: &LoadOptions,
+    ) -> Result<Vec<Shard>> {
+        self.build(instance, infos, devices, ranges, n_ctx, opts, None)
+    }
+
+    /// [`Self::build_shards`], with the experts left on disk if `stream` is given.
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        &self,
+        instance: &Arc<Instance>,
+        infos: &[DeviceInfo],
         mut devices: Vec<Option<Device>>,
         ranges: &[Range<usize>],
         n_ctx: usize,
         opts: &LoadOptions,
+        stream: Option<&Streaming>,
     ) -> Result<Vec<Shard>> {
         let (gguf, hp) = (&self.gguf, &self.hp);
         let (ropes, rope_of, cache_lens) = self.rope_tables(n_ctx)?;
@@ -668,7 +853,7 @@ impl Prepared {
                 Some(d) => d,
                 None => Device::new(instance, info)?,
             };
-            let shard = Shard::create(dev, gguf, hp, range.clone(), first, last, self.output_name, &rope, n_ctx, self.n_batch, opts, &|l| self.layer_names(l), self.snaps)
+            let shard = Shard::create(dev, gguf, hp, range.clone(), first, last, self.output_name, &rope, n_ctx, self.n_batch, opts, &|l| self.layer_names(l), self.snaps, stream)
                 .with_context(|| format!("loading onto device {} ({})", info.index, info.name))?;
             shards.push(shard);
         }
@@ -864,7 +1049,7 @@ impl Prepared {
         let timed = |range: Range<usize>| -> Result<LayerTimes> {
             let first = range.start == 0;
             let what = format!("layers {range:?}");
-            let mut shard = Shard::create(dev.clone(), &self.gguf, &self.hp, range, first, false, self.output_name, &rope, n_ctx, self.n_batch, &strict, &|x| self.layer_names(x), 0)
+            let mut shard = Shard::create(dev.clone(), &self.gguf, &self.hp, range, first, false, self.output_name, &rope, n_ctx, self.n_batch, &strict, &|x| self.layer_names(x), 0, None)
                 .with_context(|| format!("loading {what}"))?;
             let t = self.time_shard(&mut shard, first, n_ctx, request, chunk, profile).with_context(|| format!("running {what}"))?;
             gpu::trace::trace(|| format!("{what} on device {}: {t:?}", info.index));

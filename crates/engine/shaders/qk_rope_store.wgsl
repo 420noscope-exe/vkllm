@@ -2,10 +2,12 @@
 // optional RMS norm of each query and key head (Qwen3), rotary embedding
 // (as rope.wgsl), then queries back in place and keys plus values into the
 // f16 caches (as kv_store.wgsl). One workgroup per (token, head), heads
-// being the n_head query heads then the n_kv key heads. With vnorm, values
-// are RMS-normalized (no weights) before caching (Gemma 4). Position p goes
-// to cache slot p % ctx, so a cache smaller than the context is a ring
-// (sliding-window layers).
+// being the n_head query heads then the n_kv key heads. With vnorm 1, values
+// are RMS-normalized (no weights) before caching (Gemma 4); with 2 they are
+// cached at 1/256 of their size, for models whose values f16 can't hold
+// (Ergo's draft), and what attention makes of them is scaled back after it.
+// Position p goes to cache slot p % ctx, so a cache smaller than the context
+// is a ring (sliding-window layers).
 //
 // The `mrope` variant (`qk_rope_store_mrope`) takes each token's rotary
 // position from POS instead of `pos0 + t` (the cache slot stays `pos0 + t`):
@@ -27,7 +29,7 @@ struct Params {
     ctx: u32,      // cache capacity in positions
     norm: u32,     // 1: RMS-normalize heads with QN / KN first
     eps: f32,
-    vnorm: u32,    // 1: RMS-normalize value heads (no weights)
+    vnorm: u32,    // 1: RMS-normalize value heads (no weights), 2: cache values / 256
 //!if mrope
     sec0: u32,     // M-RoPE sections, in rotated pairs
     sec1: u32,
@@ -138,7 +140,9 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         return;
     }
     var vs = 1.0;
-    if (P.vnorm != 0u) {
+    if (P.vnorm == 2u) {
+        vs = 1.0 / 256.0;
+    } else if (P.vnorm != 0u) {
         var sv = 0.0;
         for (var c = li; c < hd; c += WG) {
             sv += V[base + c] * V[base + c];

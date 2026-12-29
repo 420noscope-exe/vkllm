@@ -7,6 +7,7 @@
 //! through host memory, and so on. That hand-off is a few KB per token, so
 //! devices of any vendor combine without peer-to-peer support.
 
+use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
@@ -26,6 +27,7 @@ use crate::vision::{MllamaVision, PreparedImage};
 
 mod cross;
 mod draft;
+mod ergo;
 mod gated_attn;
 mod gdn;
 mod hybrid;
@@ -34,6 +36,7 @@ mod mtp;
 mod qwen35;
 mod qwen4;
 mod spark;
+mod stream;
 mod images;
 mod place;
 mod ple;
@@ -43,6 +46,7 @@ pub use draft::MAX_DRAFT;
 pub use cross::cross_images;
 pub use mtp::{MTP_MAX_DRAFT, Nextn, nextn_from_env};
 pub use place::PlaceReport;
+pub use stream::{parse_size, CoreWeights, StreamMode, StreamOptions, StreamStats};
 
 /// How to load a model.
 #[derive(Debug, Clone)]
@@ -87,6 +91,9 @@ pub struct LoadOptions {
     /// How layers are placed on two or more devices without `split` (see
     /// [`crate::placement`]): [`Placement::Auto`] by default.
     pub placement: Placement,
+    /// Reading the experts of a mixture-of-experts model from disk as they
+    /// are needed, for models larger than memory (see [`StreamOptions`]).
+    pub stream: StreamOptions,
 }
 
 impl Default for LoadOptions {
@@ -103,6 +110,7 @@ impl Default for LoadOptions {
             nextn: Nextn::On,
             projector: None,
             placement: Placement::Auto,
+            stream: StreamOptions::default(),
         }
     }
 }
@@ -112,6 +120,10 @@ const SCORES_BUDGET: u64 = 64 << 20;
 /// Estimated FLOPs per GPU submission before a forward pass is split into
 /// another one (keeps each job well under driver hang timeouts, even on slow GPUs).
 const SUBMIT_FLOPS: u64 = 40_000_000_000;
+
+/// Most prompt tokens the layers take at once when experts are streamed
+/// (see [`Model::forward_wide`]).
+const WIDE_BATCH: usize = 4096;
 /// Share of a device's free memory that speed-based placement fills (`legacy`).
 const VRAM_FILL: f64 = 0.85;
 /// Devices whose measured read rates are within this factor count as equally
@@ -134,12 +146,21 @@ struct Tensor {
     k: u32,
     /// Expert tensors: rows per expert (chunks hold whole experts). 0 otherwise.
     rows_per_expert: u32,
+    /// Empty for streamed experts, whose weights are in the device's bank.
     chunks: Vec<Chunk>,
+    /// For streamed experts: which ones (see `stream`).
+    stream: Option<stream::StreamRef>,
 }
 
 impl Tensor {
     fn whole(&self) -> BufferSlice<'_> {
         self.chunks[0].buf.whole()
+    }
+
+    /// Weights in the tensor, over all experts.
+    fn params(&self) -> u64 {
+        let rows = self.stream.map_or_else(|| self.chunks.iter().map(|c| c.rows as u64).sum(), |s| s.rows as u64);
+        rows * self.k as u64
     }
 }
 
@@ -189,6 +210,8 @@ struct Layer {
     /// Gemma's norms on the attention and FFN outputs (before the residual add).
     post_attn_norm: Option<Tensor>,
     post_ffn_norm: Option<Tensor>,
+    /// Ergo's per-channel factors on the residuals the two are added to.
+    resid: Option<(Tensor, Tensor)>,
     /// Factor on the layer's output (Gemma 4's `layer_output_scale`; 1 otherwise).
     out_scale: f32,
     /// Cross-attention layers (Llama 3.2 Vision): tanh of the attention and
@@ -238,6 +261,10 @@ enum Ffn {
         down_scale: Tensor,
         post_norm_2: Tensor,
     },
+    /// `down(relu(up)²)` (Ergo's first layers).
+    Plain { up: Tensor, down: Tensor },
+    /// Ergo's mixture of experts (see `ergo.rs`).
+    Ergo(Box<ergo::Moe>),
 }
 
 /// Scratch for mixture-of-experts layers.
@@ -250,6 +277,15 @@ struct MoeAct {
     down: Buffer,
     /// `moe_sort`'s lists of the pairs by expert (8-bit expert products).
     route: Buffer,
+    /// The slots of experts streamed from disk, when they are.
+    bank: Option<stream::Bank>,
+}
+
+impl MoeAct {
+    /// Expert tensor `w`'s weights in the bank, if it is streamed.
+    fn view(&self, w: &Tensor) -> Result<Option<stream::View<'_>>> {
+        w.stream.as_ref().map(|r| self.bank.as_ref().context("streamed experts without a bank")?.view(r)).transpose()
+    }
 }
 
 /// Per-step scratch buffers.
@@ -343,8 +379,10 @@ struct Shard {
     top: Option<TopBufs>,
     /// Last device only: the multi-token prediction head, if loaded.
     mtp: Option<mtp::Mtp>,
-    /// Last device only: Inkling 2's DSpark draft model, if loaded.
+    /// Last device only: the DSpark draft model, if loaded.
     spark: Option<spark::Spark>,
+    /// Layers whose input is copied out for a draft model (see `spark::Tap`).
+    taps: Vec<spark::Tap>,
     /// Mamba2 state snapshot to restore before the next batch (after drafts
     /// were rejected; see `hybrid`).
     restore: Option<usize>,
@@ -369,6 +407,11 @@ struct Shard {
     /// ways (Gemma 3 and 4; see `images.rs`): every query sees the whole
     /// batch, within its sliding window.
     bidir: bool,
+    /// Streamed experts: the hidden states of a batch longer than `n_batch`,
+    /// between layers (see [`Model::forward_wide`]).
+    wide: Option<Buffer>,
+    /// Rows per piece of such a batch; 0 for a normal batch.
+    piece: usize,
     dev: Device,
 }
 
@@ -387,6 +430,35 @@ pub struct ModelInfo {
     pub chat_template: Option<String>,
     /// Training context length.
     pub context_length: usize,
+    /// Sampling settings the file recommends (`general.sampling.*`, else for
+    /// Ergo Amazon's), as options for [`crate::generate::apply_options`]:
+    /// the defaults for a file that no Ollama model describes.
+    pub sampling: serde_json::Value,
+}
+
+/// See [`ModelInfo::sampling`].
+fn recommended_sampling(gguf: &GgufFile, hp: &HParams) -> serde_json::Value {
+    const KEYS: [(&str, &str); 6] = [
+        ("temp", "temperature"),
+        ("top_k", "top_k"),
+        ("top_p", "top_p"),
+        ("min_p", "min_p"),
+        ("penalty_repeat", "repeat_penalty"),
+        ("penalty_last_n", "repeat_last_n"),
+    ];
+    let mut o = serde_json::Map::new();
+    if hp.arch == Arch::Ergo {
+        o.insert("temperature".into(), 1.0.into());
+        o.insert("top_p".into(), 0.99.into());
+    }
+    for (key, option) in KEYS {
+        match gguf.get(&format!("general.sampling.{key}")) {
+            Some(v) if v.as_i64().is_some() => o.insert(option.into(), v.as_i64().into()),
+            Some(v) if v.as_f32().is_some() => o.insert(option.into(), v.as_f32().into()),
+            _ => None,
+        };
+    }
+    o.into()
 }
 
 /// A model loaded onto one or more devices, with its tokenizer and KV cache.
@@ -458,6 +530,8 @@ pub struct Model {
     draft_room: bool,
     /// The planner's pick and its predicted speeds, when it placed the layers.
     placement: Option<crate::placement::Chosen>,
+    /// The experts read from disk as they are needed, if they are (see `stream`).
+    stream: Option<stream::StopOnDrop>,
     _instance: Arc<Instance>,
 }
 
@@ -599,7 +673,7 @@ fn images_arch(hp: &HParams) -> bool {
     matches!(hp.arch, Arch::Qwen35 | Arch::Qwen4 | Arch::Gemma3 | Arch::Gemma4 | Arch::Llama | Arch::Inkling2)
 }
 
-/// Positions layer `l`'s KV cache holds. Gemma 3's and 4's and Inkling 2's
+/// Positions layer `l`'s KV cache holds. Gemma 3's and 4's, Inkling 2's and Ergo's
 /// sliding-window layers keep a ring of the window plus one batch (enough for every query
 /// of a batch to see its whole window) when that is less than the context;
 /// cross-attention layers hold [`cross::cross_images`] full-size images'
@@ -610,7 +684,7 @@ fn cache_len(hp: &HParams, l: usize, n_ctx: usize, n_batch: usize) -> usize {
         return hp.n_cross_ctx * cross::cross_images();
     }
     let w = hp.attn(l).window;
-    if matches!(hp.arch, Arch::Gemma3 | Arch::Gemma4 | Arch::Inkling2) && w > 0 { n_ctx.min(w + n_batch) } else { n_ctx }
+    if matches!(hp.arch, Arch::Gemma3 | Arch::Gemma4 | Arch::Inkling2 | Arch::Ergo) && w > 0 { n_ctx.min(w + n_batch) } else { n_ctx }
 }
 
 /// The rotary tables of a model and which one each layer uses, plus each
@@ -673,7 +747,6 @@ fn fits_vram(ranges: &[Range<usize>], free: &[u64], b: &Budget) -> bool {
 /// ([`IMAGE_EMBD`]) their row of the image's embeddings (unscaled).
 fn embed_rows(gguf: &GgufFile, embd: &TensorInfo, images: Option<&images::Images>, scale: f32, tokens: &[u32], pos0: usize, out: &mut [u8], r: usize) -> Result<()> {
     let e = embd.row_len() as usize;
-    let data = gguf.tensor_data(embd);
     let rb = embd.row_bytes() as usize;
     let mut row = vec![0f32; e];
     for (t, &tok) in tokens.iter().enumerate() {
@@ -681,7 +754,7 @@ fn embed_rows(gguf: &GgufFile, embd: &TensorInfo, images: Option<&images::Images
             let row = images.and_then(|q| q.row(pos0 + t));
             (row.with_context(|| format!("no image embedding for position {}", pos0 + t))?, 1.0)
         } else {
-            gguf::dequant::dequantize(embd.ty, &data[tok as usize * rb..(tok as usize + 1) * rb], &mut row)?;
+            gguf::dequant::dequantize(embd.ty, &gguf.read_range(embd, tok as usize * rb, rb)?, &mut row)?;
             (&row, scale)
         };
         ensure!(src.len() == e, "an embedding row of {} values, expected {e}", src.len());
@@ -812,15 +885,20 @@ impl Model {
     /// and free memory as before the planner.
     pub fn load(instance: &Arc<Instance>, path: &std::path::Path, opts: &LoadOptions) -> Result<Model> {
         let t_start = Instant::now();
-        let prep = place::Prepared::open(instance, path, opts)?;
+        let mut prep = place::Prepared::open(instance, path, opts)?;
         let tokenizer = Tokenizer::from_gguf(&prep.gguf)?;
         let embd = tensor_info(&prep.gguf, "token_embd.weight")?.clone();
         ensure!(gguf::dequant::supported(embd.ty), "token embedding type {} is not supported", embd.ty);
-        let placed = match prep.load_planned(instance, opts)? {
-            Some(p) => p,
-            None => prep.load_legacy(instance, opts)?,
+        let placed = if prep.must_stream(opts)? {
+            prep.load_streamed(instance, opts)?
+        } else if let Some(p) = prep.load_planned(instance, opts)? {
+            p
+        } else if prep.should_stream(opts)? {
+            prep.load_streamed(instance, opts)?
+        } else {
+            prep.load_legacy(instance, opts)?
         };
-        let place::Placed { shards, n_ctx, draft_room, chosen } = placed;
+        let place::Placed { shards, n_ctx, draft_room, chosen, stream } = placed;
         let cache_lens = prep.cache_lens(n_ctx);
         let n_batch = prep.n_batch;
         let place::Prepared { gguf, hp, projector, .. } = prep;
@@ -864,6 +942,7 @@ impl Model {
             file_type: gguf.get_u64("general.file_type").map_or("unknown", GgmlType::file_type_name).to_owned(),
             chat_template: gguf.get_str("tokenizer.chat_template").map(str::to_owned),
             context_length: hp.n_ctx_train,
+            sampling: recommended_sampling(&gguf, &hp),
         };
         let ring = (0..hp.n_layer).find(|&l| !hp.is_cross(l) && cache_lens[l] < n_ctx).map(|l| (hp.attn(l).window, cache_lens[l]));
         let recurrent = hp.is_recurrent();
@@ -908,8 +987,12 @@ impl Model {
             profile_steps: 0,
             draft_room,
             placement: chosen,
+            stream: stream.map(stream::StopOnDrop),
             _instance: instance.clone(),
         };
+        if let Some(s) = &model.stream {
+            s.0.start(&opts.stream)?;
+        }
         if std::env::var_os("VKLLM_VERBOSE").is_some() {
             eprintln!("loaded in {:.2}s", t_start.elapsed().as_secs_f64());
         }
@@ -1023,6 +1106,19 @@ impl Model {
             }
         }
         self.cache.len()
+    }
+
+    /// Empties the cache, whatever state it is in.
+    fn reset_cache(&mut self) {
+        self.cache.clear();
+        self.snapshots.clear();
+        self.truncate(0);
+    }
+
+    /// What reading experts from disk has done since the model was loaded,
+    /// if this model does (see [`StreamOptions`]).
+    pub fn stream_stats(&self) -> Option<StreamStats> {
+        self.stream.as_ref().map(|s| s.0.stats())
     }
 
     /// Whether the cache can be cut back to `n` tokens: always without ring
@@ -1209,7 +1305,7 @@ impl Model {
             for r in self.batches(tokens.len()) {
                 let chunk = &tokens[r];
                 let pos0 = self.cache.len();
-                self.forward_mode(chunk, pos0, false, None, 0)?;
+                self.forward_batch(chunk, pos0, None)?;
                 self.cache.extend_from_slice(chunk);
             }
         }
@@ -1254,7 +1350,7 @@ impl Model {
             for (i, r) in batches.into_iter().enumerate() {
                 let chunk = &tokens[r];
                 let pos0 = self.cache.len();
-                self.forward_mode(chunk, pos0, false, (i + 1 == n_chunks).then_some(req), 0)?;
+                self.forward_batch(chunk, pos0, (i + 1 == n_chunks).then_some(req))?;
                 self.cache.extend_from_slice(chunk);
             }
         }
@@ -1448,7 +1544,9 @@ impl Model {
     /// +3% on gemma4:26b).
     fn pipeline_chunk(&self, n_tokens: usize) -> usize {
         let chunk = place::pipeline_chunk_size(&self.hp, self.n_batch);
-        if self.shards.len() < 2 || chunk == 0 || n_tokens <= chunk { 0 } else { chunk }
+        // (Streamed experts: a device's commands need the CPU while they are
+        // recorded. A draft model that reads several devices' layers takes one batch at a time.)
+        if self.stream.is_some() || self.shards.iter().any(|s| !s.taps.is_empty()) || self.shards.len() < 2 || chunk == 0 || n_tokens <= chunk { 0 } else { chunk }
     }
 
     /// Embedding lookup on the host, straight into device 0's input buffer
@@ -1536,6 +1634,95 @@ impl Model {
         Ok(())
     }
 
+    /// Most tokens [`Model::forward_batch`] takes: `n_batch`, or more with
+    /// streamed experts (see [`Model::forward_wide`]). A draft model that
+    /// reads several layers' states takes a normal batch's at a time.
+    fn batch_max(&self) -> usize {
+        let wide = |s: &Shard| s.wide.as_ref().filter(|_| s.taps.is_empty()).map_or(0, |b| b.size() as usize / 4 / self.hp.n_embd);
+        self.shards.iter().map(wide).min().unwrap_or(0).max(self.n_batch)
+    }
+
+    /// Runs one batch (at most [`Model::batch_max`] tokens) at positions
+    /// `pos0..`, ending in top-k candidates or all logits.
+    fn forward_batch(&mut self, tokens: &[u32], pos0: usize, top: Option<TopReq>) -> Result<()> {
+        if tokens.len() <= self.n_batch {
+            return self.forward_mode(tokens, pos0, false, top, 0);
+        }
+        let r = self.forward_wide(tokens, pos0, top);
+        for sh in &mut self.shards {
+            sh.piece = 0;
+            if r.is_err() && sh.rec.is_recording() {
+                let _ = sh.rec.submit_and_wait();
+            }
+        }
+        if r.is_err() {
+            // As in `forward_mode`: part of the cache may be overwritten.
+            self.reset_cache();
+        }
+        r
+    }
+
+    /// Runs a batch of more than `n_batch` tokens with streamed experts:
+    /// every layer takes all of it, in pieces of `n_batch`, before the next
+    /// layer starts. A long prompt uses nearly every expert, so batch after
+    /// batch would read nearly the whole model each time; this way, a layer's
+    /// experts are read once for all the pieces, while the scratch buffers
+    /// stay those of a normal batch.
+    fn forward_wide(&mut self, tokens: &[u32], pos0: usize, top: Option<TopReq>) -> Result<()> {
+        let (n, m, e) = (tokens.len(), self.n_batch, self.hp.n_embd);
+        self.verify_len = 0;
+        self.profile.clear();
+        self.profile_steps = 0;
+        self.profile_host = [0.0; 3];
+        for sh in &mut self.shards {
+            sh.bidir = false;
+            sh.piece = m;
+        }
+        if let Some(s) = &self.stream {
+            s.0.tick(n);
+        }
+        let row = (e * 4) as u64;
+        // Moves a piece (first row, rows) between `wide` and a buffer the host sees.
+        let hand = |sh: &mut Shard, at: usize, len: usize, into: bool| -> Result<()> {
+            let (at, len) = (at as u64 * row, len as u64 * row);
+            let wide = sh.wide.as_ref().context("no room for a long batch")?.slice(at, len);
+            sh.rec.begin()?;
+            if into { sh.rec.copy(sh.io_in.slice(0, len), wide)? } else { sh.rec.copy(wide, sh.io_out.slice(0, len))? }
+            sh.rec.submit_and_wait()
+        };
+        let pieces: Vec<(usize, usize)> = (0..n).step_by(m).map(|a| (a, m.min(n - a))).collect();
+        for &(at, len) in &pieces {
+            self.fill_input(&tokens[at..at + len], pos0 + at)?;
+            hand(&mut self.shards[0], at, len, true)?;
+        }
+        let n_shards = self.shards.len();
+        for i in 0..n_shards {
+            let last = i + 1 == n_shards;
+            let (done, rest) = self.shards.split_at_mut(i + 1);
+            let shard = &mut done[i];
+            shard.rec.hold_splits = false;
+            shard.record(&self.hp, n, pos0, self.n_ctx, i == 0, last, false, top, 0)?;
+            shard.rec.submit_and_wait()?;
+            if last {
+                if top.is_none() {
+                    shard.io_out.read_f32(0, &mut self.logits)?;
+                }
+                break;
+            }
+            for &(at, len) in &pieces {
+                hand(shard, at, len, false)?;
+                let bytes = len * e * 4;
+                shard.io_out.read(0, &mut rest[0].io_in.mapped_mut().context("input buffer is not mapped")?[..bytes])?;
+                rest[0].io_in.flush(0, bytes as u64)?;
+                hand(&mut rest[0], at, len, true)?;
+            }
+        }
+        if let Some((_, slots)) = self.ring {
+            self.ring_floor = self.ring_floor.max((pos0 + n).saturating_sub(slots));
+        }
+        Ok(())
+    }
+
     /// Runs one batch (at most `n_batch` tokens) at positions `pos0..`,
     /// ending in hidden states, top-k candidates or (neither) all logits.
     fn forward_mode(&mut self, tokens: &[u32], pos0: usize, hidden: bool, top: Option<TopReq>, snap: usize) -> Result<()> {
@@ -1571,14 +1758,39 @@ impl Model {
         let mut t_rec = std::time::Duration::ZERO;
         let mut t_wait = std::time::Duration::ZERO;
         // Devices run one after another; each one's commands are recorded
-        // while the previous device computes.
+        // while the previous device computes. With streamed experts they run
+        // while they are recorded, so each device waits for its input.
+        let ahead = self.stream.is_none();
+        if let Some(s) = &self.stream {
+            s.0.tick(n);
+        }
         let t = Instant::now();
-        self.shards[0].record(hp, n, pos0, n_ctx, true, n_shards == 1, hidden, top, snap)?;
-        t_rec += t.elapsed();
-        self.shards[0].rec.submit()?;
+        if ahead {
+            self.shards[0].record(hp, n, pos0, n_ctx, true, n_shards == 1, hidden, top, snap)?;
+            t_rec += t.elapsed();
+            self.shards[0].rec.submit()?;
+        }
         for i in 0..n_shards {
             let last = i + 1 == n_shards;
-            if !last {
+            if !ahead {
+                let t = Instant::now();
+                let rec = &mut self.shards[i].rec;
+                rec.hold_splits = false;
+                let r = self.shards[i].record(hp, n, pos0, n_ctx, i == 0, last, hidden, top, snap);
+                let rec = &mut self.shards[i].rec;
+                if let Err(e) = r {
+                    // A drive failed, say. Leave the device ready for the
+                    // next request, which starts from an empty cache: this
+                    // batch may have overwritten part of it.
+                    if rec.is_recording() {
+                        let _ = rec.submit_and_wait();
+                    }
+                    self.reset_cache();
+                    return Err(e);
+                }
+                rec.submit()?;
+                t_rec += t.elapsed();
+            } else if !last {
                 let t = Instant::now();
                 // Its input arrives only after this device finishes, so
                 // long steps' early parts must not be submitted while recording.
@@ -1613,9 +1825,11 @@ impl Model {
                 let next = &mut rest[0];
                 shard.io_out.read(0, &mut next.io_in.mapped_mut().context("input buffer is not mapped")?[..bytes])?;
                 next.io_in.flush(0, bytes as u64)?;
-                let t = Instant::now();
-                next.rec.submit()?;
-                t_wait += t.elapsed();
+                if ahead {
+                    let t = Instant::now();
+                    next.rec.submit()?;
+                    t_wait += t.elapsed();
+                }
             }
         }
         if decode {
@@ -1634,7 +1848,7 @@ impl Model {
         if let Some((_, rows)) = self.conv_ring {
             self.conv_floor = self.conv_floor.max((pos0 + n).saturating_sub(rows));
         }
-        Ok(())
+        self.inject_taps(n, pos0)
     }
 
     /// Splits each device's work into submissions of about `flops` (normally
@@ -1740,18 +1954,20 @@ impl ScratchLayout {
             (hp.n_head * (q_chunk * n_ctx).max(hp.n_cross_ctx * cross::cross_images())) as u64 * f, // scores (also one query's over the images)
             ml_off + max_splits * hp.n_head as u64 * 2 * f,       // part: split outputs, then (max, sum)
             if dense_ffn { nb * ffn_w * f } else { 16 },          // gate
-            if dense_ffn { nb * ffn_w * f } else { 16 },          // up
+            if dense_ffn && hp.arch != Arch::Ergo { nb * ffn_w * f } else { 16 }, // up
         ];
         let pairs = nb * hp.n_expert_used as u64;
         if hp.n_expert > 0 {
             // Gemma 4's (and Qwen 4's and 3.5's, if merged) fused gate/up rows produce both halves into `up`.
+            // Ergo's have no gate, and leave `up` alone.
+            let gated = hp.arch != Arch::Ergo;
             let up_rows = if gemma4_moe || matches!(hp.arch, Arch::Qwen4 | Arch::Qwen35 | Arch::Inkling2) { 2 } else { 1 };
             sizes.extend([
                 nb * hp.n_expert as u64 * f,          // router logits
                 pairs * 4,                            // expert ids
                 pairs * f,                            // expert weights
                 pairs * hp.n_ff_exp as u64 * f,       // expert gate
-                pairs * hp.n_ff_exp as u64 * f * up_rows, // expert up
+                if gated { pairs * hp.n_ff_exp as u64 * f * up_rows } else { 16 }, // expert up
                 pairs * hp.n_embd as u64 * f,         // expert down
                 (hp.n_expert as u64 + 1 + pairs) * 4, // pairs by expert
             ]);
@@ -1810,6 +2026,7 @@ impl Shard {
         opts: &LoadOptions,
         layer_names: &dyn Fn(usize) -> Vec<String>,
         snaps: usize,
+        stream: Option<&place::Streaming>,
     ) -> Result<Shard> {
         let info = dev.info().clone();
         gpu::trace::trace(|| format!("shard on device {} ({}): layers {layers:?}, last {last}", info.index, info.name));
@@ -1820,7 +2037,7 @@ impl Shard {
         for l in layers.clone() {
             for name in layer_names(l) {
                 // Qwen 4's Engram convolution is converted on the host (see qwen4::build).
-                if name.ends_with(".ple_conv1d.weight") {
+                if name.ends_with(".ple_conv1d.weight") || stream.is_some_and(|s| s.layout.streams(l, &name)) {
                     continue;
                 }
                 plans.push(plan_tensor(tensor_info(gguf, &name)?, limits)?);
@@ -1883,27 +2100,38 @@ impl Shard {
         let mut rec = dev.recorder()?;
         let mut staging: Option<Buffer> = None;
         let mut tensors: Vec<(String, Tensor)> = Vec::with_capacity(plans.len());
+        let source = |p: &Planned| tensor_info(gguf, if p.name == "output.weight" { output_name } else { &p.name });
+        let ahead = gguf.read_ahead(plans.iter().map(source).collect::<Result<Vec<_>>>()?);
         for p in plans {
-            let src = tensor_info(gguf, if p.name == "output.weight" { output_name } else { &p.name })?;
-            let data = gguf.tensor_data(src);
+            let src = source(&p)?;
             let row_bytes = src.row_bytes() as usize;
             let row_blocks = (p.k as usize) / p.ty.block_size();
             let mut chunks = Vec::new();
             for &(row0, rows, _) in &p.chunks {
                 let mut buf = bufs.next().unwrap();
                 let n_blocks = row_blocks * rows as usize;
-                let src = &data[row0 as usize * row_bytes..(row0 + rows) as usize * row_bytes];
-                gpu::trace::trace(|| format!("upload {} {} rows {row0}..{} ({:.1} MiB into a {:.1} MiB buffer)", p.name, p.ty.name(), row0 + rows, src.len() as f64 / 1048576.0, buf.size() as f64 / 1048576.0));
-                upload(&dev, &mut rec, &mut staging, p.ty, src, &mut buf)
+                let (at, bb) = (row0 as usize * row_bytes, p.ty.block_bytes());
+                gpu::trace::trace(|| format!("upload {} {} rows {row0}..{} ({:.1} MiB into a {:.1} MiB buffer)", p.name, p.ty.name(), row0 + rows, (rows as usize * row_bytes) as f64 / 1048576.0, buf.size() as f64 / 1048576.0));
+                upload_with(&dev, &mut rec, &mut staging, p.ty, n_blocks, &mut |b0, nb| gguf.read_range(src, at + b0 * bb, nb * bb), &mut buf)
                     .with_context(|| format!("uploading {} (rows {row0}..{})", p.name, row0 + rows))?;
                 chunks.push(Chunk { buf, row0, rows, d_off: repack::scale_offset_words(p.ty, n_blocks) });
             }
-            tensors.push((p.name.clone(), Tensor { ty: p.ty, k: p.k, rows_per_expert: p.rows_per_expert, chunks }));
+            tensors.push((p.name.clone(), Tensor { ty: p.ty, k: p.k, rows_per_expert: p.rows_per_expert, chunks, stream: None }));
+            if let Some(a) = &ahead {
+                a.used(gguf.file_bytes(src) as u64);
+            }
         }
-        drop(staging);
+        drop((staging, ahead));
         // Weight types of the matrices, whose matrix-vector kernels get tuned below.
-        let matrix_types: Vec<GgmlType> =
+        let mut matrix_types: Vec<GgmlType> =
             tensors.iter().filter(|(_, t)| t.chunks.iter().map(|c| c.rows).sum::<u32>() > 1).map(|(_, t)| t.ty).collect();
+        // Streamed experts: stand-ins for tensors whose weights come later.
+        if let Some(s) = stream {
+            matrix_types.extend(s.layout.matrix_types());
+            for l in layers.clone() {
+                tensors.extend(layer_names(l).into_iter().filter_map(|n| s.layout.tensor(l, &n).map(|t| (n, t))));
+            }
+        }
         fn take_t(tensors: &mut Vec<(String, Tensor)>, name: &str) -> Option<Tensor> {
             let i = tensors.iter().position(|(n, _)| n == name)?;
             Some(tensors.swap_remove(i).1)
@@ -1991,6 +2219,10 @@ impl Shard {
                     down_scale: need_t(t, &w("ffn_down_exps.scale"))?,
                     post_norm_2: need_t(t, &w("post_ffw_norm_2.weight"))?,
                 }
+            } else if hp.arch == Arch::Ergo && l < hp.n_dense_lead {
+                Ffn::Plain { up: need_t(t, &w("ffn_up.weight"))?, down: need_t(t, &w("ffn_down.weight"))? }
+            } else if hp.arch == Arch::Ergo {
+                Ffn::Ergo(Box::new(ergo::Moe::take(hp, l, t)?))
             } else if hp.n_expert > 0 {
                 Ffn::Moe {
                     router: need_t(t, &w("ffn_gate_inp.weight"))?,
@@ -2028,6 +2260,11 @@ impl Shard {
                 cache_len: rope.cache_lens[hp.kv_source(l)] as u32,
                 post_attn_norm: if hp.sandwich_norms { Some(need_t(&mut tensors, &w("post_attention_norm.weight"))?) } else { None },
                 post_ffn_norm: if hp.sandwich_norms { Some(need_t(&mut tensors, &w("post_ffw_norm.weight"))?) } else { None },
+                resid: if hp.arch == Arch::Ergo {
+                    Some((need_t(&mut tensors, &w("attn_resid_scale.weight"))?, need_t(&mut tensors, &w("ffn_resid_scale.weight"))?))
+                } else {
+                    None
+                },
                 out_scale: match gguf.tensor(&w("layer_output_scale.weight")) {
                     Some(ti) => {
                         let mut v = vec![0f32; ti.n_elements() as usize];
@@ -2058,7 +2295,7 @@ impl Shard {
             if let Ffn::Moe { router_b, gate_b, up_b, down_b, .. } = &layer.ffn {
                 small.extend([router_b, gate_b, up_b, down_b]);
             }
-            for b in small.into_iter().flatten() {
+            for b in small.into_iter().flatten().chain(layer.resid.iter().flat_map(|(a, b)| [a, b])) {
                 ensure!(b.ty == GgmlType::F32, "bias/norm tensors must be F32");
             }
             if let Ffn::Gemma4Moe { post_norm_1, router_norm, pre_norm_2, down_scale, post_norm_2, gate_up_exps, .. } = &layer.ffn {
@@ -2073,8 +2310,8 @@ impl Shard {
                 );
             }
             ensure!(layer.attn_norm.ty == GgmlType::F32 && layer.ffn_norm.ty == GgmlType::F32, "norm weights must be F32");
-            if hp.arch == Arch::Qwen3 || hp.arch == Arch::Qwen3Moe {
-                ensure!(layer.q_norm.is_some() && layer.k_norm.is_some(), "Qwen3 layer {l} is missing q/k norms");
+            if matches!(hp.arch, Arch::Qwen3 | Arch::Qwen3Moe | Arch::Ergo) {
+                ensure!(layer.q_norm.is_some() && layer.k_norm.is_some(), "layer {l} is missing q/k norms");
             }
             if let Some((name, _)) = tensors.iter().find(|(n, _)| n.starts_with(&w(""))) {
                 eprintln!("note: tensor {name} is not used");
@@ -2129,7 +2366,7 @@ impl Shard {
         }
         .into_iter();
         let mut next = || scratch.next().unwrap();
-        let act = Act {
+        let mut act = Act {
             x: next(),
             cur: next(),
             q: next(),
@@ -2142,7 +2379,7 @@ impl Shard {
             up: next(),
             // Same order as `sizes`: expert scratch, then logits.
             moe: if hp.n_expert > 0 {
-                Some(MoeAct { router: next(), ids: next(), wts: next(), gate: next(), up: next(), down: next(), route: next() })
+                Some(MoeAct { router: next(), ids: next(), wts: next(), gate: next(), up: next(), down: next(), route: next(), bank: None })
             } else {
                 None
             },
@@ -2182,6 +2419,20 @@ impl Shard {
         if opts.profile && info.timestamps {
             rec.enable_profiling(4096)?;
         }
+        // Streamed experts: room for long prompts' hidden states (the other
+        // families' layers don't run in pieces).
+        let rows = WIDE_BATCH.min(n_ctx);
+        let pieces = stream.is_some() && rows > n_batch && !layer_list.is_empty() && ple.is_none() && mtp.is_none() && layer_list.iter().all(|l| l.cross.is_none() && l.kv_src.is_none());
+        let wide = if pieces { Some(dev.create_buffer((rows * hp.n_embd) as u64 * f, MemoryKind::Device)?) } else { None };
+        // The experts' slots get what VRAM is left, less what is still to come.
+        let mut bank_bytes = 0;
+        if let (Some(s), Some(m)) = (stream, act.moe.as_mut()) {
+            let free: u64 = dev.heaps().iter().filter(|h| h.device_local).map(|h| h.available()).sum();
+            let room = free.saturating_sub(s.headroom(&info, last)).min(opts.stream.vram.unwrap_or(u64::MAX));
+            let bank = stream::Bank::new(&dev, &s.handle, layers.clone(), room, n_batch * hp.n_expert_used, hp.n_expert_used)?;
+            bank_bytes = bank.bytes();
+            m.bank = Some(bank);
+        }
         Ok(Shard {
             rec,
             layers: layer_list,
@@ -2199,6 +2450,7 @@ impl Shard {
             top,
             mtp,
             spark: None,
+            taps: Vec::new(),
             restore: None,
             dummy,
             rope_tables,
@@ -2208,7 +2460,7 @@ impl Shard {
                 device: info,
                 layers,
                 output: last,
-                weight_bytes,
+                weight_bytes: weight_bytes + bank_bytes,
                 cache_bytes: kv_sizes.iter().sum::<u64>() + state_bytes + qwen4_state + qwen35_state + inkling_state,
                 scratch_bytes: scratch_bytes + ple_bytes,
                 weights_in_host_memory: host_weights,
@@ -2223,6 +2475,8 @@ impl Shard {
             submit_flops: if q8 && !dev.info().int8_dot.1 { SUBMIT_FLOPS / 8 } else { SUBMIT_FLOPS },
             cross: Vec::new(),
             bidir: false,
+            wide,
+            piece: 0,
             dev,
         })
     }
@@ -2239,42 +2493,65 @@ fn staging_blocks(ty: GgmlType, n_blocks: usize) -> usize {
 /// Copies one tensor chunk (file layout) into its GPU buffer in GPU layout:
 /// directly when the buffer is host-visible, else through a staging buffer.
 pub(crate) fn upload(dev: &Device, rec: &mut Recorder, staging: &mut Option<Buffer>, ty: GgmlType, src: &[u8], dst: &mut Buffer) -> Result<()> {
-    if let Some(mem) = dst.mapped_mut() {
-        let len = repack::gpu_bytes(ty, src.len() / ty.block_bytes());
-        repack::repack(ty, src, &mut mem[..len]);
-        return dst.flush(0, len as u64);
-    }
     let bb = ty.block_bytes();
-    let n_blocks = src.len() / bb;
+    upload_with(dev, rec, staging, ty, src.len() / bb, &mut |b0, nb| Ok(Cow::Borrowed(&src[b0 * bb..(b0 + nb) * bb])), dst)
+}
+
+/// [`upload`] of `n_blocks` blocks that `read` delivers in pieces: given the
+/// first block and how many, their bytes in the file's layout.
+pub(crate) fn upload_with<'a>(
+    dev: &Device,
+    rec: &mut Recorder,
+    staging: &mut Option<Buffer>,
+    ty: GgmlType,
+    n_blocks: usize,
+    read: &mut dyn FnMut(usize, usize) -> Result<Cow<'a, [u8]>>,
+    dst: &mut Buffer,
+) -> Result<()> {
     let d_off = repack::scale_offset_words(ty, n_blocks) as u64 * 4;
     let body_per_block = repack::part_bytes(ty, 1).0 as u64;
     let per_piece = staging_blocks(ty, n_blocks);
-    if staging.is_none() {
+    let direct = dst.is_mapped();
+    if staging.is_none() && !direct {
         *staging = Some(dev.create_buffer(STAGING_BYTES as u64 + 4096, MemoryKind::Host)?);
     }
-    let stage = staging.as_mut().unwrap();
     let mut b0 = 0;
     while b0 < n_blocks {
         let nb = per_piece.min(n_blocks - b0);
         let (body_len, scale_len) = repack::part_bytes(ty, nb);
+        let src = read(b0, nb)?;
+        let bodies_at = b0 as u64 * body_per_block;
+        let scales_at = d_off + b0 as u64 * repack::scale_size(ty) as u64;
+        if direct {
+            let mem = dst.mapped_mut().context("weight buffer is not mapped")?;
+            if scale_len > 0 {
+                let (bodies, scales) = mem.split_at_mut(d_off as usize);
+                let at = (scales_at - d_off) as usize;
+                repack::repack_parts(ty, &src, &mut scales[at..at + scale_len], &mut bodies[bodies_at as usize..][..body_len]);
+            } else {
+                repack::repack_parts(ty, &src, &mut [], &mut mem[bodies_at as usize..][..body_len]);
+            }
+            b0 += nb;
+            continue;
+        }
+        let stage = staging.as_mut().unwrap();
         {
             let mem = stage.mapped_mut().context("staging buffer is not mapped")?;
             let (bodies, rest) = mem.split_at_mut(body_len);
-            repack::repack_parts(ty, &src[b0 * bb..(b0 + nb) * bb], &mut rest[..scale_len], bodies);
+            repack::repack_parts(ty, &src, &mut rest[..scale_len], bodies);
         }
         stage.flush(0, (body_len + scale_len) as u64)?;
-        gpu::trace::trace(|| format!("  copy blocks {b0}..{} ({:.1} MiB) at offset {}", b0 + nb, (body_len + scale_len) as f64 / 1048576.0, b0 as u64 * body_per_block));
+        gpu::trace::trace(|| format!("  copy blocks {b0}..{} ({:.1} MiB) at offset {bodies_at}", b0 + nb, (body_len + scale_len) as f64 / 1048576.0));
         rec.begin()?;
-        rec.copy(stage.slice(0, body_len as u64), dst.slice(b0 as u64 * body_per_block, body_len as u64))?;
+        rec.copy(stage.slice(0, body_len as u64), dst.slice(bodies_at, body_len as u64))?;
         if scale_len > 0 {
-            let so = d_off + b0 as u64 * repack::scale_size(ty) as u64;
-            let len = (scale_len as u64).min(dst.size() - so);
-            rec.copy(stage.slice(body_len as u64, len), dst.slice(so, len))?;
+            let len = (scale_len as u64).min(dst.size() - scales_at);
+            rec.copy(stage.slice(body_len as u64, len), dst.slice(scales_at, len))?;
         }
         rec.submit_and_wait()?;
         b0 += nb;
     }
-    Ok(())
+    if direct { dst.flush(0, dst.size()) } else { Ok(()) }
 }
 
 pub(crate) fn rows_threads(n: u64) -> [u32; 3] {
@@ -2354,21 +2631,41 @@ impl Shard {
         Ok(())
     }
 
-    /// Lists the batch's (token, slot) pairs by expert in `m.route` when any
-    /// of the expert tensors `ws` takes the 8-bit expert products on this
-    /// batch of `n` tokens (see [`Self::experts`]).
+    /// Records `f`, the products ([`Self::experts`]) of a batch of `n` tokens
+    /// with the expert tensors `ws` and what lies between them, after the
+    /// router wrote the experts to `m.ids`.
+    ///
+    /// First lists the batch's (token, slot) pairs by expert when any of the
+    /// tensors takes the 8-bit expert products on this batch. For experts
+    /// streamed from disk it also waits for the router and brings in the
+    /// experts it chose (see [`stream::Bank::run`]); `f` is then recorded
+    /// again for each part of them, if they don't all fit at once, so it must
+    /// only write per pair and leave combining the pairs to its caller.
     #[allow(clippy::too_many_arguments)]
-    fn sort_experts(rec: &mut Recorder, k: &Kernels, q8: Option<&(Buffer, Buffer)>, m: &MoeAct, ws: &[&Tensor], n: usize, n_expert: usize, kx: usize) -> Result<()> {
-        if q8.is_some() && ws.iter().any(|w| k.q8_id_for(w.ty, n as u32, w.k, n_expert).is_some()) {
+    fn with_experts(
+        rec: &mut Recorder,
+        k: &Kernels,
+        q8: Option<&(Buffer, Buffer)>,
+        m: &MoeAct,
+        ws: &[&Tensor],
+        (n, kx, n_expert): (usize, usize, usize),
+        mut f: impl FnMut(&mut Recorder) -> Result<()>,
+    ) -> Result<()> {
+        let lists = q8.is_some() && ws.iter().any(|w| k.q8_id_for(w.ty, n as u32, w.k, n_expert).is_some());
+        if let Some(s) = ws[0].stream {
+            let bank = m.bank.as_ref().context("streamed experts without a bank")?;
+            return bank.run(rec, &m.ids, s.layer as usize, n * kx, lists, &mut f);
+        }
+        if lists {
             k.moe_sort(rec, m.ids.whole(), m.route.whole(), (n * kx) as u32, n_expert as u32)?;
         }
-        Ok(())
+        f(rec)
     }
 
     /// Records the expert products `y[p] = W[expert(p)] · x[p / x_div] (+ bias)`
     /// for the `n * kx` (token, slot) pairs of a batch of `n` tokens, over all
     /// of `w`'s chunks. Prompts take the 8-bit products of each expert's pairs
-    /// at once where the format has them (after [`Self::sort_experts`]);
+    /// at once where the format has them (inside [`Self::with_experts`]);
     /// otherwise each pair is a matrix-vector product. With `quantized`, the
     /// 8-bit copy of `x` from the previous call is reused. Returns whether
     /// that copy now holds `x`.
@@ -2390,14 +2687,25 @@ impl Shard {
     ) -> Result<bool> {
         let rpe = w.rows_per_expert.max(1);
         let pairs = (n * kx) as u32;
-        let b = bias.map_or(dummy.whole(), |t| t.whole());
+        // Streamed experts are found by slot, in the bank's chunks.
+        let view = m.view(w)?;
+        let chunks = view.as_ref().map_or(&w.chunks[..], |v| v.chunks);
+        let b = match bias {
+            Some(t) => m.view(t)?.map_or_else(|| t.whole(), |v| v.chunks[0].buf.whole()),
+            None => dummy.whole(),
+        };
+        let mut again = false;
         if let (Some((xq, xs)), Some(kern)) = (q8, k.q8_id_for(w.ty, n as u32, w.k, n_expert)) {
             let nk = (pairs / x_div) as u64 * w.k as u64;
             let (xq, xs) = (xq.slice(0, nk), xs.slice(0, nk / 32 * 8));
             if !quantized {
                 k.quantize_q8(rec, x.slice(0, nk * 4), xq, xs, pairs / x_div, w.k)?;
             }
-            for (i, c) in w.chunks.iter().enumerate() {
+            let (route, n_ids) = view.as_ref().map_or((m.route.whole(), n_expert as u32), |v| (v.route, v.n_slots));
+            for c in chunks {
+                if view.as_ref().is_some_and(|v| v.pairs(c.row0 / rpe, (c.row0 + c.rows) / rpe).1 == 0) {
+                    continue;
+                }
                 let p = MatIdQ8Params {
                     m: rpe,
                     k: w.k,
@@ -2406,15 +2714,16 @@ impl Shard {
                     x_div,
                     e0: c.row0 / rpe,
                     flags: bias.is_some() as u32,
-                    list_off: n_expert as u32 + 1,
+                    list_off: n_ids + 1,
                 };
-                k.matmul_id_q8(rec, kern, c.buf.whole(), p, xq, xs, y.whole(), b, m.route.whole(), c.rows / rpe, i > 0)?;
+                k.matmul_id_q8(rec, kern, c.buf.whole(), p, xq, xs, y.whole(), b, route, c.rows / rpe, again)?;
+                again = true;
             }
             return Ok(true);
         }
         // Chunks hold disjoint experts, so they need no barrier between them.
-        for (i, c) in w.chunks.iter().enumerate() {
-            let p = MatIdParams {
+        for c in chunks {
+            let mut p = MatIdParams {
                 m: rpe,
                 k: w.k,
                 pairs,
@@ -2424,7 +2733,18 @@ impl Shard {
                 e1: (c.row0 + c.rows) / rpe,
                 flags: bias.is_some() as u32,
             };
-            k.matmul_id(rec, w.ty, c.buf.whole(), p, x.whole(), y.whole(), b, m.ids.whole(), sg, i > 0)?;
+            let mut ids = m.ids.whole();
+            if let Some(v) = &view {
+                // Only this chunk's pairs, from the bank's list.
+                (p.e1, p.pairs) = v.pairs(p.e0, p.e1);
+                p.flags |= 2;
+                ids = v.ids;
+                if p.pairs == 0 {
+                    continue;
+                }
+            }
+            k.matmul_id(rec, w.ty, c.buf.whole(), p, x.whole(), y.whole(), b, ids, sg, again)?;
+            again = true;
         }
         Ok(false)
     }
@@ -2466,8 +2786,9 @@ impl Shard {
         let rope_mscale = self.rope_mscale;
         let cross_seen = self.cross.clone();
         let bidir = self.bidir;
+        let piece = self.piece;
         let Shard {
-            rec, layers, hybrid, qwen4, qwen35, inkling, ple, output_norm, output, act, io_in, io_out, hidden_out, top: top_bufs, mtp, spark, restore, dummy, rope_tables, kernels: k, ..
+            rec, layers, hybrid, qwen4, qwen35, inkling, ple, output_norm, output, act, io_in, io_out, hidden_out, top: top_bufs, mtp, spark, taps, wide, restore, dummy, rope_tables, kernels: k, ..
         } = self;
         let q8 = act.q8.as_ref();
         let e = hp.n_embd;
@@ -2486,7 +2807,10 @@ impl Shard {
         }
         // The hidden state crossing devices (Qwen 4: all residual streams).
         let r = hp.n_resid();
-        rec.copy(io_in.slice(0, (n * r) as u64 * f), act.x.slice(0, (n * r) as u64 * f))?;
+        let wide = wide.as_ref().filter(|_| piece > 0);
+        if wide.is_none() {
+            rec.copy(io_in.slice(0, (n * r) as u64 * f), act.x.slice(0, (n * r) as u64 * f))?;
+        }
         // Gemma 4 E2B/E4B: this device's layers' per-layer inputs, from the
         // input rows on the first device.
         if let Some(p) = ple.as_ref() {
@@ -2495,7 +2819,7 @@ impl Shard {
         }
 
         // Matmul FLOPs of one layer for this batch (active experts only), plus attention.
-        let params = |t: &Tensor| t.chunks.iter().map(|c| c.rows as u64 * t.k as u64).sum::<u64>();
+        let params = |t: &Tensor| t.params();
         let mat_params: u64 = layers.iter().map(|l| {
             let attn: u64 = [Some(&l.wq), l.wk.as_ref(), l.wv.as_ref(), Some(&l.wo)].iter().flatten().map(|t| params(t)).sum();
             let ffn = match &l.ffn {
@@ -2507,10 +2831,15 @@ impl Shard {
                     params(gate) + params(up) + params(down) + params(router)
                         + (params(gate_up_exps) + params(down_exps)) / hp.n_expert as u64 * hp.n_expert_used as u64
                 }
+                Ffn::Plain { up, down } => params(up) + params(down),
+                Ffn::Ergo(m) => m.params(hp),
             };
             attn + ffn
         }).max().unwrap_or(0);
-        let layer_flops = 2 * n as u64 * mat_params + 4 * (n * (pos0 + n) * hp.n_head * hp.head_dim) as u64;
+        let layer_flops = {
+            let m = if wide.is_some() { piece } else { n };
+            2 * m as u64 * mat_params + 4 * (m * (pos0 + n) * hp.n_head * hp.head_dim) as u64
+        };
         let mut pending_flops = 0u64;
 
         // Nemotron-H's blocks (`layers` is empty for it).
@@ -2541,12 +2870,39 @@ impl Shard {
         // they run on that row alone (as llama.cpp prunes them).
         let (mut rows, mut row0) = (n, 0);
         let (n_all, pos_all) = (n, pos0);
-        for (li, layer) in layers.iter().enumerate() {
-            if li > 0 && pending_flops + layer_flops > submit_flops {
+        // A batch in pieces: each layer runs all of them before the next one
+        // does (`Model::forward_wide`).
+        let pieces: Vec<(usize, usize)> = if wide.is_some() { (0..n).step_by(piece).map(|a| (a, piece.min(n - a))).collect() } else { vec![(0, n)] };
+        // Swaps the piece in `act.x` for another.
+        let swap = |rec: &mut Recorder, from: Option<(usize, usize)>, to: Option<(usize, usize)>| -> Result<()> {
+            let Some(w) = wide else { return Ok(()) };
+            let bytes = |(at, m): (usize, usize)| ((at * e) as u64 * f, (m * e) as u64 * f);
+            if let Some((at, len)) = from.map(bytes) {
+                rec.copy(act.x.slice(0, len), w.slice(at, len))?;
+            }
+            if let Some((at, len)) = to.map(bytes) {
+                rec.copy(w.slice(at, len), act.x.slice(0, len))?;
+            }
+            Ok(())
+        };
+        let mut held = None;
+        for ((li, layer), &(at, part)) in layers.iter().enumerate().flat_map(|l| pieces.iter().map(move |p| (l, p))) {
+            if wide.is_some() {
+                swap(rec, held.replace((at, part)), Some((at, part)))?;
+                (rows, row0) = (part, at);
+            }
+            if let Some(b) = act.moe.as_ref().and_then(|m| m.bank.as_ref()) {
+                b.set_after(n_all - at - part);
+            }
+            if (li > 0 || at > 0) && pending_flops + layer_flops > submit_flops {
                 rec.split()?;
                 pending_flops = 0;
             }
             pending_flops += layer_flops;
+            for t in taps.iter().filter(|t| t.layer == li) {
+                let bytes = (n * e) as u64 * f;
+                rec.copy(act.x.slice(0, bytes), t.buf.slice(0, bytes))?;
+            }
             if layer.kv_src.is_some() && last && !hidden && rows > 1 {
                 row0 = n_all - 1;
                 rows = 1;
@@ -2748,13 +3104,36 @@ impl Shard {
                 t0 += nt;
             }
 
-            match &layer.post_attn_norm {
+            match (&layer.post_attn_norm, &layer.resid) {
+                (Some(pn), Some((attn_resid, ffn_resid))) => {
+                    let ctx = hybrid::Ctx { k, act, dummy, sg, q_chunk, split_len, ml_off, submit_flops };
+                    Self::matmul(rec, k, dummy, q8, sg, &layer.wo, &act.att, &act.cur, n, e, None, false)?;
+                    Self::rms_resid(rec, k, &act.cur, pn, attn_resid, &act.x, n, e, hp.rms_eps)?;
+                    if layer_flops > submit_flops {
+                        rec.split()?;
+                    }
+                    Self::rms(rec, k, &act.x, 0, &layer.ffn_norm, &act.cur, n, e, hp.rms_eps)?;
+                    let out = match &layer.ffn {
+                        Ffn::Plain { up, down } => {
+                            Self::plain_ffn(rec, &ctx, up, down, n, e)?;
+                            &act.cur
+                        }
+                        Ffn::Ergo(m) => {
+                            Self::record_ergo_moe(rec, &ctx, hp, m, n)?;
+                            &act.q
+                        }
+                        _ => unreachable!("Ergo's layers have its feed-forward networks"),
+                    };
+                    let pn = layer.post_ffn_norm.as_ref().context("Ergo layer without post_ffw_norm")?;
+                    Self::rms_resid(rec, k, out, pn, ffn_resid, &act.x, n, e, hp.rms_eps)?;
+                    continue;
+                }
                 // Gemma: x += norm(attention output).
-                Some(pn) => {
+                (Some(pn), None) => {
                     Self::matmul(rec, k, dummy, q8, sg, &layer.wo, &act.att, &act.cur, n, e, layer.bo.as_ref(), false)?;
                     Self::rms_add(rec, k, &act.cur, pn, &act.x, n, e, hp.rms_eps)?;
                 }
-                None => Self::matmul(rec, k, dummy, q8, sg, &layer.wo, &act.att, &act.x, n, e, layer.bo.as_ref(), true)?,
+                (None, _) => Self::matmul(rec, k, dummy, q8, sg, &layer.wo, &act.att, &act.x, n, e, layer.bo.as_ref(), true)?,
             }
             if layer_flops > submit_flops {
                 // Very large layers: also split between attention and FFN.
@@ -2785,12 +3164,14 @@ impl Shard {
                 // Experts on norm₂ₚᵣₑ(x): fused gate/up rows, GELU GLU, down.
                 Self::rms(rec, k, &act.x, 0, pre_norm_2, &act.cur, n, e, hp.rms_eps)?;
                 let sz = (n, kx, hp.n_expert);
-                Self::sort_experts(rec, k, q8, m, &[gate_up_exps, down_exps], n, hp.n_expert, kx)?;
-                Self::experts(rec, k, dummy, q8, sg, m, gate_up_exps, None, &act.cur, &m.up, sz, kx as u32, false)?;
-                let gn = pairs as u64 * hp.n_ff_exp as u64;
-                let fp = GluFusedParams { n: gn as u32, half: hp.n_ff_exp as u32 };
-                rec.dispatch(&k.glu_fused, &[m.gate.whole(), m.up.whole()], fp.bytes(), groups_1d(gn, 256))?;
-                Self::experts(rec, k, dummy, q8, sg, m, down_exps, None, &m.gate, &m.down, sz, 1, false)?;
+                Self::with_experts(rec, k, q8, m, &[gate_up_exps, down_exps], sz, |rec| {
+                    Self::experts(rec, k, dummy, q8, sg, m, gate_up_exps, None, &act.cur, &m.up, sz, kx as u32, false)?;
+                    let gn = pairs as u64 * hp.n_ff_exp as u64;
+                    let fp = GluFusedParams { n: gn as u32, half: hp.n_ff_exp as u32 };
+                    rec.dispatch(&k.glu_fused, &[m.gate.whole(), m.up.whole()], fp.bytes(), groups_1d(gn, 256))?;
+                    Self::experts(rec, k, dummy, q8, sg, m, down_exps, None, &m.gate, &m.down, sz, 1, false)?;
+                    Ok(())
+                })?;
                 // q = Σ weights · expert outputs; att += norm₂(q); x += norm(att).
                 rec.fill(act.q.slice(0, ne), 0)?;
                 let cp = CombineParams { n_tok: n as u32, n: e as u32, k: kx as u32 };
@@ -2844,17 +3225,19 @@ impl Shard {
                     rec.dispatch(&k.moe_route, &[m.router.whole(), m.ids.whole(), m.wts.whole()], rp.bytes(), [(n as u32).div_ceil(64), 1, 1])?;
                     // Expert products.
                     let sz = (n, kx, hp.n_expert);
-                    Self::sort_experts(rec, k, q8, m, &[gate, up, down], n, hp.n_expert, kx)?;
-                    let quantized = Self::experts(rec, k, dummy, q8, sg, m, gate, gate_b.as_ref(), &act.cur, &m.gate, sz, kx as u32, false)?;
-                    Self::experts(rec, k, dummy, q8, sg, m, up, up_b.as_ref(), &act.cur, &m.up, sz, kx as u32, quantized && up.k == gate.k)?;
-                    let gn = pairs as u64 * hp.n_ff_exp as u64;
-                    let gp = GluParams { n: gn as u32, mode, alpha, limit };
-                    rec.dispatch(&k.glu, &[m.gate.whole(), m.up.whole()], gp.bytes(), groups_1d(gn, 256))?;
-                    Self::experts(rec, k, dummy, q8, sg, m, down, down_b.as_ref(), &m.gate, &m.down, sz, 1, false)?;
+                    Self::with_experts(rec, k, q8, m, &[gate, up, down], sz, |rec| {
+                        let quantized = Self::experts(rec, k, dummy, q8, sg, m, gate, gate_b.as_ref(), &act.cur, &m.gate, sz, kx as u32, false)?;
+                        Self::experts(rec, k, dummy, q8, sg, m, up, up_b.as_ref(), &act.cur, &m.up, sz, kx as u32, quantized && up.k == gate.k)?;
+                        let gn = pairs as u64 * hp.n_ff_exp as u64;
+                        let gp = GluParams { n: gn as u32, mode, alpha, limit };
+                        rec.dispatch(&k.glu, &[m.gate.whole(), m.up.whole()], gp.bytes(), groups_1d(gn, 256))?;
+                        Self::experts(rec, k, dummy, q8, sg, m, down, down_b.as_ref(), &m.gate, &m.down, sz, 1, false)?;
+                        Ok(())
+                    })?;
                     let cp = CombineParams { n_tok: n as u32, n: e as u32, k: kx as u32 };
                     rec.dispatch(&k.moe_combine, &[act.x.whole(), m.down.whole(), m.wts.whole()], cp.bytes(), groups_1d((n * e) as u64, 256))?;
                 }
-                Ffn::Gemma4Moe { .. } => unreachable!("handled above"),
+                Ffn::Gemma4Moe { .. } | Ffn::Plain { .. } | Ffn::Ergo(_) => unreachable!("handled above"),
             }
             if let (Some(p), Some(lp)) = (ple.as_ref(), layer.ple.as_ref()) {
                 p.record_layer(rec, k, dummy, q8, sg, lp, act, li, n, row0, hp)?;
@@ -2863,6 +3246,10 @@ impl Shard {
                 let sp = ScaleParams { n: (n * e) as u32, s: layer.out_scale, cap: 0.0 };
                 rec.dispatch(&k.scale, &[act.x.slice(0, (n * e) as u64 * f)], sp.bytes(), groups_1d((n * e) as u64, 256))?;
             }
+        }
+
+        if !last {
+            swap(rec, held, None)?;
         }
 
         // The head needs every row's final-normed state.
@@ -2909,7 +3296,7 @@ impl Shard {
                 }
                 _ => rec.copy(logits.whole(), io_out.whole())?,
             }
-        } else {
+        } else if wide.is_none() {
             rec.copy(act.x.slice(0, (n * r) as u64 * f), io_out.slice(0, (n * r) as u64 * f))?;
         }
         if let Some(m) = mtp.as_ref() {
@@ -2965,7 +3352,7 @@ mod tests {
     #[test]
     fn staged_pieces_fit_the_staging_buffer() {
         use gguf::GgmlType::*;
-        for ty in [F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, MXFP4, NVFP4, Q8_A] {
+        for ty in [F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ4_NL, MXFP4, NVFP4, Q8_A] {
             let n = staging_blocks(ty, usize::MAX / 1024);
             let (body, scales) = repack::part_bytes(ty, n);
             assert!(body + scales <= STAGING_BYTES + 4096, "{ty:?}: {n} blocks, {body} + {scales} bytes");

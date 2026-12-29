@@ -57,6 +57,8 @@ pub struct ServerConfig {
     pub keep_alive: KeepAlive,
     /// Allow weights and KV cache in system memory when VRAM is full.
     pub allow_host_memory: bool,
+    /// Reading experts from disk when a model doesn't fit in VRAM.
+    pub stream: engine::model::StreamOptions,
 }
 
 pub struct Loaded {
@@ -209,6 +211,7 @@ impl Manager {
             // have one (Qwen, Gemma, LLaVA, Inkling 2; $VKLLM_VISION=0: don't load it).
             projector: if std::env::var("VKLLM_VISION").as_deref() == Ok("0") { None } else { local.projector_path(&self.store)? },
             placement: self.cfg.placement,
+            stream: self.cfg.stream.clone(),
         };
         let mut model = Model::load(&self.instance, &path, &opts).map_err(|e| ApiError::internal(format!("loading {model}: {e:#}")))?;
         if let Some(dp) = &draft {

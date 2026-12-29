@@ -8,6 +8,7 @@ use anyhow::{Result, bail};
 use half::f16;
 
 use crate::GgmlType;
+use crate::iq2::{IQ2_LEVELS, IQ2_XXS_GRID};
 
 #[inline]
 fn f16_at(b: &[u8], i: usize) -> f32 {
@@ -17,7 +18,7 @@ fn f16_at(b: &[u8], i: usize) -> f32 {
 /// Can [`dequantize`] decode this type?
 pub fn supported(ty: GgmlType) -> bool {
     use GgmlType::*;
-    matches!(ty, F32 | F16 | BF16 | Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q8_0 | Q2_K | Q3_K | Q4_K | Q5_K | Q6_K | IQ4_NL | MXFP4 | NVFP4 | Q8_A)
+    matches!(ty, F32 | F16 | BF16 | Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q8_0 | Q2_K | Q3_K | Q4_K | Q5_K | Q6_K | IQ2_XXS | IQ4_NL | MXFP4 | NVFP4 | Q8_A)
 }
 
 /// Decodes `out.len()` elements from `src` (which must hold exactly that many).
@@ -209,6 +210,23 @@ pub fn dequantize(ty: GgmlType, src: &[u8], out: &mut [f32]) -> Result<()> {
                 }
             }
         }
+        GgmlType::IQ2_XXS => {
+            for (y, b) in out.chunks_exact_mut(256).zip(blocks) {
+                let d = f16_at(b, 0);
+                for (y, g) in y.chunks_exact_mut(32).zip(b[2..].chunks_exact(8)) {
+                    let bits = u32::from_le_bytes(g[4..8].try_into().unwrap());
+                    let db = d * (0.5 + (bits >> 28) as f32) * 0.25;
+                    for (l, y) in y.chunks_exact_mut(8).enumerate() {
+                        let entry = IQ2_XXS_GRID[g[l] as usize];
+                        let signs = iq_signs(bits >> (7 * l));
+                        for (j, y) in y.iter_mut().enumerate() {
+                            let v = db * IQ2_LEVELS[(entry >> (2 * j) & 3) as usize] as f32;
+                            *y = if signs >> j & 1 != 0 { -v } else { v };
+                        }
+                    }
+                }
+            }
+        }
         GgmlType::IQ4_NL => {
             for (y, b) in out.chunks_exact_mut(32).zip(blocks) {
                 let d = f16_at(b, 0);
@@ -254,6 +272,14 @@ pub fn dequantize(ty: GgmlType, src: &[u8], out: &mut [f32]) -> Result<()> {
         other => bail!("dequantize: {other} is not supported"),
     }
     Ok(())
+}
+
+/// The eight sign bits (1: negative) in the low 7 bits of `x`: the eighth
+/// makes their number even (ggml's `ksigns_iq2xs`).
+#[inline]
+pub fn iq_signs(x: u32) -> u32 {
+    let x = x & 127;
+    x | (x.count_ones() & 1) << 7
 }
 
 /// IQ4_NL's 16 non-linear levels (ggml's `kvalues_iq4nl`): a 4-bit code
@@ -324,6 +350,24 @@ mod tests {
         assert_eq!(out[15], 7.0);
         assert_eq!(out[16], 7.0);
         assert_eq!(out[31], -8.0);
+    }
+
+    #[test]
+    fn iq2_xxs_matches_ggml() {
+        // Two pseudo-random blocks; the hash and values are what ggml's
+        // dequantize_row_iq2_xxs gives for them.
+        let mut b = [0u8; 132];
+        let mut x = 0x1234_5678u32;
+        for v in b.iter_mut() {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *v = (x >> 24) as u8;
+        }
+        (b[0], b[1], b[66], b[67]) = (0, 0x3c, 0x9a, 0xb1);
+        let mut y = [0f32; 512];
+        dequantize(GgmlType::IQ2_XXS, &b, &mut y).unwrap();
+        assert_eq!(y[..6], [17.0, -17.0, 17.0, -53.125, 17.0, -53.125]);
+        let hash = y.iter().fold(1469598103934665603u64, |h, v| (h ^ v.to_bits() as u64).wrapping_mul(1099511628211));
+        assert_eq!(hash, 13175755408869575219);
     }
 
     #[test]

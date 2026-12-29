@@ -7,7 +7,7 @@
 //! renderers for models that ship neither or name one in their config
 //! (gpt-oss's harmony format, Nemotron-H's `nemotron-3-nano` and
 //! `nemotron-3.5-nano`, Qwen 3.5/3.6's `qwen3.5`, Qwen 4's `qwen4`);
-//! otherwise ChatML. Go templates are
+//! otherwise ChatML. Amazon Ergo's own format is built in too. Go templates are
 //! executed the way Ollama's `template.Execute` does it (message collation,
 //! `.System`, classic per-turn rendering for templates without `.Messages`).
 
@@ -20,6 +20,7 @@ use crate::chat::{ChatTemplate, Message};
 use crate::gotmpl::{GoTemplate, V};
 use crate::model::{IMAGE_EMBD, Model};
 
+mod ergo;
 mod inkling2;
 mod nemotron;
 mod qwen35;
@@ -124,6 +125,8 @@ enum Format {
     Qwen35,
     /// Ollama's `inkling2` renderer (Inkling 2), ported (see [`inkling2`]).
     Inkling2,
+    /// Amazon Ergo's own format (see [`ergo`]).
+    Ergo,
 }
 
 /// How a model's prompts are rendered: its Ollama Go template if it has one
@@ -132,7 +135,7 @@ enum Format {
 /// harmony template, Nemotron-H Ollama's `nemotron-3-nano` renderer). A
 /// built-in renderer the model's config names (`nemotron-3-nano`,
 /// `nemotron-3.5-nano`, `qwen3.5`, `qwen4`) wins over the Jinja template,
-/// as in Ollama; Qwen 3.5/3.6 and Qwen 4 GGUFs get their renderer even
+/// as in Ollama; Qwen 3.5/3.6, Qwen 4 and Ergo GGUFs get their renderer even
 /// without a config.
 pub struct PromptFormat {
     format: Format,
@@ -291,6 +294,9 @@ impl PromptFormat {
             // blocks); Ollama renders it in code.
             Some("inkling2") => return inkling2(),
             _ if matches!(model.info.architecture.as_str(), "inkling2" | "inkling2_loop") => return inkling2(),
+            _ if model.info.architecture == "ergo" => {
+                return Ok(PromptFormat { format: Format::Ergo, source: ergo::source(), image_tags: None, minicpm5: false });
+            }
             Some("nemotron-3-nano") => return nemotron(false),
             Some("nemotron-3.5-nano") => return nemotron(true),
             _ if matches!(model.info.architecture.as_str(), "nemotron_h" | "nemotron_h_moe") && model.info.chat_template.is_none() => {
@@ -312,7 +318,7 @@ impl PromptFormat {
         match self.format {
             Format::Go(_) => "ollama",
             Format::Jinja(_) => "jinja",
-            Format::Nemotron3Nano { .. } | Format::Qwen4 | Format::Qwen35 | Format::Inkling2 => "renderer",
+            Format::Nemotron3Nano { .. } | Format::Qwen4 | Format::Qwen35 | Format::Inkling2 | Format::Ergo => "renderer",
         }
     }
 
@@ -320,7 +326,7 @@ impl PromptFormat {
     /// (Ollama takes them from the renderer and parser).
     pub fn renderer_capabilities(&self) -> &'static [&'static str] {
         match self.format {
-            Format::Nemotron3Nano { .. } | Format::Qwen4 | Format::Qwen35 | Format::Inkling2 => &["tools", "thinking"],
+            Format::Nemotron3Nano { .. } | Format::Qwen4 | Format::Qwen35 | Format::Inkling2 | Format::Ergo => &["tools", "thinking"],
             _ => &[],
         }
     }
@@ -340,6 +346,7 @@ impl PromptFormat {
             Format::Qwen4 => Ok(qwen4::render(messages, tools, think)),
             Format::Qwen35 => Ok(qwen35::render(messages, tools, think)),
             Format::Inkling2 => inkling2::render(messages, tools, think),
+            Format::Ergo => ergo::render(messages, tools, think),
         }
     }
 

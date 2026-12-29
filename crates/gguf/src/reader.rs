@@ -156,7 +156,7 @@ pub(crate) fn parse(buf: &[u8]) -> Result<Header> {
         ensure!(offset % alignment == 0, "tensor {name} data is misaligned");
         let elements = dims.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d));
         ensure!(elements.is_some_and(|e| e < 1 << 40), "tensor {name} is implausibly large");
-        tensors.push(TensorInfo { name, dims, ty, offset });
+        tensors.push(TensorInfo { name, dims, ty, offset, part: 0 });
     }
 
     let data_offset = (c.pos as u64).div_ceil(alignment) * alignment;

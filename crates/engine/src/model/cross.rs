@@ -114,6 +114,7 @@ pub(super) fn build(
         ffn_norm: need(tensors, &w("ffn_norm.weight"))?,
         ffn: Ffn::Dense { gate: need(tensors, &w("ffn_gate.weight"))?, up: need(tensors, &w("ffn_up.weight"))?, down: need(tensors, &w("ffn_down.weight"))? },
         post_attn_norm: None,
+        resid: None,
         post_ffn_norm: None,
         out_scale: 1.0,
         cross: Some(gates),

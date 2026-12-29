@@ -495,7 +495,7 @@ impl Model {
     }
 
     /// Where `n` tokens after the cache are cut into batches: at most
-    /// `n_batch` each, and with images that attend both ways each image's
+    /// [`Model::batch_max`] each, and with images that attend both ways each image's
     /// placeholders a batch of their own (see the module docs). Ranges of
     /// the tokens, in order.
     pub(super) fn batches(&self, n: usize) -> Vec<std::ops::Range<usize>> {
@@ -503,10 +503,11 @@ impl Model {
         let runs = self.images.as_ref().map_or(Vec::new(), |q| q.bidir_runs(pos0, n));
         let mut out = Vec::new();
         let mut t = 0;
+        let most = self.batch_max();
         let plain = |out: &mut Vec<std::ops::Range<usize>>, from: usize, to: usize| {
             let mut a = from;
             while a < to {
-                let b = (a + self.n_batch).min(to);
+                let b = (a + most).min(to);
                 out.push(a..b);
                 a = b;
             }

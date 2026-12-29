@@ -69,7 +69,7 @@ fn random_weights(rng: &mut Rng, ty: GgmlType, n_elems: usize) -> Vec<u8> {
                 let mut put = |at: usize, v: f32| blk[at..at + 2].copy_from_slice(&h(v));
                 match ty {
                     GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q8_0 => put(0, rng.f() * 0.1),
-                    GgmlType::IQ4_NL => put(0, rng.f() * 0.01),
+                    GgmlType::IQ4_NL | GgmlType::IQ2_XXS => put(0, rng.f() * 0.01),
                     GgmlType::Q4_1 | GgmlType::Q5_1 | GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q8_A => {
                         put(0, rng.f() * 0.1);
                         put(2, rng.f() * 0.1);

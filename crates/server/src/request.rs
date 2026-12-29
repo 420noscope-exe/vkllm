@@ -194,11 +194,12 @@ pub fn run(mgr: &mut Manager, mut req: GenRequest, send: &mut dyn FnMut(Event) -
         let mut parser = OutputParser::with_format(
             output,
             caps_think && think.as_ref() != Some(&Think::Off) && !raw,
-            text.trim_end().ends_with("<think>"),
+            engine::output::OutputFormat::think_open(&text),
             has_tools,
         )
         .with_tool_schemas(tool_defs);
         let mut alive = true;
+        let streamed = l.model.stream_stats();
         let g = generate(&mut l.model, &tokens, &params, &mut |s| {
             let (thinking, content) = parser.push(s);
             if !thinking.is_empty() || !content.is_empty() {
@@ -214,6 +215,9 @@ pub fn run(mgr: &mut Manager, mut req: GenRequest, send: &mut dyn FnMut(Event) -
             "{}: {} prompt tokens ({} cached), {} generated, stopped by {:?}",
             req.model, g.stats.prompt_tokens, g.stats.prompt_cached, g.stats.gen_tokens, g.reason
         );
+        if let (Some(before), Some(now)) = (&streamed, &l.model.stream_stats()) {
+            eprintln!("{}: {}", req.model, now.since(before));
+        }
         let (thinking, content, calls) = parser.finish();
         if (!thinking.is_empty() || !content.is_empty()) && !send(Event::Delta { content, thinking }) {
             return Ok(());

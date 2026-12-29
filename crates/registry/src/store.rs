@@ -320,6 +320,31 @@ impl Store {
         Ok(dest)
     }
 
+    /// Puts `file`, kept elsewhere, into the store without copying it: as a
+    /// link named after `digest`, its SHA-256 (which isn't checked here). A
+    /// symbolic link, or on Windows, where making one needs a privilege, else a
+    /// hard one (same drive only). Deleting the model removes just the link.
+    pub fn link_blob(&self, digest: &str, file: &Path) -> Result<PathBuf> {
+        let target = std::path::absolute(file)?;
+        let size = fs::metadata(&target).with_context(|| format!("reading {}", target.display()))?.len();
+        let dest = self.blob_dest(digest)?;
+        if self.has_blob(digest, size)? {
+            return Ok(dest);
+        }
+        // What is there now is a link to a file that moved or changed.
+        if fs::symlink_metadata(&dest).is_ok() {
+            fs::remove_file(&dest).with_context(|| format!("replacing {}", dest.display()))?;
+        }
+        let dir = dest.parent().unwrap();
+        fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&target, &dest);
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(&target, &dest).or_else(|_| fs::hard_link(&target, &dest));
+        made.with_context(|| format!("linking {} to {}", dest.display(), target.display()))?;
+        Ok(dest)
+    }
+
     /// Writes `name`'s manifest into the writable store (atomically).
     pub fn write_manifest(&self, name: &ModelName, manifest: &Manifest) -> Result<()> {
         let path = Self::manifest_path(&self.root, name);
@@ -593,6 +618,31 @@ mod tests {
         let store = Store { root: d.join("store"), extra_roots: Vec::new(), origin: Origin::Flag };
         assert!(store.writable());
         store.check_writable("download into").unwrap();
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_blobs_leave_the_file_alone() {
+        let d = scratch("link");
+        let store = Store { root: d.join("store"), extra_roots: Vec::new(), origin: Origin::Flag };
+        let digest = |c: char| format!("sha256:{}", c.to_string().repeat(64));
+        let (old, new) = (d.join("old.gguf"), d.join("new.gguf"));
+        fs::write(&old, b"weights").unwrap();
+        fs::write(&new, b"weights").unwrap();
+        store.link_blob(&digest('a'), &old).unwrap();
+        assert!(store.has_blob(&digest('a'), 7).unwrap());
+        assert_eq!(store.read_blob(&digest('a')).unwrap(), b"weights");
+        // The file moved: linking it again repairs the link.
+        fs::remove_file(&old).unwrap();
+        assert!(!store.has_blob(&digest('a'), 7).unwrap());
+        store.link_blob(&digest('a'), &new).unwrap();
+        assert!(store.has_blob(&digest('a'), 7).unwrap());
+        // Nothing refers to it: pruned, without touching the file.
+        store.prune_blobs().unwrap();
+        assert!(store.blob_path(&digest('a')).unwrap().is_none());
+        assert_eq!(fs::read(&new).unwrap(), b"weights");
+        assert!(store.link_blob(&digest('b'), &old).is_err());
         fs::remove_dir_all(&d).unwrap();
     }
 

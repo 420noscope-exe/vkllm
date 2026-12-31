@@ -1052,17 +1052,41 @@ Per device, in allocation order:
 Dropping a model frees all of it; allocations are checked against the heap
 budget (`VK_EXT_memory_budget`) first, so an oversized model fails cleanly.
 
-On NVIDIA cards everything in system memory that the GPU reads (staging
-buffers, inputs, whatever didn't fit in VRAM) is in *CPU-cached* memory
-(`pick_type` in `gpu/src/memory.rs`). The driver's uncached,
-write-combined kind was used until 2026-12, and is not safe to rely on: on a
-Tesla P40 with the Linux driver 580.178.04, a copy now and then found old
-zeros in place of what the CPU had just written, in whole 64-byte cache lines.
-Nothing reports that; a weight or an input is simply wrong. Loading a tiny
-model over and over and evaluating it gave wrong logits in 41 of 464 runs with
-uncached memory, and in none of 674 with cached memory.
+Everything in system memory that the GPU reads (staging buffers, inputs,
+whatever didn't fit in VRAM) is in *CPU-cached* memory (`pick_type` in
+`gpu/src/memory.rs`). The other kind drivers offer, uncached and
+write-combined, was used until 2026-12 and is not safe to rely on: cards read
+it without asking the CPU's cache, and what the CPU just wrote can still be in
+there. The card then gets the zeros the memory held before, in whole 64-byte
+cache lines, until the CPU's cache lets go of the new data a moment later.
+Nothing reports that; a weight or an input is simply wrong. It doesn't depend on
+the card or its driver, only on the memory being new: it must have come from the
+operating system just before. Linux's AMD driver keeps freed uncached memory for
+the next program, so there it shows up once and then stays away until that
+memory is given back. Seen on a first-generation Ryzen (1700) with Linux 7.0;
+whether the CPU or the kernel is to blame isn't known. Copies of 4 to 256 KB of
+new data that arrived wrong:
 
-The same driver sometimes fails to create a device on such a card
+| system memory | Radeon RX 590 (Mesa RADV) | Tesla P40 (NVIDIA 580.178.04) |
+|---|---|---|
+| uncached, new | 57 of 56,890 | 23 of 25,678 |
+| uncached, used before | 0 of 56,890 | |
+| uncached, new, with a store fence (`sfence`) before the copy | | 7 of 16,594 |
+| uncached, new, with the CPU's cache flushed (`clflush`) before the copy | 0 of 56,754 (up to half of it used before) | 0 of 25,420 |
+| cached | 0 of 113,780 | 0 of 29,330 |
+
+In a model, loading a tiny one over and over and evaluating it gave wrong logits
+on a P40 in 41 of 464 runs with uncached memory, and in none of 674 with cached
+memory. The kernel test `new_data_reaches_the_gpu` looks for this: with uncached
+memory it failed on the P40 in 20 of 20 runs, but never on the RX 590, whose
+driver gave it used memory.
+
+Cached memory isn't slower: on the RX 590, prompts and generation (Llama 3.2
+1B, Gemma 3 4B, Qwen 2.5 7B) run within 1% of the speed with uncached memory,
+and weights read from system memory come over PCIe x1 at 0.3 to 0.4 GB/s from
+both kinds.
+
+NVIDIA's Linux driver 580.178.04 sometimes fails to create a device on a P40
 (`VK_ERROR_INITIALIZATION_FAILED` or `VK_ERROR_DEVICE_LOST`, with an `Xid 13` or
 `Xid 32` in the kernel log) and succeeds on the next try, so vkllm tries up to
 four times (`gpu/src/device.rs`). Each failed try is in the

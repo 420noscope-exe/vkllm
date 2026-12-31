@@ -287,6 +287,34 @@ fn norm_rope_glu() {
     check("glu swiglu_oai", &got, &want, &vec![10.0; 1000]);
 }
 
+/// What the CPU writes to memory the GPU reads is there when the GPU looks,
+/// also in memory the driver has only just got from the operating system:
+/// uncached memory then still held zeros in 1 copy of 1,000 (see `pick_type`
+/// in gpu/src/memory.rs). A driver that keeps freed memory for the next
+/// program, as Linux's does for AMD cards, mostly hides that from this test.
+#[test]
+fn new_data_reaches_the_gpu() {
+    const SIZE: usize = 128 << 10;
+    let dev = device();
+    let mut rng = Rng(0xfeed);
+    let mut rec = dev.recorder().unwrap();
+    let out = dev.create_buffer(SIZE as u64, MemoryKind::Readback).unwrap();
+    let mut got = vec![0u8; SIZE];
+    // Kept until the end: a driver may give freed memory out again, and only new memory went wrong.
+    let mut kept = Vec::new();
+    for copy in 0..3000 {
+        let data: Vec<u8> = (0..SIZE / 8).flat_map(|_| rng.next().to_le_bytes()).collect();
+        let src = host_buf(&dev, &data);
+        rec.begin().unwrap();
+        rec.copy(src.whole(), out.whole()).unwrap();
+        rec.submit_and_wait().unwrap();
+        out.read(0, &mut got).unwrap();
+        let wrong: Vec<usize> = (0..SIZE / 64).filter(|l| got[l * 64..][..64] != data[l * 64..][..64]).collect();
+        assert!(wrong.is_empty(), "copy {copy}: the GPU read {} of {} cache lines wrong, the first at byte {}: {:?} for {:?}", wrong.len(), SIZE / 64, wrong[0] * 64, &got[wrong[0] * 64..][..8], &data[wrong[0] * 64..][..8]);
+        kept.push(src);
+    }
+}
+
 /// The caches' f16 values are the nearest ones to the f32 values stored
 /// (ties to even), bit for bit, whichever way the driver's `pack2x16float`
 /// rounds: Mesa's cuts bits off on AMD cards, and keys and values a little

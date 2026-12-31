@@ -21,9 +21,8 @@ pub enum MemoryKind {
     /// visible (integrated GPUs, resizable BAR), which lets uploads skip staging.
     Device,
     /// System memory the GPU reads over the bus: staging buffers, inputs, and
-    /// the fallback for weights that don't fit in VRAM. CPU-cached on NVIDIA
-    /// cards, because uncached memory was seen to go wrong there (see
-    /// `pick_type`).
+    /// the fallback for weights that don't fit in VRAM. CPU-cached, because
+    /// cards were seen to read old zeros from uncached memory (see `pick_type`).
     Host,
     /// System memory the CPU reads results back from (cached when possible).
     Readback,
@@ -262,12 +261,14 @@ fn pick_type(dev: &DeviceShared, type_bits: u32, kind: MemoryKind) -> Option<u32
                 if !visible || !flags.contains(F::HOST_COHERENT) {
                     continue;
                 }
-                // NVIDIA's uncached (write-combined) system memory isn't safe to
-                // rely on: with the 580.178.04 Linux driver, a Tesla P40 now and
-                // then read zeros in place of bytes the CPU had just written, in
-                // whole 64-byte cache lines, which silently corrupted weights and
-                // inputs (2026-12). Cached memory never did.
-                let cached = dev.info.vendor == crate::Vendor::Nvidia && flags.contains(F::HOST_CACHED);
+                // Uncached (write-combined) system memory isn't safe to rely on.
+                // Cards read it without asking the CPU's cache, and on a Ryzen
+                // 1700 with Linux 7.0 bytes the CPU had just written could still
+                // be in there: a Radeon RX 590 and Tesla P40s then read the zeros
+                // the pages held before, in whole 64-byte cache lines, which
+                // silently corrupted weights and inputs (2026-12). Reads of
+                // cached memory do ask, and never went wrong.
+                let cached = flags.contains(F::HOST_CACHED);
                 1000 + if cached { 100 } else { 0 } - if device_local { 500 } else { 0 }
             }
             MemoryKind::Readback => {

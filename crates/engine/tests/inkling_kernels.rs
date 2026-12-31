@@ -74,11 +74,25 @@ fn run(dev: &Device, k: &gpu::Kernel, bufs: &[&Buffer], push: &[u8], groups: [u3
 /// Every value within `tol` of the reference, relative to the larger of
 /// its magnitude and `floor`.
 fn check(name: &str, got: &[f32], want: &[f64], floor: f64, tol: f64) {
+    let size: Vec<f64> = want.iter().map(|w| w.abs()).collect();
+    check_sized(name, got, want, &size, floor, tol);
+}
+
+/// Every value within `tol` of the reference, relative to the larger of
+/// its `size` and `floor`, for results whose error isn't in proportion to
+/// themselves. Two things do that. Terms that cancel leave their rounding
+/// errors behind, however small the sum. And Vulkan lets a driver's tanh be
+/// as inexact as sinh / cosh made from exp (3 + 2|x| ULP each), an error of
+/// up to 8e-6 at |x| = 15 that doesn't shrink with the result near 0. Mesa
+/// makes it from exponentials: with RADV it is up to 1.9e-7 off, with
+/// NVIDIA's driver up to 1.0e-7.
+fn check_sized(name: &str, got: &[f32], want: &[f64], size: &[f64], floor: f64, tol: f64) {
     assert_eq!(got.len(), want.len(), "{name}: length");
+    assert_eq!(size.len(), want.len(), "{name}: length");
     let mut worst = 0f64;
-    for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
+    for (i, ((&g, &w), &s)) in got.iter().zip(want).zip(size).enumerate() {
         assert!(g.is_finite(), "{name}: element {i} is not finite");
-        let err = (g as f64 - w).abs() / w.abs().max(floor);
+        let err = (g as f64 - w).abs() / s.max(floor);
         worst = worst.max(err);
         assert!(err < tol, "{name}: element {i}: got {g} want {w} (rel err {err:.3e})");
     }
@@ -170,11 +184,16 @@ fn loop_controller() {
     let ob = buf(&dev, &vec![0.0; n_tok * n]);
     let p = InkEwParams { n: (n_tok * n) as u32 };
     run(&dev, &k.ctrl, &[&ab, &bb, &gb, &fb, &ob], p.bytes(), groups_1d((n_tok * n) as u64, 256));
-    let want: Vec<f64> = (0..n_tok * n).map(|i| {
+    // The three terms can nearly cancel, so an error counts relative to the
+    // largest of them: relative to the result, even f32 math on the CPU
+    // misses 1e-5 about 60 times in a million.
+    let terms: Vec<[f64; 3]> = (0..n_tok * n).map(|i| {
         let x = a[i] as f64;
-        x - (f[i] as f64).tanh() * x + (g[i] as f64).tanh() * b[i] as f64
+        [x, -(f[i] as f64).tanh() * x, (g[i] as f64).tanh() * b[i] as f64]
     }).collect();
-    check("ink_ctrl", &read(&ob, n_tok * n), &want, 1e-2, 1e-5);
+    let want: Vec<f64> = terms.iter().map(|t| t.iter().sum()).collect();
+    let size: Vec<f64> = terms.iter().map(|t| t.iter().fold(0.0, |m, v| v.abs().max(m))).collect();
+    check_sized("ink_ctrl", &read(&ob, n_tok * n), &want, &size, 1e-2, 1e-5);
 }
 
 #[test]
@@ -295,8 +314,9 @@ fn caps_norms_and_stores() {
         let tag = if full { " (full)" } else { "" };
         check(&format!("ink_qkv queries{tag}"), &read(&qb, q.len()), &wq, 1e-2, 1e-5);
         check(&format!("ink_qkv relative features{tag}"), &read(&rb, r.len()), &wr, 1e-2, 1e-5);
-        check(&format!("ink_qkv keys (f16){tag}"), &gk, &wk, 1e-1, 2e-3);
-        check(&format!("ink_qkv values (f16){tag}"), &gv, &wv, 1e-1, 2e-3);
+        // Rounded to the nearest f16: at most 2^-11 off (cut off, 2^-10).
+        check(&format!("ink_qkv keys (f16){tag}"), &gk, &wk, 1e-1, 5e-4);
+        check(&format!("ink_qkv values (f16){tag}"), &gv, &wv, 1e-1, 5e-4);
     }
 }
 
@@ -363,14 +383,20 @@ fn situ_and_gate() {
         let gb = buf(&dev, &vec![0.0; pairs * ff]);
         let p = InkSituParams { pairs: pairs as u32, ff: ff as u32, beta, lb, scaled: scaled as u32 };
         run(&dev, &k.situ, &[&ub, &gb, &ib, &sb], p.bytes(), groups_1d((pairs * ff) as u64, 256));
-        let want: Vec<f64> = (0..pairs * ff).map(|i| {
+        // A tanh near 0 is less exact than its size suggests, so an error
+        // counts relative to what the product would be with that tanh at 1.
+        let (mut want, mut size) = (Vec::new(), Vec::new());
+        for i in 0..pairs * ff {
             let (p, j) = (i / ff, i % ff);
             let sc = if scaled { scale[ids[p] as usize] as f64 } else { 1.0 };
             let g = up[p * 2 * ff + j] as f64 * sc;
             let u = up[p * 2 * ff + ff + j] as f64 * sc;
-            beta as f64 * (g / beta as f64).tanh() * sigmoid(g) * lb as f64 * (u / lb as f64).tanh()
-        }).collect();
-        check(if scaled { "ink_situ (scaled)" } else { "ink_situ" }, &read(&gb, pairs * ff), &want, 1e-2, 1e-5);
+            let (tg, tu) = ((g / beta as f64).tanh(), (u / lb as f64).tanh());
+            let most = beta as f64 * lb as f64 * sigmoid(g);
+            want.push(most * tg * tu);
+            size.push(most * tg.abs().max(tu.abs()));
+        }
+        check_sized(if scaled { "ink_situ (scaled)" } else { "ink_situ" }, &read(&gb, pairs * ff), &want, &size, 1e-2, 1e-5);
     }
 
     let n = 1000usize;

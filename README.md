@@ -851,7 +851,8 @@ VKLLM_TEST_DEVICE=1 cargo test --release -p engine --test kernels   # on another
   accumulation), RMS norm, RoPE, SwiGLU and attention (prompt and
   single-token, with windows, sinks and splits) and the 8-bit products,
   dense and per expert (`VKLLM_INT8=1` to run them on GPUs that only emulate
-  the dot product), against CPU math;
+  the dot product), against CPU math, and the KV cache's rounding to the
+  nearest f16, bit for bit;
 * `engine/tests/image_kernels.rs`: the diffusion kernels (attention with
   causal/padding masks and 128- or 512-wide heads, adaLN, gated residuals,
   table RoPE, SwiGLU, GroupNorm, convolutions with fused upsampling) against

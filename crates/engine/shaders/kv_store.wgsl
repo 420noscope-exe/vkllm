@@ -14,6 +14,8 @@ var<immediate> P: Params;
 @group(0) @binding(2) var<storage, read_write> KC: array<u32>;
 @group(0) @binding(3) var<storage, read_write> VC: array<u32>;
 
+//!include half
+
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let d2 = P.head_dim / 2u;
@@ -25,6 +27,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
     let h = (idx / d2) % P.n_kv;
     let t = idx / (d2 * P.n_kv);
     let dst = (h * P.ctx + (P.pos0 + t) % P.ctx) * d2 + d;
-    KC[dst] = pack2x16float(K[idx]);
-    VC[dst] = pack2x16float(V[idx]);
+    KC[dst] = pack_half(K[idx]);
+    VC[dst] = pack_half(V[idx]);
 }

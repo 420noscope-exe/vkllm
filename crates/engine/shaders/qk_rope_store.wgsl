@@ -75,6 +75,8 @@ fn mrope_pos(t: u32, i: u32) -> u32 {
 }
 //!endif
 
+//!include half
+
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     let heads = P.n_head + P.n_kv;
@@ -159,7 +161,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     let d2 = hd / 2u;
     let dst = (h * P.ctx + (P.pos0 + t) % P.ctx) * d2;
     for (var d = li; d < d2; d += WG) {
-        KC[dst + d] = pack2x16float(vec2<f32>(xs[2u * d], xs[2u * d + 1u]));
-        VC[dst + d] = pack2x16float(vec2<f32>(V[base + 2u * d], V[base + 2u * d + 1u]) * vs);
+        KC[dst + d] = pack_half(vec2<f32>(xs[2u * d], xs[2u * d + 1u]));
+        VC[dst + d] = pack_half(vec2<f32>(V[base + 2u * d], V[base + 2u * d + 1u]) * vs);
     }
 }

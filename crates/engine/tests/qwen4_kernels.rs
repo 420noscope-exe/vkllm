@@ -308,7 +308,8 @@ fn mrope_rope_store() {
             }
         }
     }
-    check("qk_rope_store_mrope keys (f16)", &got_k, &want_k, 1e-1, 2e-3);
+    // Rounded to the nearest f16: at most 2^-11 off (cut off, 2^-10), plus the rotation's error.
+    check("qk_rope_store_mrope keys (f16)", &got_k, &want_k, 1e-1, 7e-4);
 }
 
 /// An IEEE half's value.

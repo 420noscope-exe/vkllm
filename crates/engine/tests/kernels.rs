@@ -287,6 +287,79 @@ fn norm_rope_glu() {
     check("glu swiglu_oai", &got, &want, &vec![10.0; 1000]);
 }
 
+/// What the CPU writes to memory the GPU reads is there when the GPU looks,
+/// also in memory the driver has only just got from the operating system:
+/// uncached memory then still held zeros in 1 copy of 1,000 (see `pick_type`
+/// in gpu/src/memory.rs). A driver that keeps freed memory for the next
+/// program, as Linux's does for AMD cards, mostly hides that from this test.
+#[test]
+fn new_data_reaches_the_gpu() {
+    const SIZE: usize = 128 << 10;
+    let dev = device();
+    let mut rng = Rng(0xfeed);
+    let mut rec = dev.recorder().unwrap();
+    let out = dev.create_buffer(SIZE as u64, MemoryKind::Readback).unwrap();
+    let mut got = vec![0u8; SIZE];
+    // Kept until the end: a driver may give freed memory out again, and only new memory went wrong.
+    let mut kept = Vec::new();
+    for copy in 0..3000 {
+        let data: Vec<u8> = (0..SIZE / 8).flat_map(|_| rng.next().to_le_bytes()).collect();
+        let src = host_buf(&dev, &data);
+        rec.begin().unwrap();
+        rec.copy(src.whole(), out.whole()).unwrap();
+        rec.submit_and_wait().unwrap();
+        out.read(0, &mut got).unwrap();
+        let wrong: Vec<usize> = (0..SIZE / 64).filter(|l| got[l * 64..][..64] != data[l * 64..][..64]).collect();
+        assert!(wrong.is_empty(), "copy {copy}: the GPU read {} of {} cache lines wrong, the first at byte {}: {:?} for {:?}", wrong.len(), SIZE / 64, wrong[0] * 64, &got[wrong[0] * 64..][..8], &data[wrong[0] * 64..][..8]);
+        kept.push(src);
+    }
+}
+
+/// The caches' f16 values are the nearest ones to the f32 values stored
+/// (ties to even), bit for bit, whichever way the driver's `pack2x16float`
+/// rounds: Mesa's cuts bits off on AMD cards, and keys and values a little
+/// too small moved Inkling 2 Mini's logits hundreds of times more than f32
+/// rounding does.
+#[test]
+fn kv_store_rounds_to_nearest() {
+    let dev = device();
+    let kernels = Kernels::new(&dev).unwrap();
+    let mut rng = Rng(0xf16);
+    let mut v = vec![0.0f32, -0.0, 65504.0, 65519.996, -65519.996, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, f32::from_bits(0x7fff_ffff), 1.0e-8];
+    // f16's subnormal range, steps of 2^-24 (a driver may flush these to 0).
+    v.extend((0..500).map(|_| rng.f() * 2f32.powi(-14)));
+    v.extend((0..50).map(|i| (i as f32 + 0.5) * 2f32.powi(-24)));
+    // Every normal exponent: random values, exact ties, and the floats next to them.
+    for e in -14..=15 {
+        v.extend((0..200).map(|_| (1.0 + rng.f().abs()) * 2f32.powi(e) * rng.f().signum()).filter(|x| x.abs() < 65520.0));
+        for _ in 0..50 {
+            let tie = (1.0 + ((rng.next() % 1023) as f32 + 0.5) / 1024.0) * 2f32.powi(e) * rng.f().signum();
+            v.extend([tie, f32::from_bits(tie.to_bits() - 1), f32::from_bits(tie.to_bits() + 1)]);
+        }
+    }
+    v.resize(v.len().next_multiple_of(64), 1.0);
+    let hd = v.len();
+    // The values as the only token's key, and backwards as its value.
+    let back: Vec<f32> = v.iter().rev().copied().collect();
+    let (kb, vb) = (host_buf(&dev, &f32_bytes(&v)), host_buf(&dev, &f32_bytes(&back)));
+    let (kc, vc) = (host_buf(&dev, &vec![0u8; hd * 2]), host_buf(&dev, &vec![0u8; hd * 2]));
+    let p = KvParams { n_tok: 1, n_kv: 1, head_dim: hd as u32, pos0: 0, ctx: 1 };
+    let mut rec = dev.recorder().unwrap();
+    rec.begin().unwrap();
+    rec.dispatch(&kernels.kv_store, &[kb.whole(), vb.whole(), kc.whole(), vc.whole()], p.bytes(), groups_1d(hd as u64 / 2, 256)).unwrap();
+    rec.submit_and_wait().unwrap();
+    for (name, cache, src) in [("keys", &kc, &v), ("values", &vc, &back)] {
+        let mut got = vec![0u8; hd * 2];
+        cache.read(0, &mut got).unwrap();
+        for (i, (g, &x)) in got.chunks_exact(2).zip(src).enumerate() {
+            let (g, w) = (f16::from_le_bytes([g[0], g[1]]), f16::from_f32(x));
+            let flushed = !w.is_normal() && w.is_finite() && g.to_f32() == 0.0;
+            assert!(g.to_bits() == w.to_bits() || flushed || (g.is_nan() && w.is_nan()), "{name}: element {i}: {x:e} stored as {:e}, not {:e}", g.to_f32(), w.to_f32());
+        }
+    }
+    eprintln!("  kv_store: {hd} values stored as the nearest halves");
+}
+
 #[test]
 fn attention() {
     let dev = device();

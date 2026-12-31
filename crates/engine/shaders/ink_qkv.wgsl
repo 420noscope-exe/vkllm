@@ -53,6 +53,8 @@ fn total(li: u32, v: f32) -> f32 {
     return s;
 }
 
+//!include half
+
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     let heads = P.n_head + 2u * P.n_kv;
@@ -105,7 +107,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     let d2 = hd / 2u;
     let dst = (h * P.ctx + p % P.ctx) * d2;
     for (var d = li; d < d2; d += WG) {
-        let v = pack2x16float(vec2<f32>(xs[2u * d], xs[2u * d + 1u]) * f);
+        let v = pack_half(vec2<f32>(xs[2u * d], xs[2u * d + 1u]) * f);
         if (is_v) {
             VC[dst + d] = v;
         } else {

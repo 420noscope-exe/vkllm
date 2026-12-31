@@ -158,9 +158,8 @@ pub fn measure(dev: &Device) -> Result<DeviceProfile> {
         let m = ((24u64 << 20) / ty.row_bytes(K as u64)).max(64) as u32;
         (m, m as usize * K as usize / ty.block_size())
     };
-    let w_bytes = GPU_TYPES
-        .iter()
-        .map(|&ty| {
+    let w_bytes = kernel_types()
+        .map(|ty| {
             let dense = repack::gpu_bytes(ty, (PROBE_ROWS[PROBE_ROWS.len() - 1] * K) as usize / ty.block_size());
             let experts = repack::gpu_bytes(ty, (EXPERTS * EXPERT_ROWS * EXPERT_K) as usize / ty.block_size());
             let gemv = repack::gpu_bytes(ty, gemv_shape(ty).1);
@@ -215,7 +214,7 @@ pub fn measure(dev: &Device) -> Result<DeviceProfile> {
     let mut read = BTreeMap::new();
     let mut dense = BTreeMap::new();
     let mut expert = BTreeMap::new();
-    for &ty in GPU_TYPES {
+    for ty in kernel_types() {
         // One token: the matrix-vector kernels as tuned.
         let (m, nb) = gemv_shape(ty);
         let p = MatParams { m, k: K, n: 1, d_off: repack::scale_offset_words(ty, nb), y_off: 0, y_stride: m, flags: 0, b_off: 0 };

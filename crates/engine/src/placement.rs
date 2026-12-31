@@ -108,6 +108,8 @@ use anyhow::{Result, bail};
 use gguf::GgmlType;
 use serde::{Deserialize, Serialize};
 
+use crate::kernels::kernel_type;
+
 /// Token counts at which the prompt products of a [`DeviceProfile`] are measured.
 pub const PROBE_TOKENS: [u32; 6] = [16, 32, 64, 128, 256, 512];
 
@@ -259,7 +261,8 @@ pub struct DeviceProfile {
     /// The device's name, for display.
     pub name: String,
     /// Matrix-vector products (one token): bytes of weights in GPU layout
-    /// read per second, per weight type (ggml's name, e.g. `Q4_K`).
+    /// read per second, per weight type with kernels of its own (ggml's name,
+    /// e.g. `Q4_K`; see [`kernel_type`]).
     pub read: BTreeMap<String, f64>,
     /// Dense prompt products: multiply-adds per second per weight type, for
     /// each of [`PROBE_ROWS`] (matrices of that many rows of 4,096) at each
@@ -296,7 +299,7 @@ impl DeviceProfile {
 
     /// Matrix-vector read rate for `ty` (bytes/s).
     pub fn read_rate(&self, ty: GgmlType) -> f64 {
-        match self.read.get(ty.name()) {
+        match self.read.get(kernel_type(ty).name()) {
             Some(&r) if r.is_finite() && r > 0.0 => r,
             _ => Self::slowest(&self.read),
         }
@@ -306,7 +309,7 @@ impl DeviceProfile {
     /// slowest measured type's at each place (a type that wasn't measured).
     fn values(map: &BTreeMap<String, Vec<f64>>, ty: GgmlType, len: usize) -> Vec<f64> {
         let ok = |v: &&Vec<f64>| v.len() == len && v.iter().all(|x| x.is_finite() && *x > 0.0);
-        match map.get(ty.name()).filter(ok) {
+        match map.get(kernel_type(ty).name()).filter(ok) {
             Some(v) => v.clone(),
             None => {
                 let all: Vec<&Vec<f64>> = map.values().filter(ok).collect();

@@ -35,7 +35,7 @@ https://github.com/ggml-org/llama.cpp
   `model/mtp.rs`, from `graph_mtp` in `qwen35.cpp` and `qwen35moe.cpp` and
   the `draft-mtp` driver in `common/speculative.cpp`; MoE routing, sampler
   order), the GGUF file format and the ggml quantization block layouts
-  (with IQ4_NL's level table `kvalues_iq4nl` and the NVFP4 block, in
+  (with IQ4_NL's level table `kvalues_iq4nl`, IQ4_XS's scales and the NVFP4 block, in
   `crates/gguf/src/dequant.rs` and `crates/engine/shaders/quant*/`).
 - Inkling 2's `inkling2` and `inkling2_loop` graph in
   `crates/engine/src/model/inkling.rs` and its kernels (the `ink_*.wgsl`

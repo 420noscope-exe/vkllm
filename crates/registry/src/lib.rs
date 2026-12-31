@@ -28,11 +28,13 @@ pub use store::{
 
 use serde::{Deserialize, Serialize};
 
-/// Layer media type: GGUF weights.
+/// Layer media type: GGUF weights. A split model from Ollama's registry has
+/// one such layer for each of its files, in order (see
+/// [`LocalModel::model_parts`]).
 pub const MEDIA_MODEL: &str = "application/vnd.ollama.image.model";
 /// Layer media type: one more file of a model split into several, whose first
-/// is the [`MEDIA_MODEL`] layer. They follow it in order. vkllm's own: Ollama
-/// takes no split models.
+/// is the [`MEDIA_MODEL`] layer. They follow it in order. vkllm's own, written
+/// for split models from Hugging Face and linked ones.
 pub const MEDIA_MODEL_PART: &str = "application/vnd.vkllm.image.model.part";
 /// Layer media type: Go prompt template.
 pub const MEDIA_TEMPLATE: &str = "application/vnd.ollama.image.template";

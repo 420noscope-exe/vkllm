@@ -13,10 +13,15 @@
 //! does no bit shuffling or scale multiplies (see `widen_q4_k`). Q6_K is
 //! widened the same way (210 → 224 bytes): its sixteen int8 scales and f16 d
 //! become sixteen f16 products d·scale (see `widen_q6_k`).
+//!
+//! IQ4_XS becomes IQ4_NL (136 → 144 bytes per block of 256 weights): its
+//! codes mean the same, and only its scales are packed differently (see
+//! `iq4_xs_to_nl`). So it runs on IQ4_NL's kernels.
 
 use gguf::GgmlType;
 
-/// (offset, size) of the scale in the original block, for formats we split.
+/// (offset, size) of the scale in the original block, for formats whose scale
+/// is moved out of the block as it is.
 fn split_scale(ty: GgmlType) -> Option<(usize, usize)> {
     match ty {
         GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q8_0 | GgmlType::IQ2_XXS | GgmlType::IQ4_NL => Some((0, 2)),
@@ -74,15 +79,42 @@ fn widen_q4_k(src: &[u8], dst: &mut [u8]) {
     dst[32..160].copy_from_slice(&src[16..144]);
 }
 
-/// Bytes of the split-out scale per block (0 if the format isn't split).
-pub fn scale_size(ty: GgmlType) -> usize {
-    split_scale(ty).map_or(0, |(_, size)| size)
+/// One IQ4_XS block as the eight IQ4_NL blocks of the same 32 weights each:
+/// `body` gets their codes (128 bytes, as in the file) and `scales` their f16
+/// scales, the products of the block's f16 d and signed 6-bit scales, rounded
+/// to f16 like Q4_K's (see [`widen_q4_k`]).
+fn iq4_xs_to_nl(src: &[u8], body: &mut [u8], scales: &mut [u8]) {
+    let d = half::f16::from_le_bytes([src[0], src[1]]).to_f32();
+    for (s, out) in scales.chunks_exact_mut(2).enumerate() {
+        out.copy_from_slice(&half::f16::from_f32(d * gguf::dequant::iq4_xs_scale(s, src) as f32).to_le_bytes());
+    }
+    body.copy_from_slice(&src[8..136]);
 }
 
-/// Blocks whose scales fill exactly one word: pieces of an upload must start
-/// at a multiple of this.
+/// Bytes of scales per block kept apart from the block bodies (0 if the
+/// format isn't split).
+pub fn scale_size(ty: GgmlType) -> usize {
+    match ty {
+        GgmlType::IQ4_XS => 16,
+        _ => split_scale(ty).map_or(0, |(_, size)| size),
+    }
+}
+
+/// Bytes of a block's body: all of its GPU layout but the scales kept apart.
+fn body_size(ty: GgmlType) -> usize {
+    match ty {
+        GgmlType::IQ4_XS => 128,
+        _ => widened(ty).unwrap_or(ty.block_bytes() - scale_size(ty)),
+    }
+}
+
+/// Blocks whose scales fill whole words: pieces of an upload must start at a
+/// multiple of this.
 pub fn scale_group(ty: GgmlType) -> usize {
-    split_scale(ty).map_or(1, |(_, size)| 4 / size)
+    match scale_size(ty) {
+        0 => 1,
+        size => (4 / size).max(1),
+    }
 }
 
 /// Bytes of the GPU layout for `n_blocks` blocks.
@@ -93,10 +125,7 @@ pub fn gpu_bytes(ty: GgmlType, n_blocks: usize) -> usize {
 
 /// Word offset of the scale region (`P.d_off` in the shaders).
 pub fn scale_offset_words(ty: GgmlType, n_blocks: usize) -> u32 {
-    match split_scale(ty) {
-        Some((_, size)) => (n_blocks * (ty.block_bytes() - size) / 4) as u32,
-        None => 0,
-    }
+    if scale_size(ty) > 0 { (n_blocks * body_size(ty) / 4) as u32 } else { 0 }
 }
 
 /// Converts `src` (whole blocks in file layout) into `dst` (`gpu_bytes` long).
@@ -106,7 +135,7 @@ pub fn repack(ty: GgmlType, src: &[u8], dst: &mut [u8]) {
     let (body_len, scale_len) = part_bytes(ty, n_blocks);
     let (bodies, rest) = dst.split_at_mut(body_len);
     rest.fill(0);
-    if split_scale(ty).is_some() {
+    if scale_size(ty) > 0 {
         repack_parts(ty, src, &mut rest[..scale_len], bodies);
     } else {
         repack_parts(ty, src, &mut [], bodies);
@@ -116,10 +145,7 @@ pub fn repack(ty: GgmlType, src: &[u8], dst: &mut [u8]) {
 /// Bytes of block bodies and of scales for `n_blocks` blocks (scales is 0
 /// for formats uploaded unchanged).
 pub fn part_bytes(ty: GgmlType, n_blocks: usize) -> (usize, usize) {
-    match split_scale(ty) {
-        Some((_, size)) => (n_blocks * (ty.block_bytes() - size), (n_blocks * size).div_ceil(4) * 4),
-        None => (n_blocks * widened(ty).unwrap_or(ty.block_bytes()), 0),
-    }
+    (n_blocks * body_size(ty), (n_blocks * scale_size(ty)).div_ceil(4) * 4)
 }
 
 /// Writes the bodies and scales of `src`'s blocks to separate slices
@@ -131,7 +157,8 @@ pub fn repack_parts(ty: GgmlType, src: &[u8], scales: &mut [u8], bodies: &mut [u
     assert_eq!(src.len(), n_blocks * bb);
     let (nb_body, nb_scale) = part_bytes(ty, n_blocks);
     assert!(bodies.len() >= nb_body && scales.len() >= nb_scale);
-    let Some((d_at, ds)) = split_scale(ty) else {
+    let ds = scale_size(ty);
+    if ds == 0 {
         let Some(gb) = widened(ty) else {
             bodies[..src.len()].copy_from_slice(src);
             bodies[src.len()..].fill(0);
@@ -150,9 +177,10 @@ pub fn repack_parts(ty: GgmlType, src: &[u8], scales: &mut [u8], bodies: &mut [u
         });
         bodies[nb_body..].fill(0);
         return;
-    };
-    let body = bb - ds;
-    let group = 4 / ds;
+    }
+    let body = body_size(ty);
+    let group = scale_group(ty);
+    let d_at = split_scale(ty).map(|(at, _)| at);
     // Large tensors: spread the shuffle over a few threads.
     let threads = if src.len() > (8 << 20) { std::thread::available_parallelism().map_or(1, |n| n.get().min(8)) } else { 1 };
     // Chunks are whole words of scales so threads never share a word.
@@ -174,9 +202,14 @@ pub fn repack_parts(ty: GgmlType, src: &[u8], scales: &mut [u8], bodies: &mut [u
                 scale_chunk.fill(0);
                 for (i, blk) in src_chunk.chunks_exact(bb).enumerate() {
                     let b = &mut body_chunk[i * body..(i + 1) * body];
-                    b[..d_at].copy_from_slice(&blk[..d_at]);
-                    b[d_at..].copy_from_slice(&blk[d_at + ds..]);
-                    scale_chunk[i * ds..(i + 1) * ds].copy_from_slice(&blk[d_at..d_at + ds]);
+                    let d = &mut scale_chunk[i * ds..(i + 1) * ds];
+                    let Some(at) = d_at else {
+                        iq4_xs_to_nl(blk, b, d);
+                        continue;
+                    };
+                    b[..at].copy_from_slice(&blk[..at]);
+                    b[at..].copy_from_slice(&blk[at + ds..]);
+                    d.copy_from_slice(&blk[at..at + ds]);
                 }
             });
         }
@@ -206,6 +239,33 @@ mod tests {
                 assert_eq!(bits(4 * sb + 2), r(h(s, 2) * m as f32));
             }
             assert_eq!(d[32..], s[16..]);
+        }
+    }
+
+    #[test]
+    fn iq4_xs_becomes_iq4_nl() {
+        use GgmlType::{IQ4_NL, IQ4_XS};
+        // Enough blocks for several threads.
+        let nb = (9 << 20) / 136;
+        let mut src: Vec<u8> = (0..136 * nb).map(|i| (i * 37 + i / 251) as u8).collect();
+        for (i, b) in src.chunks_exact_mut(136).enumerate() {
+            b[..2].copy_from_slice(&half::f16::from_f32((i % 17) as f32 * 1e-4 - 8e-4).to_le_bytes());
+        }
+        let mut dst = vec![0xFFu8; gpu_bytes(IQ4_XS, nb)];
+        repack(IQ4_XS, &src, &mut dst);
+        // The same size and places as eight times as many IQ4_NL blocks...
+        assert_eq!(dst.len(), gpu_bytes(IQ4_NL, 8 * nb));
+        let at = scale_offset_words(IQ4_XS, nb);
+        assert_eq!(at, scale_offset_words(IQ4_NL, 8 * nb));
+        // ...that hold the same weights, but for the scales' rounding.
+        let (codes, scales) = dst.split_at(at as usize * 4);
+        let nl: Vec<u8> = scales.chunks_exact(2).zip(codes.chunks_exact(16)).flat_map(|(d, q)| [d, q].concat()).collect();
+        let (mut got, mut want) = (vec![0f32; 256 * nb], vec![0f32; 256 * nb]);
+        gguf::dequant::dequantize(IQ4_NL, &nl, &mut got).unwrap();
+        gguf::dequant::dequantize(IQ4_XS, &src, &mut want).unwrap();
+        for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+            // Half a step of f16: relative, or of its smallest numbers.
+            assert!((g - w).abs() <= (w.abs() / 2048.0).max(127.0 * 2f32.powi(-25)), "weight {i}: {g} instead of {w}");
         }
     }
 

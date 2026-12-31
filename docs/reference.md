@@ -728,7 +728,9 @@ downloads use, refuses them, so vkllm takes the files from the repository and
 writes the manifest itself: the first file is the model layer, and each further
 one a layer of type `application/vnd.vkllm.image.model.part`, in order. Ollama
 doesn't know that type, so an Ollama that shares the model folder can't run
-these models.
+these models. Split models from Ollama's own registry have a model layer
+(`application/vnd.ollama.image.model`) for each file, in order, and run too
+(`LocalModel::model_parts` in `registry/src/store.rs`).
 
 **Gated and private repositories** need an access token of an account that may
 read them. For a gated one, first accept its terms on its page. vkllm uses the
@@ -1391,7 +1393,9 @@ levels picked out of a packed constant instead, the expert products of
 inkling-2-mini read IQ4_NL weights at 106 GB/s on a Tesla P40 against
 Q4_0's 204 (same layout, the arithmetic was the limit); with the table, at
 202 GB/s, and generation went from 18.5 to 21.5 tok/s. With 16 entries in
-16 banks, a subgroup's lookups never conflict.
+16 banks, a subgroup's lookups never conflict. IQ4_XS weights run on the same
+kernels (`kernel_type` in `kernels.rs`), and placement uses IQ4_NL's measured
+speeds for them.
 
 ### Prompt matmuls: large, small and 8-bit
 
@@ -1400,7 +1404,7 @@ For `n` tokens in a batch:
 | condition | kernel |
 |---|---|
 | `n = 1` | matrix-vector (above) |
-| 8-bit path on, `n > small_tokens`, `k % 32 = 0`, format in Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K, Q6_K, IQ4_NL, MXFP4, NVFP4, Q8_A | `quantize_q8` (activations to int8, one scale pair per 32 values, like llama.cpp's Q8_1) then `mul_mat_q8` (64-row × 128-token tiles, packed int8 dot products) |
+| 8-bit path on, `n > small_tokens`, `k % 32 = 0`, format in Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K, Q6_K, IQ4_NL, IQ4_XS, MXFP4, NVFP4, Q8_A | `quantize_q8` (activations to int8, one scale pair per 32 values, like llama.cpp's Q8_1) then `mul_mat_q8` (64-row × 128-token tiles, packed int8 dot products) |
 | `n ≤ small_tokens` (default 32, `VKLLM_SMALL_MATMUL`) | `mul_mat_small`, 128×32 tiles (a new chat turn after the cached prefix isn't padded to 128) |
 | otherwise | `mul_mat`, 128×128 tiles with register prefetching |
 
@@ -2554,7 +2558,11 @@ tok/s instead of 38.0. VRAM for those tensors grows by 11% (Q4_K) and 7%
 (Q6_K).
 
 IQ4_NL is repacked like Q4_0 (block bodies first, then the f16 scales
-packed two per word). So is IQ2_XXS (256-element blocks of 66 bytes, 2.06 bits
+packed two per word). IQ4_XS is turned into it on upload: its blocks of 256
+weights have the same 4-bit codes, 16 bytes for each 32 weights, but one f16
+scale d and eight signed 6-bit scales, whose products with d become the eight
+f16 scales of IQ4_NL (136 → 144 bytes, 6% more VRAM; rounded like Q4_K's).
+Repacked like Q4_0 too is IQ2_XXS (256-element blocks of 66 bytes, 2.06 bits
 per weight): each 8 weights are an index into a codebook of 256 patterns of
 magnitudes (8, 25 or 43) and 7 sign bits, the eighth making the number of
 negative ones even, and each 32 weights share a 4-bit scale. The codebook is

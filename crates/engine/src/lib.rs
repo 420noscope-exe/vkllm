@@ -54,7 +54,7 @@ pub fn check(model: &gguf::Contents) -> anyhow::Result<()> {
 pub fn runs_quantization(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
     let name = name.strip_prefix("UD-").unwrap_or(&name);
-    !["IQ1", "IQ2_XS", "IQ2_S", "IQ2_M", "IQ3", "IQ4_XS", "TQ", "Q4_0_"].iter().any(|p| name.starts_with(p))
+    !["IQ1", "IQ2_XS", "IQ2_S", "IQ2_M", "IQ3", "TQ", "Q4_0_"].iter().any(|p| name.starts_with(p))
 }
 
 #[cfg(test)]
@@ -66,8 +66,8 @@ mod tests {
         let model = |arch: &str, types: &[GgmlType]| Contents { architecture: arch.into(), types: types.to_vec() };
         super::check(&model("llama", &[GgmlType::Q4_K, GgmlType::F32, GgmlType::I32])).unwrap();
         assert!(super::check(&model("clip", &[])).unwrap_err().to_string().contains("\"clip\" architecture"));
-        assert!(super::check(&model("llama", &[GgmlType::F32, GgmlType::IQ4_XS])).unwrap_err().to_string().contains("IQ4_XS"));
-        for (name, runs) in [("Q4_K_M", true), ("UD-Q4_K_XL", true), ("IQ4_NL", true), ("IQ2_XXS", true), ("Q4_0", true), ("ud-iq3_xxs", false), ("IQ4_XS", false), ("Q4_0_8_8", false)] {
+        assert!(super::check(&model("llama", &[GgmlType::F32, GgmlType::IQ3_S])).unwrap_err().to_string().contains("IQ3_S"));
+        for (name, runs) in [("Q4_K_M", true), ("UD-Q4_K_XL", true), ("IQ4_NL", true), ("IQ2_XXS", true), ("Q4_0", true), ("ud-iq3_xxs", false), ("IQ4_XS", true), ("Q4_0_8_8", false)] {
             assert_eq!(super::runs_quantization(name), runs, "{name}");
         }
     }

@@ -163,6 +163,7 @@ impl Model {
         ensure!(self.draft_room, "it doesn't fit beside the model in VRAM, so no room was kept for it");
         let gguf = GgufFile::open(path)?;
         let arch = gguf.get_str("general.architecture").unwrap_or_default().to_owned();
+        runlog::record!("loading the draft model ({arch})");
         if arch == "dflash" {
             return self.load_spark(&gguf);
         }

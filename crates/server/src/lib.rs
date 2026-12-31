@@ -126,9 +126,9 @@ impl Reply<'_> {
 /// Starts the worker thread and serves HTTP on `addr` until the process exits.
 pub fn serve(addr: &str, store: Store, cfg: ServerConfig, validation: bool) -> Result<()> {
     let ro = if store.writable() { "" } else { ", read-only here: pull, create, copy, delete and blob uploads fail" };
-    eprintln!("models: {} ({}{ro})", store.root.display(), store.origin.describe());
+    runlog::note!("models: {} ({}{ro})", store.root.display(), store.origin.describe());
     for d in &store.extra_roots {
-        eprintln!("        {} (read-only)", d.display());
+        runlog::note!("        {} (read-only)", d.display());
     }
     let instance = Instance::new(validation)?;
     let ps = Arc::new(Mutex::new(Vec::new()));
@@ -142,7 +142,7 @@ pub fn serve(addr: &str, store: Store, cfg: ServerConfig, validation: bool) -> R
                     // A panic inside a request must not take the server down.
                     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&mut mgr)));
                     if r.is_err() {
-                        eprintln!("request panicked; unloading the model to reset state");
+                        runlog::note!("request panicked; unloading the model to reset state");
                         mgr.unload();
                     }
                 }
@@ -158,7 +158,7 @@ pub fn serve(addr: &str, store: Store, cfg: ServerConfig, validation: bool) -> R
     let server = Arc::new(Server { store, jobs: tx, ps, origins });
     let sock = addr.to_socket_addrs().with_context(|| format!("resolving {addr}"))?.next().context("no address")?;
     let listener = TcpListener::bind(sock).with_context(|| format!("listening on {sock} (is Ollama already running?)"))?;
-    eprintln!("Listening on {sock} (Ollama API {OLLAMA_VERSION} compatible)");
+    runlog::note!("Listening on {sock} (Ollama API {OLLAMA_VERSION} compatible)");
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let srv = server.clone();

@@ -1,7 +1,7 @@
 //! Vulkan instance and physical-device discovery.
 
 use std::ffi::{CStr, c_char, c_void};
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 
 use anyhow::{Context, Result, bail};
 use ash::{ext, vk};
@@ -192,6 +192,30 @@ impl DeviceInfo {
         self.heaps.iter().filter(|h| h.device_local).map(|h| h.available()).sum()
     }
 
+    /// The device as the log lists it, without its UUID, which would identify
+    /// the user's card.
+    fn log_line(&self) -> String {
+        let gb = |b: u64| b as f64 / 1e9;
+        let (major, minor, patch) = self.api_version;
+        let int8 = match self.int8_dot {
+            (_, true) => "accelerated",
+            (true, false) => "emulated",
+            _ => "none",
+        };
+        let unusable = self.unsupported.as_ref().map(|why| format!(", unusable: {why}")).unwrap_or_default();
+        format!(
+            "device {}: {} ({}, {}), driver {}, Vulkan {major}.{minor}.{patch}, {:.1} GB of VRAM, {:.1} GB available, subgroups of {}, int8 dot product {int8}{unusable}",
+            self.index,
+            self.name,
+            self.vendor.name(),
+            self.device_type.name(),
+            self.driver,
+            gb(self.device_local_total()),
+            gb(self.device_local_available()),
+            self.subgroup_size,
+        )
+    }
+
     /// Whether this is a CPU driver.
     pub fn is_cpu(&self) -> bool {
         self.device_type == DeviceType::Cpu
@@ -209,7 +233,7 @@ unsafe extern "system" fn debug_callback(
         .and_then(|d| (!d.p_message.is_null()).then(|| unsafe { CStr::from_ptr(d.p_message) }))
         .map(|m| m.to_string_lossy())
         .unwrap_or_default();
-    eprintln!("[vulkan {severity:?}] {msg}");
+    runlog::note!("[vulkan {severity:?}] {msg}");
     vk::FALSE
 }
 
@@ -217,6 +241,7 @@ impl Instance {
     /// Loads the Vulkan loader and creates an instance. `validation` enables
     /// the Khronos validation layer (if installed) for debugging.
     pub fn new(validation: bool) -> Result<Arc<Self>> {
+        runlog::record!("opening Vulkan");
         // SAFETY: loading the system Vulkan loader; it stays loaded for as long as `entry` lives.
         let entry = unsafe { ash::Entry::load() }.context("could not load the Vulkan loader (libvulkan)")?;
         let loader_version =
@@ -238,7 +263,7 @@ impl Instance {
             if available_layers.iter().any(|l| l.layer_name_as_c_str() == Ok(validation_layer)) {
                 layers.push(validation_layer.as_ptr());
             } else {
-                eprintln!("warning: VK_LAYER_KHRONOS_validation is not installed");
+                runlog::note!("warning: VK_LAYER_KHRONOS_validation is not installed");
             }
             if has_ext(ext::debug_utils::NAME) {
                 exts.push(ext::debug_utils::NAME.as_ptr());
@@ -284,10 +309,14 @@ impl Instance {
         Ok(Arc::new(Instance { entry, raw, api_version, debug }))
     }
 
-    /// All physical devices, in driver enumeration order.
+    /// All physical devices, in driver enumeration order. The first call
+    /// adds them to the [log](runlog).
     pub fn devices(&self) -> Result<Vec<DeviceInfo>> {
+        static LOGGED: Once = Once::new();
         let physicals = unsafe { self.raw.enumerate_physical_devices() }?;
-        physicals.into_iter().enumerate().map(|(i, pd)| self.describe(i, pd)).collect()
+        let all: Vec<DeviceInfo> = physicals.into_iter().enumerate().map(|(i, pd)| self.describe(i, pd)).collect::<Result<_>>()?;
+        LOGGED.call_once(|| all.iter().for_each(|d| runlog::record!("{}", d.log_line())));
+        Ok(all)
     }
 
     fn describe(&self, index: usize, pd: vk::PhysicalDevice) -> Result<DeviceInfo> {

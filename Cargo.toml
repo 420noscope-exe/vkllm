@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/gguf", "crates/gpu", "crates/engine", "crates/registry", "crates/server", "crates/cli", "crates/ui"]
+members = ["crates/runlog", "crates/gguf", "crates/gpu", "crates/engine", "crates/registry", "crates/server", "crates/cli", "crates/ui"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,6 +12,7 @@ license = "AGPL-3.0-or-later"
 repository = "https://github.com/420noscope-exe/vkllm"
 
 [workspace.dependencies]
+runlog = { path = "crates/runlog" }
 gguf = { path = "crates/gguf" }
 gpu = { path = "crates/gpu" }
 engine = { path = "crates/engine" }

@@ -474,7 +474,7 @@ impl Model {
                         ensure!(embd.len() == len * n_embd, "the encoder returned {} values, expected {}", embd.len(), len * n_embd);
                         if std::env::var_os("VKLLM_VERBOSE").is_some() {
                             let what = if e.audio { "audio" } else { "image" };
-                            eprintln!("{what} {k}: {}x{} tokens, encoder {:.2}s", e.nx, e.ny, t0.elapsed().as_secs_f64());
+                            runlog::note!("{what} {k}: {}x{} tokens, encoder {:.2}s", e.nx, e.ny, t0.elapsed().as_secs_f64());
                         }
                         e.embd = Some(embd);
                     }

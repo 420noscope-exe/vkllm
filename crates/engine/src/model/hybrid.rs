@@ -288,7 +288,7 @@ pub(super) fn build(
             Mixer::Mamba(_) => {}
         }
         if let Some((name, _)) = tensors.iter().find(|(n, _)| n.starts_with(&w(""))) {
-            eprintln!("note: tensor {name} is not used");
+            runlog::note!("note: tensor {name} is not used");
         }
         blocks.push(Block { norm, mixer });
     }

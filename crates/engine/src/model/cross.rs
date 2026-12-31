@@ -128,7 +128,7 @@ pub(super) fn build(
     }
     ensure!(layer.q_norm.as_ref().unwrap().k as usize == layer.attn.head_dim, "layer {l}: cross-attention norms must span one head");
     if let Some((name, _)) = tensors.iter().find(|(n, _)| n.starts_with(&w(""))) {
-        eprintln!("note: tensor {name} is not used");
+        runlog::note!("note: tensor {name} is not used");
     }
     Ok(layer)
 }

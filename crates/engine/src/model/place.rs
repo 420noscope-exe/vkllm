@@ -180,7 +180,7 @@ impl Prepared {
                     Some(f)
                 } else {
                     if std::env::var_os("VKLLM_VERBOSE").is_some() {
-                        eprintln!("projector {} holds no image encoder this build runs: images not supported", p.display());
+                        runlog::note!("projector {} holds no image encoder this build runs: images not supported", p.display());
                     }
                     None
                 }
@@ -473,7 +473,7 @@ impl Prepared {
                 Some(p) => p,
                 None if !d.timestamps => return Err(format!("device {} ({}) has no GPU timestamps, so its speed can't be measured", d.index, d.name)),
                 None => {
-                    eprintln!("measuring device {} ({}) for automatic placement (once per driver and vkllm version)...", d.index, d.name);
+                    runlog::note!("measuring device {} ({}) for automatic placement (once per driver and vkllm version)...", d.index, d.name);
                     match Device::new(instance, d).and_then(|dev| probe::measure(&dev)) {
                         Ok(p) => {
                             probe::store(d, &p);
@@ -522,7 +522,7 @@ impl Prepared {
         let mut devices = match self.plan_devices(instance) {
             Ok(d) => d,
             Err(why) => {
-                eprintln!("note: {why}; placing layers by free memory");
+                runlog::note!("note: {why}; placing layers by free memory");
                 return Ok(None);
             }
         };
@@ -530,11 +530,11 @@ impl Prepared {
         let verbose = std::env::var_os("VKLLM_VERBOSE").is_some();
         if verbose {
             for line in placement::describe(&plan, &devices, opts.placement) {
-                eprintln!("{line}");
+                runlog::note!("{line}");
             }
         }
         if plan.candidates.is_empty() {
-            eprintln!("note: the model doesn't fit in the selected devices' VRAM; placing layers by free memory (some of it in system memory)");
+            runlog::note!("note: the model doesn't fit in the selected devices' VRAM; placing layers by free memory (some of it in system memory)");
             return Ok(None);
         }
         // Nothing may land in system memory: a candidate that doesn't fit
@@ -555,17 +555,17 @@ impl Prepared {
                         skipped: i,
                     };
                     if self.auto_ctx && c.n_ctx < self.n_ctx {
-                        eprintln!("note: a {}-token context doesn't fit in VRAM with this model; using {} (--ctx or num_ctx sets it)", self.n_ctx, c.n_ctx);
+                        runlog::note!("note: a {}-token context doesn't fit in VRAM with this model; using {} (--ctx or num_ctx sets it)", self.n_ctx, c.n_ctx);
                     }
                     return Ok(Some(Placed { shards, n_ctx: c.n_ctx, draft_room: plan.draft, chosen: Some(chosen), stream: None }));
                 }
                 Err(e) => {
                     let devs: Vec<String> = infos.iter().map(|d| d.index.to_string()).collect();
-                    eprintln!("note: devices {} didn't hold the model after all ({e:#}); trying the next arrangement", devs.join(" > "));
+                    runlog::note!("note: devices {} didn't hold the model after all ({e:#}); trying the next arrangement", devs.join(" > "));
                 }
             }
         }
-        eprintln!("note: no arrangement the planner found loaded; placing layers by free memory");
+        runlog::note!("note: no arrangement the planner found loaded; placing layers by free memory");
         Ok(None)
     }
 
@@ -639,7 +639,7 @@ impl Prepared {
             })?;
             budget = budget_for(n_ctx);
             ranges = place(&budget)?;
-            eprintln!("note: a {wanted}-token context doesn't fit in VRAM with this model; using {n_ctx} (--ctx or num_ctx sets it)");
+            runlog::note!("note: a {wanted}-token context doesn't fit in VRAM with this model; using {n_ctx} (--ctx or num_ctx sets it)");
         }
         if whole_on_last && ranges.iter().filter(|r| !r.is_empty()).count() > 1 {
             draft_room.set(false);
@@ -657,7 +657,7 @@ impl Prepared {
         match (opts.stream.mode, &self.experts) {
             (StreamMode::Off, _) | (StreamMode::Auto, None) => Ok(false),
             (StreamMode::On, None) => {
-                eprintln!("note: this model has no experts to stream from disk");
+                runlog::note!("note: this model has no experts to stream from disk");
                 Ok(false)
             }
             (StreamMode::On, Some(_)) => Ok(true),
@@ -771,7 +771,7 @@ impl Prepared {
         let none = (0..selected.len()).map(|_| None).collect();
         let shards = self.build(instance, &selected, none, &ranges, n_ctx, opts, Some(&s))?;
         let st = handle.stats();
-        eprintln!(
+        runlog::note!(
             "note: reading experts from disk as they are needed: {:.1} of their {:.1} GB fit in VRAM",
             st.vram_bytes as f64 / 1e9,
             st.total_bytes as f64 / 1e9
@@ -902,7 +902,7 @@ fn store_timing(entry: TimingEntry) {
         Ok(())
     };
     if let Err(e) = write() {
-        eprintln!("note: couldn't save the layer timings to {}: {e:#}", path.display());
+        runlog::note!("note: couldn't save the layer timings to {}: {e:#}", path.display());
     }
 }
 
@@ -999,7 +999,7 @@ impl Prepared {
             } else if let Some((_, m)) = done.iter().find(|x| x.0 == key) {
                 m.clone()
             } else {
-                eprintln!(
+                runlog::note!(
                     "timing {} layer{} of this model on device {} ({}) for automatic placement (once per model and type of device)...",
                     reps.len(),
                     if reps.len() == 1 { "" } else { "s" },
@@ -1012,7 +1012,7 @@ impl Prepared {
                         Some(m)
                     }
                     Err(e) => {
-                        eprintln!("note: timing layers on device {} ({}) failed ({e:#}); predicting from its speed profile alone", info.index, info.name);
+                        runlog::note!("note: timing layers on device {} ({}) failed ({e:#}); predicting from its speed profile alone", info.index, info.name);
                         None
                     }
                 };

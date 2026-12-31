@@ -105,7 +105,7 @@ pub fn store(info: &DeviceInfo, profile: &DeviceProfile) {
         Ok(())
     };
     if let Err(e) = write() {
-        eprintln!("note: couldn't save the device speed profile to {}: {e:#}", path.display());
+        runlog::note!("note: couldn't save the device speed profile to {}: {e:#}", path.display());
     }
 }
 

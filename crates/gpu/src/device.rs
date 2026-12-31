@@ -10,10 +10,26 @@ use ash::{ext, vk};
 
 use crate::instance::{DeviceInfo, HeapInfo, Instance};
 
-/// How often to try creating a device that the driver says it can't initialize:
-/// NVIDIA's 580.178.04 Linux driver failed up to one time in twelve on Tesla
-/// P40s that worked on the next try (2026-12).
+/// How often to try creating a device that the driver says it can't initialize,
+/// or that it says is lost before there is one: NVIDIA's 580.178.04 Linux
+/// driver failed up to one time in twelve on Tesla P40s that worked on the next
+/// try (2026-12).
 const DEVICE_TRIES: usize = 4;
+
+/// Opens the device `info` with `open`, up to [`DEVICE_TRIES`] times.
+fn retry<T>(info: &str, mut open: impl FnMut() -> Result<T, vk::Result>) -> Result<T, vk::Result> {
+    let mut tries = 1;
+    loop {
+        match open() {
+            Err(e @ (vk::Result::ERROR_INITIALIZATION_FAILED | vk::Result::ERROR_DEVICE_LOST)) if tries < DEVICE_TRIES => {
+                tries += 1;
+                crate::trace::trace(|| format!("vkCreateDevice failed for {info} ({e:?}), try {tries} of {DEVICE_TRIES}"));
+                runlog::record!("{info} failed to open ({e:?}), try {tries} of {DEVICE_TRIES}");
+            }
+            r => return r,
+        }
+    }
+}
 
 pub(crate) struct DeviceShared {
     pub instance: Arc<Instance>,
@@ -76,16 +92,9 @@ impl Device {
         if info.int8_dot.0 {
             create = create.push_next(&mut dot);
         }
-        let mut tries = 1;
-        let raw = loop {
-            // SAFETY: the physical device belongs to `instance`; pointers reference locals.
-            match unsafe { instance.raw.create_device(info.physical, &create, None) } {
-                Ok(d) => break d,
-                Err(vk::Result::ERROR_INITIALIZATION_FAILED) if tries < DEVICE_TRIES => tries += 1,
-                Err(e) => return Err(e).with_context(|| format!("vkCreateDevice failed for {}", info.name)),
-            }
-            crate::trace::trace(|| format!("vkCreateDevice failed for {}, try {tries} of {DEVICE_TRIES}", info.name));
-        };
+        // SAFETY: the physical device belongs to `instance`; pointers reference locals.
+        let raw = retry(&format!("device {} ({})", info.index, info.name), || unsafe { instance.raw.create_device(info.physical, &create, None) })
+            .with_context(|| format!("vkCreateDevice failed for {}", info.name))?;
         let queue = unsafe { raw.get_device_queue(family, 0) };
 
         let cache_path = cache_dir().map(|d| d.join(format!("pipelines-{}.bin", info.uuid_string())));
@@ -179,8 +188,8 @@ fn cache_header_ok(data: &[u8], info: &DeviceInfo) -> bool {
 
 impl DeviceShared {
     pub(crate) fn mark_if_lost(&self, r: vk::Result) {
-        if r == vk::Result::ERROR_DEVICE_LOST {
-            self.lost.store(true, Ordering::Relaxed);
+        if r == vk::Result::ERROR_DEVICE_LOST && !self.lost.swap(true, Ordering::Relaxed) {
+            runlog::record!("device {} ({}) was lost: the driver reset it", self.info.index, self.info.name);
         }
     }
 
@@ -215,5 +224,32 @@ impl Drop for DeviceShared {
             self.raw.destroy_pipeline_cache(self.pipeline_cache, None);
             self.raw.destroy_device(None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_device_that_fails_to_start_is_tried_again() {
+        // How often the device is tried when each try ends as `errors` say, and
+        // works after them.
+        let open = |errors: &[vk::Result]| {
+            let mut n = 0;
+            let r = retry("a test's device", || {
+                n += 1;
+                errors.get(n - 1).map_or(Ok(()), |&e| Err(e))
+            });
+            (n, r)
+        };
+        let (init, lost) = (vk::Result::ERROR_INITIALIZATION_FAILED, vk::Result::ERROR_DEVICE_LOST);
+        assert_eq!(open(&[]), (1, Ok(())));
+        assert_eq!(open(&[lost]), (2, Ok(())));
+        assert_eq!(open(&[init, lost, init]), (4, Ok(())));
+        assert_eq!(open(&[lost; 9]), (DEVICE_TRIES, Err(lost)));
+        // Trying again doesn't help here.
+        let full = vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
+        assert_eq!(open(&[full]), (1, Err(full)));
     }
 }

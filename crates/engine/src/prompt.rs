@@ -259,7 +259,11 @@ impl PromptFormat {
         if let Some(src) = go.filter(|s| !s.trim().is_empty() && !(passthrough(s) && jinja.is_some())) {
             match GoTemplate::parse(src) {
                 Ok(t) => return Ok(PromptFormat { format: Format::Go(t), source: src.to_owned(), image_tags: None, minicpm5: false }),
-                Err(e) => eprintln!("warning: can't use the model's Ollama template ({e:#}); falling back"),
+                Err(e) => {
+                    // The error can quote the template, which may be from a request.
+                    eprintln!("warning: can't use the model's Ollama template ({e:#}); falling back");
+                    runlog::record!("warning: the Ollama template can't be used; falling back");
+                }
             }
         }
         let t = ChatTemplate::new(jinja, bos, eos)?;

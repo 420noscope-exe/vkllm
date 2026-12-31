@@ -1,0 +1,61 @@
+name: Report a problem
+description: vkllm crashed, stopped with an error, or did something wrong.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting this. The most useful thing you can add is the **log** of the run it happened in: it holds the version, your system and GPUs, and what went wrong.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what happened instead. If there was an error message, paste it here.
+      placeholder: I clicked "Start server" and sent a message in the Chat tab. The model loaded, then the server stopped.
+    validations:
+      required: true
+  - type: upload
+    id: logs
+    attributes:
+      label: Log files
+      description: |
+        Drag the log here, or click to choose it. It is the newest file, or the one with the time of the crash (in UTC) in its name, in:
+
+        - **Windows:** `%LOCALAPPDATA%\vkllm\logs` (paste that into the address bar of the File Explorer)
+        - **Linux:** `~/.local/state/vkllm/logs`
+
+        In the desktop app, **Open log folder** on the Server tab opens it, and `vkllm logs` lists the logs. If the desktop app's server stopped, attach the file with `serve` in its name. Your prompts and the replies are not in the log, but look it over before you post it: everyone can read this issue.
+    validations:
+      required: false
+      accept: ".log,.txt,.zip"
+  - type: dropdown
+    id: program
+    attributes:
+      label: What were you using?
+      options:
+        - The desktop app (vkllm-ui)
+        - The server (vkllm serve), with another program
+        - The command line (vkllm run and other commands)
+        - Something else, or not sure
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model
+      description: The model you were using, if any.
+      placeholder: qwen3:8b
+  - type: dropdown
+    id: again
+    attributes:
+      label: Does it happen again?
+      options:
+        - Every time
+        - Sometimes
+        - It happened once
+        - I haven't tried again
+  - type: textarea
+    id: system
+    attributes:
+      label: No log?
+      description: Then please write down your operating system, your graphics cards and their driver version, how much memory the computer has, and what `vkllm --version` prints.

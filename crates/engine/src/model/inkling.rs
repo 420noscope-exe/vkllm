@@ -851,12 +851,14 @@ impl Shard {
         let rp = SigmoidRouteParams { n_tok: n as u32, n_expert: hp.n_expert as u32, k: kx as u32, norm: 1, scale: sh.expert_scale, floor: ROUTE_EPS };
         rec.dispatch(&k.moe_route_sigmoid, &[m.router.whole(), b.sel_bias.whole(), m.ids.whole(), m.wts.whole()], rp.bytes(), [(n as u32).div_ceil(64), 1, 1])?;
         let sz = (n, kx, hp.n_expert);
-        Self::sort_experts(rec, k, q8, m, &[&b.gate_up, &b.down], n, hp.n_expert, kx)?;
-        Self::experts(rec, k, dummy, q8, sg, m, &b.gate_up, None, &act.cur, &m.up, sz, kx as u32, false)?;
         let up = InkSituParams { pairs, ff: hp.n_ff_exp as u32, beta: sh.situ_beta, lb: sh.situ_linear_beta, scaled: b.gate_up_scale.is_some() as u32 };
         let scale = b.gate_up_scale.as_ref().map_or(dummy.whole(), |t| t.whole());
-        rec.dispatch(&ink.k.situ, &[m.up.whole(), m.gate.whole(), m.ids.whole(), scale], up.bytes(), groups_1d(pairs as u64 * hp.n_ff_exp as u64, 256))?;
-        Self::experts(rec, k, dummy, q8, sg, m, &b.down, None, &m.gate, &m.down, sz, 1, false)?;
+        Self::with_experts(rec, k, q8, m, &[&b.gate_up, &b.down], sz, |rec| {
+            Self::experts(rec, k, dummy, q8, sg, m, &b.gate_up, None, &act.cur, &m.up, sz, kx as u32, false)?;
+            rec.dispatch(&ink.k.situ, &[m.up.whole(), m.gate.whole(), m.ids.whole(), scale], up.bytes(), groups_1d(pairs as u64 * hp.n_ff_exp as u64, 256))?;
+            Self::experts(rec, k, dummy, q8, sg, m, &b.down, None, &m.gate, &m.down, sz, 1, false)?;
+            Ok(())
+        })?;
         if let Some(ds) = &b.down_scale {
             let wp = AddParams { n: pairs };
             rec.dispatch(&k.moe_wscale, &[m.wts.whole(), m.ids.whole(), ds.whole()], wp.bytes(), [pairs.div_ceil(64), 1, 1])?;

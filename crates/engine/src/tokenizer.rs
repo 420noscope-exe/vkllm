@@ -53,13 +53,15 @@ impl TokenType {
 enum Kind {
     Bpe,
     Spm,
-    /// Gemma 4: rank-ordered merges over `▁`-escaped UTF-8 (no byte mapping).
+    /// Gemma 4 and Ergo: rank-ordered merges over `▁`-escaped UTF-8 (no byte
+    /// mapping).
     Gemma4,
 }
 
 /// A GGUF vocabulary with byte-level BPE (`gpt2`: Llama 3, Qwen, ... with
-/// their pre-tokenizer rules), SentencePiece (`llama`) or Gemma 4's
-/// SentencePiece-style BPE (`gemma4`) encoding.
+/// their pre-tokenizer rules), SentencePiece (`llama`) or SentencePiece-style
+/// BPE (Gemma 4's `gemma4`, and Ergo's `bpe` with the pre-tokenizer `ergo`)
+/// encoding.
 pub struct Tokenizer {
     kind: Kind,
     tokens: Vec<String>,
@@ -73,9 +75,14 @@ pub struct Tokenizer {
     pre: Vec<fancy_regex::Regex>,
     /// Tokens matched literally in text: (text, id, is_control), longest first.
     specials: Vec<(String, u32, bool)>,
+    /// For each byte, the `specials` that start with it, in their order.
+    special_starts: Vec<Vec<u32>>,
     byte_to_char: [char; 256],
     byte_tokens: [Option<u32>; 256],
     add_space_prefix: bool,
+    /// SentencePiece-style BPE: merges never cross into or out of a run of
+    /// newlines (Gemma 4, but not Ergo).
+    newline_runs: bool,
     /// Beginning-of-sequence token.
     pub bos: Option<u32>,
     /// End-of-sequence token.
@@ -165,6 +172,8 @@ const EOG_TEXTS: &[&str] = &[
     "<|return|>",
     "<|call|>",
     "<|end▁of▁sentence|>",
+    // Ergo's other way to end.
+    "<eos>",
     // Gemma 4: end of turn, and a tool call waiting for its result.
     "<turn|>",
     "<|tool_response>",
@@ -209,6 +218,8 @@ impl Tokenizer {
             "gpt2" => Kind::Bpe,
             "llama" => Kind::Spm,
             "gemma4" => Kind::Gemma4,
+            // antirez's Ergo files (llama.cpp's say "llama").
+            "bpe" if f.get_str("tokenizer.ggml.pre") == Some("ergo") => Kind::Gemma4,
             other => bail!("unsupported tokenizer model {other:?}"),
         };
         let tokens = match f.get_array("tokenizer.ggml.tokens") {
@@ -260,7 +271,7 @@ impl Tokenizer {
             eog,
             eog_by_name: listed.is_empty(),
             // Gemma 4 always starts with BOS, whatever the file says (as llama.cpp does).
-            add_bos: kind == Kind::Gemma4 || f.get_bool("tokenizer.ggml.add_bos_token").unwrap_or(kind == Kind::Spm),
+            add_bos: model == "gemma4" || f.get_bool("tokenizer.ggml.add_bos_token").unwrap_or(kind == Kind::Spm),
             add_eos: f.get_bool("tokenizer.ggml.add_eos_token").unwrap_or(false),
             // Gemma's SentencePiece models add no dummy prefix; Ollama's own
             // Gemma 3 conversions (4B and up) don't say so in the file.
@@ -338,6 +349,8 @@ impl Tokenizer {
             .zip(&types)
             .enumerate()
             .map(|(id, (t, ty))| match (kind, ty) {
+                // Runs of spaces, in files that keep them escaped.
+                (Kind::Spm | Kind::Gemma4, TokenType::UserDefined) => t.replace('\u{2581}', " ").into_bytes(),
                 (_, TokenType::Control | TokenType::UserDefined | TokenType::Unknown) => t.as_bytes().to_vec(),
                 (Kind::Spm | Kind::Gemma4, TokenType::Byte) => {
                     let b = parse_byte_token(t).unwrap_or(b'?');
@@ -384,9 +397,17 @@ impl Tokenizer {
             .zip(&types)
             .enumerate()
             .filter(|(_, (t, ty))| !t.is_empty() && matches!(ty, TokenType::Control | TokenType::UserDefined))
-            .map(|(i, (t, ty))| (t.clone(), i as u32, *ty == TokenType::Control))
+            .map(|(i, (t, ty))| {
+                // Ergo's runs of spaces are matched in the text before any merging.
+                let text = if p.pre_name == "ergo" { t.replace('\u{2581}', " ") } else { t.clone() };
+                (text, i as u32, *ty == TokenType::Control)
+            })
             .collect();
         specials.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        let mut special_starts = vec![Vec::new(); 256];
+        for (i, (text, ..)) in specials.iter().enumerate() {
+            special_starts[text.as_bytes()[0] as usize].push(i as u32);
+        }
 
         let mut eog: HashSet<u32> = p.eog.into_iter().collect();
         if p.eog_by_name {
@@ -402,6 +423,7 @@ impl Tokenizer {
             add_bos: p.add_bos,
             add_eos: p.add_eos,
             add_space_prefix: p.add_space_prefix,
+            newline_runs: p.pre_name != "ergo",
             tokens,
             types,
             scores,
@@ -410,6 +432,7 @@ impl Tokenizer {
             merges,
             pre,
             specials,
+            special_starts,
             byte_to_char,
             byte_tokens,
             bos: p.bos,
@@ -486,7 +509,7 @@ impl Tokenizer {
                     match self.kind {
                         Kind::Bpe => self.encode_bpe(s, &mut out),
                         Kind::Spm => self.encode_spm(s, first_text && self.add_space_prefix, &mut out),
-                        Kind::Gemma4 => self.encode_gemma4(s, &mut out),
+                        Kind::Gemma4 => self.encode_sp_bpe(s, &mut out),
                     }
                     first_text = false;
                 }
@@ -501,28 +524,24 @@ impl Tokenizer {
     }
 
     fn split_special<'a>(&self, text: &'a str, parse_special: bool) -> Vec<Segment<'a>> {
-        // Find all occurrences, then take them left to right, longest first at a position.
-        let mut hits: Vec<(usize, usize, u32)> = Vec::new();
-        for (s, id, control) in &self.specials {
-            if *control && !parse_special {
-                continue;
-            }
-            for (pos, _) in text.match_indices(s.as_str()) {
-                hits.push((pos, s.len(), *id));
-            }
-        }
-        hits.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+        // Left to right, taking the longest token at each position.
         let mut out = Vec::new();
-        let mut at = 0;
-        for (pos, len, id) in hits {
-            if pos < at {
+        let (mut at, mut pos) = (0, 0);
+        while pos < text.len() {
+            let hit = self.special_starts[text.as_bytes()[pos] as usize]
+                .iter()
+                .map(|&i| &self.specials[i as usize])
+                .find(|(s, _, control)| (parse_special || !control) && text.as_bytes()[pos..].starts_with(s.as_bytes()));
+            let Some((s, id, _)) = hit else {
+                pos += 1;
                 continue;
-            }
+            };
             if pos > at {
                 out.push(Segment::Text(&text[at..pos]));
             }
-            out.push(Segment::Token(id));
-            at = pos + len;
+            out.push(Segment::Token(*id));
+            pos += s.len();
+            at = pos;
         }
         if at < text.len() {
             out.push(Segment::Text(&text[at..]));
@@ -651,7 +670,9 @@ impl Tokenizer {
         }
     }
 
-    fn encode_gemma4(&self, text: &str, out: &mut Vec<u32>) {
+    /// SentencePiece-style BPE: characters, with `▁` for spaces, merged by
+    /// the rank of the merges; characters without a token become bytes.
+    fn encode_sp_bpe(&self, text: &str, out: &mut Vec<u32>) {
         // Characters missing from the vocabulary; they never merge.
         const UNKNOWN: u32 = u32::MAX - 1;
         let s = text.replace(' ', "\u{2581}");
@@ -659,9 +680,9 @@ impl Tokenizer {
         let mut buf = [0u8; 4];
         let mut rest = s.as_str();
         while !rest.is_empty() {
-            // Runs of newlines and runs of anything else: merges never cross a newline.
-            let nl = rest.starts_with('\n');
-            let end = rest.find(|c| (c == '\n') != nl).unwrap_or(rest.len());
+            // Gemma 4: runs of newlines and runs of anything else.
+            let nl = self.newline_runs && rest.starts_with('\n');
+            let end = if self.newline_runs { rest.find(|c| (c == '\n') != nl).unwrap_or(rest.len()) } else { rest.len() };
             let (piece, tail) = rest.split_at(end);
             rest = tail;
             if nl && let Some(&id) = self.index.get(piece) {

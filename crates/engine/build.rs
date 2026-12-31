@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::{env, fs};
 
 /// Weight formats with matmul kernels.
-const QUANTS: &[&str] = &["f32", "f16", "bf16", "q4_0", "q4_1", "q5_0", "q5_1", "q8_0", "q2_k", "q3_k", "q4_k", "q5_k", "q6_k", "iq4_nl", "mxfp4", "nvfp4", "q8_a"];
+const QUANTS: &[&str] = &["f32", "f16", "bf16", "q4_0", "q4_1", "q5_0", "q5_1", "q8_0", "q2_k", "q3_k", "q4_k", "q5_k", "q6_k", "iq2_xxs", "iq4_nl", "mxfp4", "nvfp4", "q8_a"];
 /// Shaders compiled once per weight format.
 const PER_QUANT: &[&str] = &["mul_mat_vec", "mul_mat", "mul_mat_vec_id", "mul_mat_small", "mul_mat_vec_mt"];
 /// Rows per subgroup compiled for the matrix-vector kernels (NR in the
@@ -24,7 +24,7 @@ const GEMV_ROWS: &[u32] = &[1, 2, 4];
 const QUANTS8: &[&str] = &["q4_0", "q4_1", "q5_0", "q5_1", "q8_0", "q4_k", "q6_k", "iq4_nl", "mxfp4", "nvfp4", "q8_a"];
 /// Shaders compiled once.
 const PLAIN: &[&str] = &[
-    "rms_norm", "rope", "kv_store", "attn_scores", "softmax", "attn_values", "attn_merge", "glu", "add", "scale", "moe_route",
+    "rms_norm", "rms_resid", "rms_expert", "rope", "kv_store", "attn_scores", "softmax", "attn_values", "attn_merge", "glu", "add", "scale", "moe_route",
     "moe_combine", "penalize", "topk", "flash_attn", "ln_mod", "gate_add", "rope_tab", "swiglu", "ew", "group_norm",
     "group_norm_apply", "conv2d", "softmax_rows", "flash_prefill", "qk_rope_store", "flash_decode",
     "flash_decode_merge", "quantize_q8", "glu_fused", "moe_wscale", "ssm_conv", "ssm_scan", "ssm_scan_r4", "ssm_norm", "moe_sort",

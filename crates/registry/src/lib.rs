@@ -1,4 +1,4 @@
-//! Ollama model registry client and local model store.
+//! Model downloads (Ollama's registry and Hugging Face) and the local model store.
 //!
 //! Models are OCI-style images: a JSON *manifest* listing *layers*, each a
 //! content-addressed blob (`sha256:<hex>`). The GGUF weights are the layer
@@ -11,22 +11,29 @@
 //! found without downloading them again.
 
 mod config;
+pub mod huggingface;
+mod link;
 mod name;
 mod pull;
 mod store;
 
 pub use config::Config;
+pub use link::{LinkFiles, link, suggest_name};
 pub use name::ModelName;
-pub use pull::{Progress, pull};
+pub use pull::{Check, Progress, pull};
 pub use store::{
-    LocalModel, Origin, Store, chosen_dirs, count_models, default_root, dir_writable, loose_gguf_count, normalize_dir,
-    ollama_stores, resolve_dir,
+    LocalModel, Origin, Store, chosen_dirs, count_models, default_root, dir_writable, free_space, loose_gguf_count,
+    normalize_dir, ollama_stores, resolve_dir,
 };
 
 use serde::{Deserialize, Serialize};
 
 /// Layer media type: GGUF weights.
 pub const MEDIA_MODEL: &str = "application/vnd.ollama.image.model";
+/// Layer media type: one more file of a model split into several, whose first
+/// is the [`MEDIA_MODEL`] layer. They follow it in order. vkllm's own: Ollama
+/// takes no split models.
+pub const MEDIA_MODEL_PART: &str = "application/vnd.vkllm.image.model.part";
 /// Layer media type: Go prompt template.
 pub const MEDIA_TEMPLATE: &str = "application/vnd.ollama.image.template";
 /// Layer media type: default generation options (JSON).
@@ -125,6 +132,31 @@ pub struct ImageConfig {
     /// Capabilities declared by the publisher.
     #[serde(default)]
     pub capabilities: Option<Vec<String>>,
+}
+
+impl ImageConfig {
+    /// Describes a GGUF model: its architecture, parameter count and quantization.
+    pub fn from_gguf(f: &gguf::GgufFile) -> ImageConfig {
+        ImageConfig {
+            model_format: "gguf".into(),
+            model_family: f.architecture().unwrap_or("").to_owned(),
+            model_type: param_size(f.tensors.iter().map(|t| t.n_elements()).sum()),
+            file_type: f.get_u64("general.file_type").map_or("unknown", gguf::GgmlType::file_type_name).to_owned(),
+            ..Default::default()
+        }
+    }
+}
+
+/// "494.03M", "7.6B": Ollama's parameter_size.
+pub fn param_size(n: u64) -> String {
+    let n = n as f64;
+    if n >= 1e9 {
+        format!("{:.1}B", n / 1e9)
+    } else if n >= 1e6 {
+        format!("{:.2}M", n / 1e6)
+    } else {
+        format!("{:.0}K", n / 1e3)
+    }
 }
 
 /// Turns `sha256:abcd…` into the blob file name `sha256-abcd…`, rejecting

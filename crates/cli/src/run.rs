@@ -11,6 +11,8 @@ use engine::placement::Placement;
 use engine::{LoadOptions, Model};
 use registry::{ModelName, Store};
 
+use crate::stream::StreamArgs;
+
 #[derive(Args)]
 pub struct RunArgs {
     /// Model name (e.g. `qwen2.5:0.5b`) or path to a .gguf file.
@@ -85,6 +87,12 @@ pub struct RunArgs {
     /// `/clear`).
     #[arg(long, short = 'i', visible_alias = "audio")]
     pub image: Option<std::path::PathBuf>,
+    /// Draft model for speculative decoding, for a model given as a .gguf
+    /// file (models from the store bring their own).
+    #[arg(long, value_name = "FILE")]
+    pub draft: Option<std::path::PathBuf>,
+    #[command(flatten)]
+    pub stream: StreamArgs,
 }
 
 /// Runs an image generation model: one prompt in, one PNG out.
@@ -141,6 +149,9 @@ pub struct Target<'a> {
     pub ctx: usize,
     pub batch: usize,
     pub profile: bool,
+    /// Draft model file, overriding the store's.
+    pub draft: Option<&'a std::path::Path>,
+    pub stream: engine::model::StreamOptions,
 }
 
 /// The load options for `t`, pulling the model first if it is a name that
@@ -148,18 +159,18 @@ pub struct Target<'a> {
 /// in the config file, the placement to $VKLLM_PLACEMENT, then the saved one.
 pub fn options(store: &Store, instance: &engine::gpu::Instance, t: &Target) -> Result<(std::path::PathBuf, Option<registry::LocalModel>, LoadOptions)> {
     let (model, split, ctx, batch, profile) = (t.model, t.split.clone(), t.ctx, t.batch, t.profile);
-    let local = if std::path::Path::new(model).is_file() {
+    let local = if crate::file_path(model).is_some() {
         None
     } else {
         let name = ModelName::parse(model)?;
         if store.get(&name)?.is_none() {
             let mut bar = crate::progress::PullProgress::default();
-            registry::pull(store, &name, &mut |p| bar.update(p), &AtomicBool::new(false))?;
+            registry::pull(store, &name, &engine::check, &mut |p| bar.update(p), &AtomicBool::new(false))?;
             bar.finish();
         }
         store.get(&name)?
     };
-    let path = crate::resolve_gguf(store, model)?;
+    let (path, parts) = crate::resolve_gguf(store, model)?;
     // `auto` (no --gpu) uses the devices and split saved in the config, if any.
     let saved = registry::Config::load().unwrap_or_default();
     let placement = Placement::resolve(t.placement, saved.placement.as_deref())?;
@@ -171,6 +182,8 @@ pub fn options(store: &Store, instance: &engine::gpu::Instance, t: &Target) -> R
     // Gemma 4's draft model for speculative decoding ($VKLLM_DRAFT=0: don't load it).
     let draft = if std::env::var("VKLLM_DRAFT").as_deref() == Ok("0") {
         None
+    } else if let Some(d) = t.draft {
+        Some(d.to_owned())
     } else {
         local.as_ref().map(|l| l.draft_path(store)).transpose()?.flatten()
     };
@@ -184,7 +197,7 @@ pub fn options(store: &Store, instance: &engine::gpu::Instance, t: &Target) -> R
     } else {
         local.as_ref().map(|l| l.projector_path(store)).transpose()?.flatten()
     };
-    let opts = LoadOptions { devices, split, n_ctx: ctx, n_batch: batch, profile, draft, nextn, projector, placement, ..Default::default() };
+    let opts = LoadOptions { devices, split, n_ctx: ctx, n_batch: batch, profile, draft, nextn, projector, placement, stream: t.stream.clone(), parts, ..Default::default() };
     Ok((path, local, opts))
 }
 
@@ -251,13 +264,13 @@ pub fn params_from_layer(local: Option<&registry::LocalModel>, store: &Store) ->
 /// `vkllm run`: image models generate one PNG; LLMs answer `prompt` or chat
 /// interactively (`/bye`, `/clear`, `"""` for multi-line input).
 pub fn cmd_run(store: &Store, a: RunArgs) -> Result<()> {
-    if !std::path::Path::new(&a.model).is_file()
+    if crate::file_path(&a.model).is_none()
         && let Some(local) = store.get(&ModelName::parse(&a.model)?)?
         && local.is_tensor_model()
     {
         return run_image(store, &a, &local);
     }
-    let target = Target { model: &a.model, gpu: &a.gpu, split: a.split.clone(), placement: a.placement, ctx: a.ctx, batch: a.batch, profile: a.profile };
+    let target = Target { model: &a.model, gpu: &a.gpu, split: a.split.clone(), placement: a.placement, ctx: a.ctx, batch: a.batch, profile: a.profile, draft: a.draft.as_deref(), stream: a.stream.options()? };
     let (mut model, local) = load(store, &target, a.validate)?;
     if let Some(path) = &a.image {
         anyhow::ensure!(model.supports_images(), "{} does not take images", a.model);
@@ -275,6 +288,9 @@ pub fn cmd_run(store: &Store, a: RunArgs) -> Result<()> {
         }
     };
     let mut params = params_from_layer(local.as_ref(), store);
+    if local.is_none() {
+        engine::generate::apply_options(&mut params, &model.info.sampling);
+    }
     if let Some(t) = a.temperature {
         params.sampler.temperature = t;
     }
@@ -321,7 +337,7 @@ pub fn cmd_run(store: &Store, a: RunArgs) -> Result<()> {
         let (dim, reset) = if tty { ("\x1b[2m", "\x1b[0m") } else { ("", "") };
         let splitting = !a.raw && (special_format || thinking_model);
         let format = if a.raw { engine::output::OutputFormat::Plain } else { output };
-        let mut parser = engine::output::OutputParser::with_format(format, splitting, text.trim_end().ends_with("<think>"), false);
+        let mut parser = engine::output::OutputParser::with_format(format, splitting, engine::output::OutputFormat::think_open(&text), false);
         let mut thinking_shown = false;
         let mut answer = String::new();
         let mut show = |out: &mut std::io::StdoutLock, thinking: &str, content: &str, answer: &mut String| {
@@ -341,6 +357,7 @@ pub fn cmd_run(store: &Store, a: RunArgs) -> Result<()> {
             }
             let _ = out.flush();
         };
+        let before = model.stream_stats();
         let g = generate(model, &tokens, &params, &mut |t| {
             if splitting {
                 let (th, co) = parser.push(t);
@@ -366,18 +383,21 @@ pub fn cmd_run(store: &Store, a: RunArgs) -> Result<()> {
             let s = &g.stats;
             let new = s.prompt_tokens - s.prompt_cached;
             eprintln!(
-                "prompt: {} tokens ({} cached) in {:.0} ms, {:.1} tok/s | generated: {} tokens in {:.0} ms, {:.1} tok/s | {}",
+                "prompt: {} tokens ({} cached) in {:.0} ms, {} tok/s | generated: {} tokens in {:.0} ms, {} tok/s | {}",
                 s.prompt_tokens,
                 s.prompt_cached,
                 s.prompt_time.as_secs_f64() * 1e3,
-                new as f64 / s.prompt_time.as_secs_f64().max(1e-9),
+                rate(new as f64 / s.prompt_time.as_secs_f64().max(1e-9)),
                 s.gen_tokens,
                 s.gen_time.as_secs_f64() * 1e3,
-                s.gen_tokens as f64 / s.gen_time.as_secs_f64().max(1e-9),
+                rate(s.gen_tokens as f64 / s.gen_time.as_secs_f64().max(1e-9)),
                 g.reason.as_str(),
             );
             if s.drafted > 0 {
                 eprintln!("draft: {} of {} drafted tokens accepted ({:.0}%)", s.accepted, s.drafted, 100.0 * s.accepted as f64 / s.drafted as f64);
+            }
+            if let (Some(before), Some(now)) = (&before, &model.stream_stats()) {
+                eprintln!("{}", now.since(before));
             }
         }
         if a.profile && model.profile_steps() > 0 {
@@ -469,6 +489,11 @@ pub struct BenchArgs {
     /// Prompt batch size.
     #[arg(long, default_value_t = 512)]
     pub batch: usize,
+    /// Draft model, as for `run` (loaded, but this measures plain decoding).
+    #[arg(long, value_name = "FILE")]
+    pub draft: Option<std::path::PathBuf>,
+    #[command(flatten)]
+    pub stream: StreamArgs,
 }
 
 /// `vkllm bench`: one warm-up pass, then `reps` passes of a fixed
@@ -476,7 +501,7 @@ pub struct BenchArgs {
 /// prints the best and median speeds.
 pub fn cmd_bench(store: &Store, a: BenchArgs) -> Result<()> {
     let ctx = (a.prompt + a.generate + 16).max(256);
-    let target = Target { model: &a.model, gpu: &a.gpu, split: a.split.clone(), placement: a.placement, ctx, batch: a.batch, profile: false };
+    let target = Target { model: &a.model, gpu: &a.gpu, split: a.split.clone(), placement: a.placement, ctx, batch: a.batch, profile: false, draft: a.draft.as_deref(), stream: a.stream.options()? };
     let (mut model, _) = load(store, &target, false)?;
     // Deterministic pseudo-random tokens from the normal vocabulary.
     let n_vocab = model.hp.n_vocab as u64;
@@ -497,6 +522,7 @@ pub fn cmd_bench(store: &Store, a: BenchArgs) -> Result<()> {
     };
     let mut pp = Vec::new();
     let mut tg = Vec::new();
+    let mut before = model.stream_stats();
     // One warm-up run, then measured runs.
     for rep in 0..=a.reps {
         model.truncate(0);
@@ -513,17 +539,22 @@ pub fn cmd_bench(store: &Store, a: BenchArgs) -> Result<()> {
         if rep > 0 {
             pp.push(pp_rate);
             tg.push(tg_rate);
+        } else {
+            before = model.stream_stats();
         }
     }
     let (pp_best, pp_med) = stats(&mut pp);
     let (tg_best, tg_med) = stats(&mut tg);
-    println!("prompt processing (pp{}): best {pp_best:8.1} tok/s   median {pp_med:8.1} tok/s", a.prompt);
-    println!("text generation   (tg{}): best {tg_best:8.1} tok/s   median {tg_med:8.1} tok/s", a.generate);
+    println!("prompt processing (pp{}): best {:>8} tok/s   median {:>8} tok/s", a.prompt, rate(pp_best), rate(pp_med));
+    println!("text generation   (tg{}): best {:>8} tok/s   median {:>8} tok/s", a.generate, rate(tg_best), rate(tg_med));
     if let Some(c) = model.placement() {
         println!(
             "planner predicted (pp{}/tg{}):       {:8.1} tok/s            {:8.1} tok/s",
             c.request.prompt, c.request.generate, c.prompt_rate, c.gen_rate
         );
+    }
+    if let (Some(before), Some(now)) = (&before, &model.stream_stats()) {
+        println!("{}", now.since(before));
     }
     Ok(())
 }
@@ -552,11 +583,16 @@ pub struct PlaceArgs {
 /// profile yet is measured first.
 pub fn cmd_place(store: &Store, a: PlaceArgs) -> Result<()> {
     let instance = engine::gpu::Instance::new(false)?;
-    let target = Target { model: &a.model, gpu: &a.gpu, split: None, placement: a.placement, ctx: a.ctx, batch: a.batch, profile: false };
+    let target = Target { model: &a.model, gpu: &a.gpu, split: None, placement: a.placement, ctx: a.ctx, batch: a.batch, profile: false, draft: None, stream: Default::default() };
     let (path, _, opts) = options(store, &instance, &target)?;
     let report = Model::place(&instance, &path, &opts)?;
     for line in report.lines() {
         println!("{line}");
     }
     Ok(())
+}
+
+/// A speed with one decimal, or three below 1 (experts read from disk).
+fn rate(tokens_per_second: f64) -> String {
+    if tokens_per_second < 1.0 { format!("{tokens_per_second:.3}") } else { format!("{tokens_per_second:.1}") }
 }

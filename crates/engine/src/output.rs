@@ -1,6 +1,6 @@
 //! Post-processing of generated text: splitting `<think>` reasoning from the
 //! answer, pulling tool calls out of the common formats models use,
-//! gpt-oss's "harmony" channels, Gemma 4's channels and tool calls, and
+//! gpt-oss's "harmony" channels, Gemma 4's and Ergo's control tokens, and
 //! MiniCPM5's XML tool calls.
 
 use crate::chat::{ToolCall, ToolCallFunction};
@@ -851,6 +851,88 @@ impl Inkling2 {
     }
 }
 
+/// Parses Amazon Ergo's output (generated with special tokens shown):
+/// `<ctrl1>…<ctrl2>` is reasoning, `<ctrl3>{"name":…,"arguments":{…}}<ctrl4>`
+/// a tool call, everything else the answer.
+pub struct Ergo {
+    buf: String,
+    state: ErgoState,
+    calls: Vec<ToolCall>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ErgoState {
+    Thought,
+    Content,
+    Call,
+}
+
+/// Start and end of the reasoning, start and end of a tool call.
+const ERGO_TAGS: [&str; 4] = ["<ctrl1>", "<ctrl2>", "<ctrl3>", "<ctrl4>"];
+
+impl Ergo {
+    /// `in_thinking`: the prompt already opened the reasoning.
+    pub fn new(in_thinking: bool) -> Self {
+        Ergo { buf: String::new(), state: if in_thinking { ErgoState::Thought } else { ErgoState::Content }, calls: Vec::new() }
+    }
+
+    /// Returns (thinking, content) ready to show.
+    pub fn push(&mut self, s: &str) -> (String, String) {
+        self.buf.push_str(s);
+        let (mut thinking, mut content) = (String::new(), String::new());
+        loop {
+            if self.state == ErgoState::Call {
+                // The end's spelling may also appear in the call's strings.
+                let from = json_end(&self.buf).unwrap_or(0);
+                let Some(i) = self.buf[from..].find(ERGO_TAGS[3]).filter(|_| from > 0 || !self.buf.trim_start().starts_with('{')) else { break };
+                let body = self.buf[..from + i].to_owned();
+                self.buf.drain(..from + i + ERGO_TAGS[3].len());
+                self.end_call(&body, &mut content);
+                self.state = ErgoState::Content;
+                continue;
+            }
+            let next = ERGO_TAGS.iter().filter_map(|t| self.buf.find(t).map(|i| (i, *t))).min();
+            let cut = match next {
+                Some((i, _)) => i,
+                None => self.buf.len() - ERGO_TAGS.iter().map(|t| partial_suffix(&self.buf, t)).max().unwrap_or(0),
+            };
+            if self.state == ErgoState::Thought { &mut thinking } else { &mut content }.push_str(&self.buf[..cut]);
+            let Some((i, tag)) = next else {
+                self.buf.drain(..cut);
+                break;
+            };
+            self.buf.drain(..i + tag.len());
+            self.state = match tag {
+                "<ctrl1>" => ErgoState::Thought,
+                "<ctrl3>" => ErgoState::Call,
+                _ => ErgoState::Content,
+            };
+        }
+        (thinking, content)
+    }
+
+    /// Reads a call's JSON; text that isn't one stays in the answer.
+    fn end_call(&mut self, body: &str, content: &mut String) {
+        let calls: Vec<ToolCall> = json_values(body).iter().filter_map(call_from).collect();
+        if calls.is_empty() {
+            content.push_str(body);
+        }
+        self.calls.extend(calls);
+    }
+
+    /// Flushes held-back text as (thinking, content) and returns the tool calls.
+    pub fn finish(&mut self) -> (String, String, Vec<ToolCall>) {
+        let (mut thinking, mut content) = (String::new(), String::new());
+        let rest = std::mem::take(&mut self.buf);
+        match self.state {
+            ErgoState::Call => self.end_call(&rest, &mut content),
+            ErgoState::Thought => thinking = rest,
+            ErgoState::Content => content = rest,
+        }
+        (thinking, content, std::mem::take(&mut self.calls))
+    }
+}
+
 /// The byte index of the end of the first complete JSON object or array in
 /// `s` (Ollama's `findJSONEnd`), if it is complete.
 fn json_end(s: &str) -> Option<usize> {
@@ -944,6 +1026,8 @@ pub enum OutputFormat {
     /// `<think>` blocks and [`MiniCpm5Tools`] calls, whose `<function`
     /// tag is a control token.
     MiniCpm5,
+    /// Amazon Ergo's control tokens (see [`Ergo`]).
+    Ergo,
 }
 
 impl OutputFormat {
@@ -954,6 +1038,7 @@ impl OutputFormat {
             (_, "gemma4") | ("gemma4", _) => OutputFormat::Gemma4,
             (_, "qwen4") | ("qwen4exp", _) => OutputFormat::Qwen4,
             (_, "inkling2") | ("inkling2" | "inkling2_loop", _) => OutputFormat::Inkling2,
+            ("ergo", _) => OutputFormat::Ergo,
             _ => OutputFormat::Plain,
         }
     }
@@ -962,6 +1047,13 @@ impl OutputFormat {
     /// for its GGUF template, else [`Self::for_model`].
     pub fn for_prompt(architecture: &str, parser: Option<&str>, format: &crate::prompt::PromptFormat) -> Self {
         if format.minicpm5 { OutputFormat::MiniCpm5 } else { Self::for_model(architecture, parser) }
+    }
+
+    /// Whether a prompt leaves the model inside its reasoning: it ends with
+    /// `<think>`, or with Ergo's `<ctrl1>`.
+    pub fn think_open(prompt: &str) -> bool {
+        let end = prompt.trim_end();
+        end.ends_with("<think>") || end.ends_with(ERGO_TAGS[0])
     }
 
     /// Whether the parser needs special tokens in the generated text.
@@ -974,6 +1066,7 @@ impl OutputFormat {
 pub struct OutputParser {
     harmony: Option<Harmony>,
     gemma4: Option<Gemma4>,
+    ergo: Option<Ergo>,
     inkling2: Option<Inkling2>,
     think: Option<ThinkSplitter>,
     tools: Option<ToolSplitter>,
@@ -994,20 +1087,23 @@ impl OutputParser {
     pub fn with_format(format: OutputFormat, think: bool, think_open: bool, tools: bool) -> Self {
         match format {
             OutputFormat::Harmony => {
-                return OutputParser { harmony: Some(Harmony::new()), gemma4: None, inkling2: None, think: None, tools: None, minicpm5: None };
+                return OutputParser { harmony: Some(Harmony::new()), gemma4: None, ergo: None, inkling2: None, think: None, tools: None, minicpm5: None };
             }
             OutputFormat::Gemma4 => {
-                return OutputParser { harmony: None, gemma4: Some(Gemma4::new()), inkling2: None, think: None, tools: None, minicpm5: None };
+                return OutputParser { harmony: None, gemma4: Some(Gemma4::new()), ergo: None, inkling2: None, think: None, tools: None, minicpm5: None };
             }
             OutputFormat::Inkling2 => {
-                return OutputParser { harmony: None, gemma4: None, inkling2: Some(Inkling2::new(think)), think: None, tools: None, minicpm5: None };
+                return OutputParser { harmony: None, gemma4: None, ergo: None, inkling2: Some(Inkling2::new(think)), think: None, tools: None, minicpm5: None };
+            }
+            OutputFormat::Ergo => {
+                return OutputParser { harmony: None, gemma4: None, ergo: Some(Ergo::new(think_open)), inkling2: None, think: None, tools: None, minicpm5: None };
             }
             OutputFormat::Plain | OutputFormat::Qwen4 | OutputFormat::MiniCpm5 => {}
         }
         let minicpm5 = format == OutputFormat::MiniCpm5;
         OutputParser {
             harmony: None,
-            gemma4: None,
+            gemma4: None, ergo: None,
             inkling2: None,
             think: think.then(|| ThinkSplitter::new(think_open)),
             tools: (tools && !minicpm5).then(ToolSplitter::new),
@@ -1035,6 +1131,9 @@ impl OutputParser {
         if let Some(p) = &mut self.inkling2 {
             return p.push(s);
         }
+        if let Some(p) = &mut self.ergo {
+            return p.push(s);
+        }
         let (thinking, content) = match &mut self.think {
             Some(t) => t.push(s),
             None => (String::new(), s.to_owned()),
@@ -1056,6 +1155,9 @@ impl OutputParser {
             return g.finish();
         }
         if let Some(p) = &mut self.inkling2 {
+            return p.finish();
+        }
+        if let Some(p) = &mut self.ergo {
             return p.finish();
         }
         let (thinking, mut content) = match &mut self.think {
@@ -1083,6 +1185,30 @@ impl OutputParser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ergo_reasoning_and_calls() {
+        let text = "Look it up.<ctrl2>Sure, <b>one</b> <ctrl moment.<ctrl3>{\"name\":\"find\",\"arguments\":{\"q\":\"a <ctrl4> b\"}}<ctrl4><ctrl3>{\"name\":\"now\",\"arguments\":{}}<ctrl4>";
+        for size in [1, 3, 200] {
+            let mut p = OutputParser::with_format(OutputFormat::Ergo, true, OutputFormat::think_open("Assistant<ctrl0><ctrl1>"), true);
+            let (mut th, mut co) = (String::new(), String::new());
+            for piece in text.as_bytes().chunks(size) {
+                let (a, b) = p.push(std::str::from_utf8(piece).unwrap());
+                th += &a;
+                co += &b;
+            }
+            let (a, b, calls) = p.finish();
+            assert_eq!((th + &a, co + &b), ("Look it up.".to_owned(), "Sure, <b>one</b> <ctrl moment.".to_owned()));
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0].function.arguments, serde_json::json!({"q": "a <ctrl4> b"}));
+            assert_eq!(calls[1].function.name, "now");
+        }
+        // Thinking off, and an answer cut off inside a call.
+        let mut p = OutputParser::with_format(OutputFormat::Ergo, false, false, true);
+        assert_eq!(p.push("Hi<ctrl3>{\"name\":\"no").1, "Hi");
+        let (_, rest, calls) = p.finish();
+        assert_eq!((rest.as_str(), calls.len()), ("{\"name\":\"no", 0));
+    }
 
     #[test]
     fn harmony_channels_and_calls() {

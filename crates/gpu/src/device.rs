@@ -10,6 +10,11 @@ use ash::{ext, vk};
 
 use crate::instance::{DeviceInfo, HeapInfo, Instance};
 
+/// How often to try creating a device that the driver says it can't initialize:
+/// NVIDIA's 580.178.04 Linux driver failed up to one time in twelve on Tesla
+/// P40s that worked on the next try (2026-12).
+const DEVICE_TRIES: usize = 4;
+
 pub(crate) struct DeviceShared {
     pub instance: Arc<Instance>,
     pub raw: ash::Device,
@@ -71,9 +76,16 @@ impl Device {
         if info.int8_dot.0 {
             create = create.push_next(&mut dot);
         }
-        // SAFETY: the physical device belongs to `instance`; pointers reference locals.
-        let raw = unsafe { instance.raw.create_device(info.physical, &create, None) }
-            .with_context(|| format!("vkCreateDevice failed for {}", info.name))?;
+        let mut tries = 1;
+        let raw = loop {
+            // SAFETY: the physical device belongs to `instance`; pointers reference locals.
+            match unsafe { instance.raw.create_device(info.physical, &create, None) } {
+                Ok(d) => break d,
+                Err(vk::Result::ERROR_INITIALIZATION_FAILED) if tries < DEVICE_TRIES => tries += 1,
+                Err(e) => return Err(e).with_context(|| format!("vkCreateDevice failed for {}", info.name)),
+            }
+            crate::trace::trace(|| format!("vkCreateDevice failed for {}, try {tries} of {DEVICE_TRIES}", info.name));
+        };
         let queue = unsafe { raw.get_device_queue(family, 0) };
 
         let cache_path = cache_dir().map(|d| d.join(format!("pipelines-{}.bin", info.uuid_string())));

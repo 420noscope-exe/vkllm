@@ -18,7 +18,7 @@ use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -27,7 +27,8 @@ use engine::gpu::{Device, DeviceInfo, Instance};
 use engine::placement::{DeviceProfile, Placement, probe};
 use iced::widget::{button, checkbox, column, container, image, pick_list, progress_bar, responsive, row, rule, scrollable, space, text, text_input};
 use iced::{Alignment, Element, Length, Subscription, Task, Theme, window};
-use registry::{Config, ModelName, Origin, Store};
+use registry::huggingface::{self, Variant};
+use registry::{Config, LinkFiles, ModelName, Origin, Progress, Store};
 use serde_json::{Value, json};
 
 /// Where vkllm's source code is (the workspace `repository` in `Cargo.toml`);
@@ -60,14 +61,76 @@ enum Event {
     Log(String),
     ServerExited(String),
     Health(Option<String>),
-    PullProgress(registry::Progress),
-    PullDone(Result<(), String>),
+    JobProgress(Progress),
+    JobDone(Result<(), String>),
+    /// What a Hugging Face repository offers ([`App::list_variants`]).
+    Variants(ModelName, Result<Vec<Variant>, String>),
     Chunk { content: String, thinking: String },
     ImageProgress(u64, u64),
     Image(Vec<u8>),
     ChatDone(Result<String, String>),
     /// The folder picker closed (with the chosen folder, if any).
     Picked(Option<PathBuf>),
+    /// The file picker of the "Add a GGUF file" form closed.
+    PickedFile(AddField, Option<PathBuf>),
+}
+
+/// The files of the "Add a GGUF file" form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AddField {
+    Model,
+    Projector,
+    Draft,
+}
+
+/// The "Add a GGUF file" form, as typed.
+#[derive(Debug, Clone, Default)]
+struct AddForm {
+    model: String,
+    projector: String,
+    draft: String,
+    name: String,
+    /// The name was typed, so picking a file doesn't suggest another.
+    named: bool,
+}
+
+impl AddForm {
+    fn path(&mut self, f: AddField) -> &mut String {
+        match f {
+            AddField::Model => &mut self.model,
+            AddField::Projector => &mut self.projector,
+            AddField::Draft => &mut self.draft,
+        }
+    }
+
+    /// Sets a file, and with the model's a name for it.
+    fn set(&mut self, f: AddField, path: String) {
+        *self.path(f) = path;
+        if f == AddField::Model && !self.named {
+            self.name = file_path(&self.model).map(|p| registry::suggest_name(&p)).unwrap_or_default();
+        }
+    }
+}
+
+/// A download, or a file being added: one at a time, in the background.
+struct Job {
+    /// The model's name.
+    name: String,
+    progress: Progress,
+    cancel: Arc<AtomicBool>,
+    /// The form it came from, to go back to if a file can't be added.
+    form: Option<AddForm>,
+}
+
+/// A repository's model in the list to choose from.
+#[derive(Debug, Clone, PartialEq)]
+struct Choice(Variant);
+
+impl std::fmt::Display for Choice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mark = if engine::runs_quantization(&self.0.tag) { "" } else { ", not supported yet" };
+        write!(f, "{}  ({}{mark})", self.0.tag, human(self.0.size))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -87,6 +150,16 @@ enum Message {
     RefreshModels,
     PullName(String),
     Pull,
+    /// Stop the download, or the reading of a file that is added.
+    CancelJob,
+    ListVariants,
+    Variant(Choice),
+    OpenAdd,
+    CloseAdd,
+    AddFile(AddField, String),
+    BrowseFile(AddField),
+    AddName(String),
+    Add,
     Delete(String),
     ConfirmDelete(String),
     FolderInput(String),
@@ -178,12 +251,18 @@ struct App {
     /// can be changed here; `$VKLLM_MODELS` wins over both).
     folder_origin: Origin,
     folder_input: String,
-    /// The folder picker is open.
+    /// The folder or file picker is open.
     picking: bool,
     /// Directories the running server was started with.
     server_dirs: Option<Vec<PathBuf>>,
     pull_name: String,
-    pull: Option<registry::Progress>,
+    job: Option<Job>,
+    /// A Hugging Face repository is being asked what it has.
+    listing: bool,
+    /// What the repository in `pull_name` has, once asked for.
+    variants: Option<(ModelName, Vec<Choice>)>,
+    /// The "Add a GGUF file" form, while it is open.
+    adding: Option<AddForm>,
     /// Model whose Delete button was pressed once (press again to delete).
     confirm_delete: Option<String>,
     chat_model: Option<String>,
@@ -229,7 +308,10 @@ impl App {
             picking: false,
             server_dirs: None,
             pull_name: String::new(),
-            pull: None,
+            job: None,
+            listing: false,
+            variants: None,
+            adding: None,
             confirm_delete: None,
             chat_model: None,
             input: String::new(),
@@ -334,8 +416,37 @@ impl App {
             Message::StartServer => self.start_server(),
             Message::StopServer => self.stop_server(),
             Message::RefreshModels => self.refresh_models(),
-            Message::PullName(s) => self.pull_name = s,
+            Message::PullName(s) => self.set_pull_name(s),
             Message::Pull => self.start_pull(),
+            Message::CancelJob => {
+                if let Some(j) = &self.job {
+                    j.cancel.store(true, Ordering::Relaxed);
+                }
+            }
+            Message::ListVariants => self.list_variants(),
+            Message::Variant(c) => {
+                if let Some((repo, _)) = &self.variants {
+                    self.pull_name = ModelName { tag: c.0.tag, ..repo.clone() }.display();
+                }
+            }
+            Message::OpenAdd => {
+                self.adding = Some(AddForm::default());
+                self.browse_file(AddField::Model);
+            }
+            Message::CloseAdd => self.adding = None,
+            Message::AddFile(f, path) => {
+                if let Some(form) = &mut self.adding {
+                    form.set(f, path);
+                }
+            }
+            Message::BrowseFile(f) => self.browse_file(f),
+            Message::AddName(s) => {
+                if let Some(form) = &mut self.adding {
+                    form.named = !s.trim().is_empty();
+                    form.name = s;
+                }
+            }
+            Message::Add => self.start_add(),
             Message::Delete(name) => self.confirm_delete = Some(name),
             Message::FolderInput(s) => self.folder_input = s,
             Message::AddFolder => {
@@ -450,14 +561,36 @@ impl App {
                     }
                 }
                 Event::Health(v) => self.server_up = v,
-                Event::PullProgress(p) => self.pull = Some(p),
-                Event::PullDone(r) => {
-                    match r {
-                        Ok(()) => self.say("Pull finished"),
-                        Err(e) => self.fail(format!("Pull failed: {e}")),
+                Event::PickedFile(f, p) => {
+                    self.picking = false;
+                    if let (Some(form), Some(p)) = (&mut self.adding, p) {
+                        form.set(f, p.display().to_string());
                     }
-                    self.pull = None;
+                }
+                Event::JobProgress(p) => {
+                    if let Some(j) = &mut self.job {
+                        j.progress = p;
+                    }
+                }
+                Event::JobDone(r) => {
+                    if let Some(j) = self.job.take() {
+                        self.job_done(j, r);
+                    }
                     self.refresh_models();
+                }
+                Event::Variants(repo, r) => {
+                    self.listing = false;
+                    match r {
+                        // Unless another name was typed meanwhile.
+                        Ok(v) if self.pull_repo().is_some_and(|n| same_repo(&n, &repo)) => {
+                            if v.is_empty() {
+                                self.fail(format!("{}/{} holds no GGUF files, the only format vkllm runs. Look for a version of the model with GGUF in its name.", repo.namespace, repo.model));
+                            }
+                            self.variants = Some((repo, v.into_iter().map(Choice).collect()));
+                        }
+                        Ok(_) => {}
+                        Err(e) => self.fail(e),
+                    }
                 }
                 Event::Chunk { content, thinking } => {
                     if let Some(t) = self.turns.last_mut() {
@@ -813,35 +946,129 @@ impl App {
         }
     }
 
+    fn set_pull_name(&mut self, name: String) {
+        self.pull_name = name;
+        let repo = self.pull_repo();
+        if !self.variants.as_ref().is_some_and(|(v, _)| repo.is_some_and(|r| same_repo(&r, v))) {
+            self.variants = None;
+        }
+    }
+
+    /// The Hugging Face repository in the name field, if there is one.
+    fn pull_repo(&self) -> Option<ModelName> {
+        ModelName::parse(&self.pull_name).ok().filter(ModelName::is_hugging_face)
+    }
+
+    /// Asks Hugging Face what the repository in the name field has.
+    fn list_variants(&mut self) {
+        let Some(repo) = self.pull_repo().filter(|_| !self.listing) else { return };
+        self.listing = true;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let r = huggingface::variants(&repo).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Event::Variants(repo, r));
+        });
+    }
+
     fn start_pull(&mut self) {
         let name = self.pull_name.trim().to_owned();
-        if name.is_empty() || self.pull.is_some() {
+        if name.is_empty() {
             return;
         }
-        let Some(store) = self.store.clone() else { return };
-        let parsed = match ModelName::parse(&name) {
+        match ModelName::parse(&name) {
+            Ok(n) => self.start_job(n.clone(), None, move |store, cb, cancel| registry::pull(store, &n, &engine::check, cb, cancel)),
+            Err(e) => self.fail(format!("{e:#}")),
+        }
+    }
+
+    /// Adds the form's files to the model list, as `vkllm link` does.
+    fn start_add(&mut self) {
+        let Some(form) = self.adding.clone() else { return };
+        let Some(model) = file_path(&form.model) else {
+            self.fail("Choose the model's GGUF file first.");
+            return;
+        };
+        let name = match ModelName::parse(&form.name) {
             Ok(n) => n,
             Err(e) => {
-                self.fail(format!("{e:#}"));
+                self.fail(format!("The model needs a name, such as my-model or my-model:q4 ({e:#})."));
                 return;
             }
         };
-        self.pull = Some(registry::Progress { status: format!("pulling {name}"), ..Default::default() });
+        let files = LinkFiles { model, projector: file_path(&form.projector), draft: file_path(&form.draft), digest: None };
+        self.start_job(name.clone(), Some(form), move |store, cb, cancel| registry::link(store, &name, &files, &engine::check, cb, cancel));
+    }
+
+    /// Runs `work` on a background thread, unless something else is under way.
+    fn start_job(
+        &mut self,
+        name: ModelName,
+        form: Option<AddForm>,
+        work: impl FnOnce(&Store, &mut dyn FnMut(&Progress), &AtomicBool) -> anyhow::Result<()> + Send + 'static,
+    ) {
+        let Some(store) = self.store.clone().filter(|_| self.job.is_none()) else { return };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress = Progress { status: if form.is_some() { "reading the file".into() } else { "pulling manifest".into() }, ..Default::default() };
+        self.adding = None;
+        self.error = None;
+        self.job = Some(Job { name: name.display(), progress, cancel: cancel.clone(), form });
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let mut last = Instant::now() - Duration::from_secs(1);
-            let r = registry::pull(
+            let r = work(
                 &store,
-                &parsed,
                 &mut |p| {
                     if last.elapsed() > Duration::from_millis(100) || p.completed == p.total {
                         last = Instant::now();
-                        let _ = tx.send(Event::PullProgress(p.clone()));
+                        let _ = tx.send(Event::JobProgress(p.clone()));
                     }
                 },
-                &AtomicBool::new(false),
+                &cancel,
             );
-            let _ = tx.send(Event::PullDone(r.map_err(|e| format!("{e:#}"))));
+            let _ = tx.send(Event::JobDone(r.map_err(|e| format!("{e:#}"))));
+        });
+    }
+
+    /// Reports how a download or an added file ended.
+    fn job_done(&mut self, j: Job, r: Result<(), String>) {
+        let cancelled = j.cancel.load(Ordering::Relaxed);
+        match (r, j.form) {
+            (Ok(()), None) => self.say(format!("Downloaded {}", j.name)),
+            (Ok(()), Some(_)) => self.say(format!("Added {}. It is in the model list, for the Chat tab and the server.", j.name)),
+            (Err(_), None) if cancelled => self.say(format!("Stopped downloading {}. Pull it again to go on from there.", j.name)),
+            (Err(e), None) => self.fail(format!("Could not download {}: {e}", j.name)),
+            (Err(e), form) => {
+                self.adding = form;
+                if cancelled {
+                    self.say(format!("Stopped: {} was not added", j.name));
+                } else {
+                    self.fail(format!("Could not add {}: {e}", j.name));
+                }
+            }
+        }
+    }
+
+    /// Opens the system file picker for one of the form's files on a
+    /// background thread.
+    fn browse_file(&mut self, field: AddField) {
+        if self.picking {
+            return;
+        }
+        self.picking = true;
+        // Files that belong together are usually beside each other.
+        let start = self.adding.as_ref().and_then(|f| file_path(&f.model)?.parent().map(Path::to_owned)).filter(|p| p.is_dir());
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let title = match field {
+                AddField::Model => "Choose a model (for one in several files, the first)",
+                AddField::Projector => "Choose the model's vision projector",
+                AddField::Draft => "Choose a draft model",
+            };
+            let mut dialog = rfd::FileDialog::new().set_title(title).add_filter("GGUF models", &["gguf"]).add_filter("All files", &["*"]);
+            if let Some(s) = start {
+                dialog = dialog.set_directory(s);
+            }
+            let _ = tx.send(Event::PickedFile(field, dialog.pick_file()));
         });
     }
 
@@ -1079,6 +1306,9 @@ impl App {
     }
 
     fn view_models(&self, margin: f32) -> Element<'_, Message> {
+        if let Some(form) = &self.adding {
+            return self.view_add(form, margin);
+        }
         let mut list = column![
             row![
                 heading("Name").width(Length::Fill),
@@ -1110,28 +1340,122 @@ impl App {
                 .align_y(Alignment::Center),
             );
         }
-        let pulling = self.pull.is_some();
-        let mut pull = column![
-            text("Pull a model"),
+        let refresh = button(text("Refresh").size(style::LABEL)).style(style::secondary).on_press(Message::RefreshModels);
+        let content = column![self.view_folders(), scrollable(list).height(Length::Fill), self.view_get()].spacing(18);
+        column![header(row![title("Models"), refresh]), rule::horizontal(1), centered(content, margin)].into()
+    }
+
+    /// Getting a model: by download, or from a file that is there already.
+    fn view_get(&self) -> Element<'_, Message> {
+        let idle = self.job.is_none();
+        let mut get = column![
+            text("Get a model"),
             row![
-                text_input("qwen3:8b or x/flux2-klein:4b", &self.pull_name)
+                text_input("Ollama model (qwen3:8b) or Hugging Face link (hf.co/owner/repo)", &self.pull_name)
                     .on_input(Message::PullName)
                     .on_submit(Message::Pull)
                     .padding(10)
                     .width(Length::Fill),
-                button(text("Pull")).style(style::primary).padding([10, 20]).on_press_maybe((!pulling).then_some(Message::Pull)),
+                button(text("Pull")).style(style::primary).padding([10, 20]).on_press_maybe(idle.then_some(Message::Pull)),
+                button(text("Add GGUF file…")).style(style::secondary).padding([10, 14]).on_press_maybe(idle.then_some(Message::OpenAdd)),
             ]
             .spacing(8)
         ]
         .spacing(6);
-        if let Some(p) = &self.pull {
+        if let Some(j) = &self.job {
+            let p = &j.progress;
             let frac = if p.total > 0 { p.completed as f32 / p.total as f32 } else { 0.0 };
-            pull = pull.push(note(format!("{}  {} / {}", sentence(&p.status), human(p.completed), human(p.total))));
-            pull = pull.push(progress_bar(0.0..=1.0, frac).girth(style::PROGRESS_GIRTH));
+            let stopping = j.cancel.load(Ordering::Relaxed);
+            let what = match p.total {
+                _ if stopping => "Stopping…".to_owned(),
+                0 => sentence(&p.status),
+                _ => format!("{}  {} / {}", sentence(&p.status), human(p.completed), human(p.total)),
+            };
+            get = get
+                .push(
+                    row![note(&j.name).width(Length::Fill), note(what), row_button("Cancel").style(style::secondary).on_press_maybe((!stopping).then_some(Message::CancelJob))]
+                        .spacing(10)
+                        .align_y(Alignment::Center),
+                )
+                .push(progress_bar(0.0..=1.0, frac).girth(style::PROGRESS_GIRTH));
+        } else if self.pull_repo().is_some() {
+            let choose: Element<'_, Message> = match &self.variants {
+                Some((_, choices)) => {
+                    let tag = ModelName::parse(&self.pull_name).map_or(String::new(), |n| n.tag);
+                    let chosen = choices.iter().find(|c| c.0.tag.eq_ignore_ascii_case(&tag)).cloned();
+                    row![
+                        pick_list(choices.as_slice(), chosen, Message::Variant).placeholder("Choose a quantization").text_size(style::LIST_ITEM).width(Length::Shrink),
+                        note(format!("{} to choose from. Without a choice, Pull takes Q4_K_M, or another if there is none.", choices.len())),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center)
+                    .into()
+                }
+                None => row![
+                    row_button(if self.listing { "Asking Hugging Face…" } else { "Show quantizations" })
+                        .style(style::secondary)
+                        .on_press_maybe((!self.listing).then_some(Message::ListVariants)),
+                    note("Pull takes Q4_K_M, or another if there is none. To choose, end the name in one, such as :Q8_0."),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .into(),
+            };
+            get = get.push(choose);
+        } else {
+            get = get.push(note("Pull downloads from Ollama's library or Hugging Face. Add GGUF file takes a model that is already on this computer."));
         }
-        let refresh = button(text("Refresh").size(style::LABEL)).style(style::secondary).on_press(Message::RefreshModels);
-        let content = column![self.view_folders(), scrollable(list).height(Length::Fill), pull].spacing(18);
-        column![header(row![title("Models"), refresh]), rule::horizontal(1), centered(content, margin)].into()
+        get.into()
+    }
+
+    /// The form that adds a GGUF file to the model list.
+    fn view_add<'a>(&'a self, form: &'a AddForm, margin: f32) -> Element<'a, Message> {
+        let file = |label: &'static str, hint: &'static str, value: &'a str, f: AddField, help: &'static str| {
+            column![
+                text(label),
+                row![
+                    text_input(hint, value).on_input(move |s| Message::AddFile(f, s)).on_submit(Message::Add).padding(10).width(Length::Fill),
+                    button(text("Browse…")).style(style::secondary).padding([10, 14]).on_press_maybe((!self.picking).then_some(Message::BrowseFile(f))),
+                ]
+                .spacing(8),
+                note(help),
+            ]
+            .spacing(6)
+        };
+        let hint = if cfg!(windows) { "D:\\Downloads\\model-Q4_K_M.gguf" } else { "/home/me/Downloads/model-Q4_K_M.gguf" };
+        let taken = ModelName::parse(&form.name).is_ok_and(|n| self.models.iter().any(|m| m.name == n.display()));
+        let name = column![text("Name"), text_input("my-model:q4_k_m", &form.name).on_input(Message::AddName).on_submit(Message::Add).padding(10)]
+            .push(if taken {
+                note("A model in the list has this name. Adding the file replaces it.").style(text::warning)
+            } else {
+                note("What the model list, the Chat tab and other programs call it.")
+            })
+            .spacing(6);
+        let root = self.folders.first();
+        let actions = column![
+            row![
+                button(text("Add")).style(style::primary).padding([10, 20]).on_press(Message::Add),
+                button(text("Cancel")).style(style::secondary).padding([10, 14]).on_press(Message::CloseAdd),
+            ]
+            .spacing(8),
+            note("The files stay where they are: the model folder gets a link to them, and deleting the model removes only that link. Each file is read once first, which takes minutes for a large one."),
+        ]
+        .push(root.filter(|r| !r.writable).map(|r| {
+            note(format!("{} is read-only here, so nothing can be added to it. Press Use for downloads on a writable model folder first.", r.path.display())).style(text::warning)
+        }))
+        .push(elsewhere(&self.host).then(|| {
+            note(format!("This adds the model on this computer. If the server at {} runs on another one, use `vkllm link` there.", self.host.trim())).style(text::warning)
+        }))
+        .spacing(6);
+        let content = column![
+            file("GGUF file", hint, &form.model, AddField::Model, "For a model split into several files, the first of them (…-00001-of-…), with the others in the same folder."),
+            name,
+            file("Vision projector (optional)", "mmproj-F16.gguf", &form.projector, AddField::Projector, "The mmproj file that lets a vision model see images."),
+            file("Draft model (optional)", "", &form.draft, AddField::Draft, "A small model made for this one, which can speed it up."),
+            actions,
+        ]
+        .spacing(18);
+        column![header(row![title("Add a GGUF file")]), rule::horizontal(1), scrollable(centered(content, margin)).height(Length::Fill)].into()
     }
 
     /// The model folders: where models are read from and downloaded to.
@@ -1400,6 +1724,27 @@ fn server_addr(host: &str) -> String {
     h.replace("0.0.0.0", "127.0.0.1")
 }
 
+/// Whether a server at `host` may run on another computer.
+fn elsewhere(host: &str) -> bool {
+    let addr = server_addr(host);
+    let name = addr.rsplit_once(':').map_or(addr.as_str(), |a| a.0).trim_matches(['[', ']']);
+    !(name == "localhost" || name == "::1" || name.starts_with("127."))
+}
+
+/// A typed or pasted file path (Windows' "Copy as path" puts it in quotes).
+fn file_path(s: &str) -> Option<PathBuf> {
+    let s = s.trim().trim_matches(|c| c == '"' || c == '\'');
+    (!s.is_empty()).then(|| match s.strip_prefix("~/").zip(std::env::home_dir()) {
+        Some((rest, home)) => home.join(rest),
+        None => s.into(),
+    })
+}
+
+/// Whether two names are of the same repository, whatever their tags.
+fn same_repo(a: &ModelName, b: &ModelName) -> bool {
+    (&a.host, &a.namespace, &a.model) == (&b.host, &b.namespace, &b.model)
+}
+
 fn agent(timeout: Duration) -> ureq::Agent {
     ureq::Agent::config_builder().timeout_global(Some(timeout)).http_status_as_error(false).build().into()
 }
@@ -1458,7 +1803,10 @@ fn stream_request(url: &str, body: &Value, tx: &Sender<Event>) -> Result<String,
             let secs = |k: &str| v[k].as_f64().unwrap_or(0.0) / 1e9;
             let n = v["eval_count"].as_f64().unwrap_or(0.0);
             summary = if n > 0.0 && secs("eval_duration") > 0.0 {
-                format!("{n:.0} tokens at {:.1} tok/s", n / secs("eval_duration"))
+                let rate = n / secs("eval_duration");
+                // Experts read from disk make for well under one.
+                let digits = if rate < 1.0 { 3 } else { 1 };
+                format!("{n:.0} tokens at {rate:.digits$} tok/s")
             } else {
                 format!("Done in {:.1} s", secs("total_duration"))
             };
@@ -1491,6 +1839,63 @@ mod tests {
 
     fn shown(app: &App) -> Vec<PathBuf> {
         app.folders.iter().filter(|f| !f.ollama).map(|f| f.path.clone()).collect()
+    }
+
+    /// The "Add a GGUF file" form links a file into the store, and comes back
+    /// with what was typed when it can't. (Part of the test below, for the
+    /// store it sets up.)
+    fn add_a_file(app: &mut App, dir: &Path) {
+        // A GGUF file with an architecture and no tensors.
+        let gguf = |arch: &str| {
+            let mut b = [b"GGUF".as_slice(), &3u32.to_le_bytes(), &0u64.to_le_bytes(), &1u64.to_le_bytes()].concat();
+            for (s, ty) in [("general.architecture", Some(8u32)), (arch, None)] {
+                b.extend((s.len() as u64).to_le_bytes());
+                b.extend(s.as_bytes());
+                b.extend(ty.iter().flat_map(|t| t.to_le_bytes()));
+            }
+            b.resize(b.len().div_ceil(32) * 32, 0);
+            b
+        };
+        let add = |app: &mut App, file: &Path| {
+            app.adding = Some(AddForm::default());
+            let _ = app.update(Message::AddFile(AddField::Model, format!("\"{}\"", file.display())));
+            let _ = app.update(Message::Add);
+            for _ in 0..500 {
+                app.drain();
+                if app.job.is_none() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("still adding {}", file.display());
+        };
+        let (good, bad) = (dir.join("Tiny-Q4_0.gguf"), dir.join("Other-Q4_0.gguf"));
+        std::fs::write(&good, gguf("llama")).unwrap();
+        std::fs::write(&bad, gguf("no-such-arch")).unwrap();
+        add(app, &bad);
+        assert!(app.error.as_ref().unwrap().contains("no-such-arch"), "{:?}", app.error);
+        assert_eq!(app.adding.as_ref().unwrap().name, "other:q4_0");
+        add(app, &good);
+        assert!(app.error.is_none() && app.adding.is_none(), "{:?}", app.error);
+        assert!(app.models.iter().any(|m| m.name == "tiny:q4_0" && m.kind == "llama" && m.deletable));
+        let _ = app.update(Message::ConfirmDelete("tiny:q4_0".into()));
+        assert!(app.models.is_empty() && good.exists());
+    }
+
+    #[test]
+    fn form_and_names() {
+        let mut f = AddForm::default();
+        f.set(AddField::Model, "/x/Some-Model-Q8_0.gguf".into());
+        assert_eq!(f.name, "some-model:q8_0");
+        // A name that was typed stays.
+        (f.name, f.named) = ("mine".into(), true);
+        f.set(AddField::Model, "/x/Other.gguf".into());
+        assert_eq!((f.name.as_str(), f.model.as_str()), ("mine", "/x/Other.gguf"));
+        assert_eq!(file_path(" \"/a b/c.gguf\" "), Some("/a b/c.gguf".into()));
+        assert_eq!(file_path("  "), None);
+        for (host, other) in [("", false), ("0.0.0.0:11434", false), ("127.0.0.1", false), ("localhost:1", false), ("192.168.1.5:11434", true), ("server", true)] {
+            assert_eq!(elsewhere(host), other, "{host}");
+        }
     }
 
     /// The Models tab's folder actions write the config file's `models` list
@@ -1547,6 +1952,8 @@ mod tests {
         app.set_folders(Vec::new(), "reset".into());
         assert!(saved().is_empty());
         assert_eq!(shown(&app), vec![default]);
+
+        add_a_file(&mut app, &dir);
 
         // $VKLLM_MODELS wins and locks the list.
         unsafe { std::env::set_var("VKLLM_MODELS", &a) };

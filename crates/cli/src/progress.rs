@@ -24,7 +24,8 @@ pub fn ago(t: SystemTime) -> String {
     }
 }
 
-/// Renders `registry::Progress` updates like `ollama pull` does.
+/// Renders `registry::Progress` updates (downloads, and files read by `link`)
+/// like `ollama pull` does.
 #[derive(Default)]
 pub struct PullProgress {
     current: Option<String>,
@@ -34,7 +35,7 @@ pub struct PullProgress {
 impl PullProgress {
     pub fn update(&mut self, p: &registry::Progress) {
         let mut err = std::io::stderr().lock();
-        if p.digest.is_none() {
+        if p.digest.is_none() && p.total == 0 {
             if self.current.take().is_some() {
                 let _ = writeln!(err);
             }

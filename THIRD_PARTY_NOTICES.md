@@ -64,6 +64,16 @@ https://github.com/ggml-org/llama.cpp
   `common/parsers/minicpm5.cpp`, `common/chat.cpp` and
   `common/json-schema.cpp`; the Python-style `tojson` filter in
   `crates/engine/src/chat.rs`, written to match `common/jinja/value.cpp`.
+- Amazon Ergo's `ergo` graph in `crates/engine/src/model/ergo.rs` and the
+  shaders `rms_resid.wgsl` and `rms_expert.wgsl`, from
+  `src/models/ergo.cpp`; its DSpark draft model in
+  `crates/engine/src/model/spark.rs`, from `src/models/dflash.cpp` and
+  `dspark.cpp`.
+- The IQ2_XXS codebook (`iq2xxs_grid`, from `ggml/src/ggml-common.h`) in
+  `crates/gguf/src/iq2.rs` and `crates/engine/shaders/iq2_xxs_grid.wgsl`,
+  and the block layout read by `crates/engine/shaders/quant/iq2_xxs.wgsl`.
+- The naming of split GGUF files and their metadata keys, read by
+  `crates/gguf/src/reader.rs` and `lib.rs`.
 - Gemma 4 E2B and E4B's audio input in `crates/engine/src/gemma_audio.rs`
   and the shaders `audio_attn.wgsl` and `glu_dwconv.wgsl`: decoding as
   `tools/mtmd/mtmd-helper.cpp` does, the log-mel features of

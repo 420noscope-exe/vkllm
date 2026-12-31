@@ -812,23 +812,25 @@ impl Shard {
         let rp = RouteParams { n_tok: n as u32, n_expert: hp.n_expert as u32, k: kx as u32, mode: 0, norm: 1 };
         rec.dispatch(&k.moe_route, &[ma.router.whole(), ma.ids.whole(), ma.wts.whole()], rp.bytes(), [(n as u32).div_ceil(64), 1, 1])?;
         let sz = (n, kx, hp.n_expert);
-        match (&m.gate_up, &m.gate, &m.up) {
-            (Some(gu), _, _) => {
-                Self::sort_experts(rec, k, q8, ma, &[gu, &m.down], n, hp.n_expert, kx)?;
-                Self::experts(rec, k, dummy, q8, sg, ma, gu, None, &act.cur, &ma.up, sz, kx as u32, false)?;
-                let p = SplitGluParams { n_tok: pairs as u32, half: ff as u32, in_stride: 2 * ff as u32, in_off: 0, out_stride: ff as u32, out_off: 0 };
-                rec.dispatch(&k4.swiglu, &[ma.up.whole(), ma.gate.whole()], p.bytes(), groups_1d((pairs * ff) as u64, 256))?;
+        let ws: Vec<&Tensor> = m.gate_up.iter().chain(&m.gate).chain(&m.up).chain([&m.down]).collect();
+        Self::with_experts(rec, k, q8, ma, &ws, sz, |rec| {
+            match (&m.gate_up, &m.gate, &m.up) {
+                (Some(gu), _, _) => {
+                    Self::experts(rec, k, dummy, q8, sg, ma, gu, None, &act.cur, &ma.up, sz, kx as u32, false)?;
+                    let p = SplitGluParams { n_tok: pairs as u32, half: ff as u32, in_stride: 2 * ff as u32, in_off: 0, out_stride: ff as u32, out_off: 0 };
+                    rec.dispatch(&k4.swiglu, &[ma.up.whole(), ma.gate.whole()], p.bytes(), groups_1d((pairs * ff) as u64, 256))?;
+                }
+                (None, Some(gate), Some(up)) => {
+                    let quantized = Self::experts(rec, k, dummy, q8, sg, ma, gate, None, &act.cur, &ma.gate, sz, kx as u32, false)?;
+                    Self::experts(rec, k, dummy, q8, sg, ma, up, None, &act.cur, &ma.up, sz, kx as u32, quantized && up.k == gate.k)?;
+                    let gp = GluParams { n: (pairs * ff) as u32, mode: 0, alpha: 0.0, limit: 0.0 };
+                    rec.dispatch(&k.glu, &[ma.gate.whole(), ma.up.whole()], gp.bytes(), groups_1d((pairs * ff) as u64, 256))?;
+                }
+                _ => bail!("expert gate/up tensors missing"),
             }
-            (None, Some(gate), Some(up)) => {
-                Self::sort_experts(rec, k, q8, ma, &[gate, up, &m.down], n, hp.n_expert, kx)?;
-                let quantized = Self::experts(rec, k, dummy, q8, sg, ma, gate, None, &act.cur, &ma.gate, sz, kx as u32, false)?;
-                Self::experts(rec, k, dummy, q8, sg, ma, up, None, &act.cur, &ma.up, sz, kx as u32, quantized && up.k == gate.k)?;
-                let gp = GluParams { n: (pairs * ff) as u32, mode: 0, alpha: 0.0, limit: 0.0 };
-                rec.dispatch(&k.glu, &[ma.gate.whole(), ma.up.whole()], gp.bytes(), groups_1d((pairs * ff) as u64, 256))?;
-            }
-            _ => bail!("expert gate/up tensors missing"),
-        }
-        Self::experts(rec, k, dummy, q8, sg, ma, &m.down, None, &ma.gate, &ma.down, sz, 1, false)?;
+            Self::experts(rec, k, dummy, q8, sg, ma, &m.down, None, &ma.gate, &ma.down, sz, 1, false)?;
+            Ok(())
+        })?;
         rec.fill(s.blk.slice(0, (n * e) as u64 * 4), 0)?;
         let cp = CombineParams { n_tok: n as u32, n: e as u32, k: kx as u32 };
         rec.dispatch(&k.moe_combine, &[s.blk.whole(), ma.down.whole(), ma.wts.whole()], cp.bytes(), groups_1d((n * e) as u64, 256))?;

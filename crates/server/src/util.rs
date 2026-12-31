@@ -116,18 +116,6 @@ pub fn parse_duration(s: &str) -> Option<KeepAlive> {
     Some(KeepAlive::For(Duration::from_secs_f64(total)))
 }
 
-/// "494.03M", "7.6B": Ollama's parameter_size.
-pub fn param_size(n: u64) -> String {
-    let n = n as f64;
-    if n >= 1e9 {
-        format!("{:.1}B", n / 1e9)
-    } else if n >= 1e6 {
-        format!("{:.2}M", n / 1e6)
-    } else {
-        format!("{:.0}K", n / 1e3)
-    }
-}
-
 /// Random-looking id suffix for OpenAI responses.
 pub fn short_id() -> String {
     let t = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;

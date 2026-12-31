@@ -880,6 +880,7 @@ dependencies = [
  "gpu",
  "half",
  "image",
+ "libc",
  "memmap2",
  "minijinja",
  "minijinja-contrib",
@@ -2732,6 +2733,8 @@ name = "registry"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "gguf",
+ "libc",
  "serde",
  "serde_json",
  "sha2",

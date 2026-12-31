@@ -10,8 +10,8 @@ use sha2::{Digest, Sha256};
 
 use crate::name::ModelName;
 use crate::{
-    ImageConfig, MEDIA_LICENSE, MEDIA_MODEL, MEDIA_PARAMS, MEDIA_SYSTEM, MEDIA_TEMPLATE, MEDIA_TENSOR, Manifest,
-    digest_file_name,
+    ImageConfig, Layer, MEDIA_CONFIG, MEDIA_LICENSE, MEDIA_MODEL, MEDIA_MODEL_PART, MEDIA_PARAMS, MEDIA_SYSTEM, MEDIA_TEMPLATE,
+    MEDIA_TENSOR, Manifest, digest_file_name,
 };
 
 /// The model store. `root` is where we write; `extra_roots` are other stores
@@ -41,7 +41,7 @@ pub struct LocalModel {
     pub root: PathBuf,
 }
 
-fn home() -> Option<PathBuf> {
+pub(crate) fn home() -> Option<PathBuf> {
     std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from)
 }
 
@@ -186,6 +186,43 @@ pub fn count_models(dir: &Path) -> usize {
     one.list().map(|l| l.len()).unwrap_or(0)
 }
 
+/// Bytes free for new files on the drive that holds `dir`, or where it would
+/// be created. `None` if the system doesn't say.
+pub fn free_space(dir: &Path) -> Option<u64> {
+    let dir = std::path::absolute(dir).ok()?;
+    let there = dir.ancestors().find(|p| p.is_dir())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(there.as_os_str().as_bytes()).ok()?;
+        // SAFETY: all-zero bytes are a valid value of this plain C struct.
+        let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `path` ends in a NUL, and `s` is a struct for the call to fill.
+        let ok = unsafe { libc::statvfs(path.as_ptr(), &mut s) } == 0;
+        // The types differ between systems.
+        #[allow(clippy::unnecessary_cast)]
+        ok.then(|| s.f_bavail as u64 * s.f_frsize as u64)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetDiskFreeSpaceExW(dir: *const u16, available: *mut u64, total: *mut u64, free: *mut u64) -> i32;
+        }
+        let path: Vec<u16> = there.as_os_str().encode_wide().chain([0]).collect();
+        let mut available = 0;
+        // SAFETY: `path` ends in a NUL, `available` is written, and the other two may be null.
+        let ok = unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut available, std::ptr::null_mut(), std::ptr::null_mut()) } != 0;
+        ok.then_some(available)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = there;
+        None
+    }
+}
+
 /// Number of `.gguf` files directly in `dir` when it is not an Ollama-layout
 /// store (no `manifests` folder), else 0. Such loose files don't show up in
 /// model lists, but `vkllm run <file.gguf>` runs them by path.
@@ -317,6 +354,39 @@ impl Store {
             bail!("digest mismatch: expected {digest}, got {got}");
         }
         fs::rename(&tmp, &dest)?;
+        Ok(dest)
+    }
+
+    /// Stores a model's description and returns the layer that names it.
+    pub fn write_config(&self, config: &ImageConfig) -> Result<Layer> {
+        let bytes = serde_json::to_vec(config)?;
+        let digest = format!("sha256:{:x}", Sha256::digest(&bytes));
+        self.write_blob(&digest, bytes.as_slice())?;
+        Ok(Layer { media_type: MEDIA_CONFIG.into(), digest, size: bytes.len() as u64, name: None })
+    }
+
+    /// Puts `file`, kept elsewhere, into the store without copying it: as a
+    /// link named after `digest`, its SHA-256 (which isn't checked here). A
+    /// symbolic link, or on Windows, where making one needs a privilege, else a
+    /// hard one (same drive only). Deleting the model removes just the link.
+    pub fn link_blob(&self, digest: &str, file: &Path) -> Result<PathBuf> {
+        let target = std::path::absolute(file)?;
+        let size = fs::metadata(&target).with_context(|| format!("reading {}", target.display()))?.len();
+        let dest = self.blob_dest(digest)?;
+        if self.has_blob(digest, size)? {
+            return Ok(dest);
+        }
+        // What is there now is a link to a file that moved or changed.
+        if fs::symlink_metadata(&dest).is_ok() {
+            fs::remove_file(&dest).with_context(|| format!("replacing {}", dest.display()))?;
+        }
+        let dir = dest.parent().unwrap();
+        fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&target, &dest);
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(&target, &dest).or_else(|_| fs::hard_link(&target, &dest));
+        made.with_context(|| format!("linking {} to {}", dest.display(), target.display()))?;
         Ok(dest)
     }
 
@@ -512,10 +582,18 @@ impl LocalModel {
         v.get("architecture")?.as_str().map(str::to_owned)
     }
 
-    /// Path to the GGUF weights.
+    /// Path to the GGUF weights, or to the first file of a split model (see
+    /// [`LocalModel::model_parts`]).
     pub fn model_path(&self, store: &Store) -> Result<PathBuf> {
         let layer = self.manifest.layer(MEDIA_MODEL).context("manifest has no model layer")?;
         store.blob_path(&layer.digest)?.with_context(|| format!("model blob {} is missing", layer.digest))
+    }
+
+    /// Paths to the files after the first of a split model, in order (for
+    /// `gguf::GgufFile::open_split`); empty for a model in one file.
+    pub fn model_parts(&self, store: &Store) -> Result<Vec<PathBuf>> {
+        let parts = self.manifest.layers.iter().filter(|l| l.media_type == MEDIA_MODEL_PART);
+        parts.map(|l| store.blob_path(&l.digest)?.with_context(|| format!("model blob {} is missing", l.digest))).collect()
     }
 
     /// Path to the vision projector's GGUF (an image encoder kept beside the
@@ -564,11 +642,16 @@ impl LocalModel {
 
     /// The config blob (defaults if unreadable).
     pub fn config(&self, store: &Store) -> ImageConfig {
-        store
+        let mut config: ImageConfig = store
             .read_blob(&self.manifest.config.digest)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // Hugging Face says this of every model. The GGUF knows better.
+        if config.file_type == "unknown" {
+            config.file_type.clear();
+        }
+        config
     }
 }
 
@@ -593,6 +676,31 @@ mod tests {
         let store = Store { root: d.join("store"), extra_roots: Vec::new(), origin: Origin::Flag };
         assert!(store.writable());
         store.check_writable("download into").unwrap();
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_blobs_leave_the_file_alone() {
+        let d = scratch("link");
+        let store = Store { root: d.join("store"), extra_roots: Vec::new(), origin: Origin::Flag };
+        let digest = |c: char| format!("sha256:{}", c.to_string().repeat(64));
+        let (old, new) = (d.join("old.gguf"), d.join("new.gguf"));
+        fs::write(&old, b"weights").unwrap();
+        fs::write(&new, b"weights").unwrap();
+        store.link_blob(&digest('a'), &old).unwrap();
+        assert!(store.has_blob(&digest('a'), 7).unwrap());
+        assert_eq!(store.read_blob(&digest('a')).unwrap(), b"weights");
+        // The file moved: linking it again repairs the link.
+        fs::remove_file(&old).unwrap();
+        assert!(!store.has_blob(&digest('a'), 7).unwrap());
+        store.link_blob(&digest('a'), &new).unwrap();
+        assert!(store.has_blob(&digest('a'), 7).unwrap());
+        // Nothing refers to it: pruned, without touching the file.
+        store.prune_blobs().unwrap();
+        assert!(store.blob_path(&digest('a')).unwrap().is_none());
+        assert_eq!(fs::read(&new).unwrap(), b"weights");
+        assert!(store.link_blob(&digest('b'), &old).is_err());
         fs::remove_dir_all(&d).unwrap();
     }
 

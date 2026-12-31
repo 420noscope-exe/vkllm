@@ -440,6 +440,12 @@ impl Recorder {
         if !self.hold_splits {
             self.submit_held()?;
         }
+        self.next_cmd()
+    }
+
+    /// Begins command buffer `cur` of the step (allocating it the first time).
+    fn next_cmd(&mut self) -> Result<()> {
+        let raw = &self.dev.raw;
         if self.cur == self.cmds.len() {
             let more = unsafe {
                 raw.allocate_command_buffers(
@@ -459,6 +465,38 @@ impl Recorder {
             )?
         };
         self.bound_pipeline = vk::Pipeline::null();
+        Ok(())
+    }
+
+    /// Makes everything recorded from here on wait for everything submitted
+    /// to this device's queue before it, by any recorder. Barriers are
+    /// otherwise tracked per recorder, so this is needed where one uses what
+    /// another writes (weights streamed in while a step is being recorded).
+    pub fn order(&mut self) -> Result<()> {
+        ensure!(self.state == State::Recording, "order() outside begin()/submit()");
+        self.barrier();
+        Ok(())
+    }
+
+    /// Submits what has been recorded so far, waits for it, and continues in
+    /// a new command buffer: for steps whose later parts depend on results
+    /// the CPU has to look at first. Those are host-visible on return.
+    pub fn sync(&mut self) -> Result<()> {
+        ensure!(self.state == State::Recording && !self.hold_splits, "sync() while recording ahead");
+        self.submit()?;
+        self.wait()?;
+        self.cur += 1;
+        self.submitted = self.cur;
+        self.next_cmd()?;
+        self.state = State::Recording;
+        // The wait belongs to no kernel.
+        if let Some(p) = &mut self.profiler
+            && p.used < p.capacity
+        {
+            unsafe { self.dev.raw.cmd_write_timestamp(self.cmd, vk::PipelineStageFlags::TOP_OF_PIPE, p.pool, p.used) };
+            p.used += 1;
+            p.labels.push("(waiting for the CPU)".to_owned());
+        }
         Ok(())
     }
 

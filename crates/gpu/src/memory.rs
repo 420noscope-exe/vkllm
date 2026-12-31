@@ -21,7 +21,9 @@ pub enum MemoryKind {
     /// visible (integrated GPUs, resizable BAR), which lets uploads skip staging.
     Device,
     /// System memory the GPU reads over the bus: staging buffers, inputs, and
-    /// the fallback for weights that don't fit in VRAM.
+    /// the fallback for weights that don't fit in VRAM. CPU-cached on NVIDIA
+    /// cards, because uncached memory was seen to go wrong there (see
+    /// `pick_type`).
     Host,
     /// System memory the CPU reads results back from (cached when possible).
     Readback,
@@ -260,7 +262,13 @@ fn pick_type(dev: &DeviceShared, type_bits: u32, kind: MemoryKind) -> Option<u32
                 if !visible || !flags.contains(F::HOST_COHERENT) {
                     continue;
                 }
-                1000 - if device_local { 500 } else { 0 }
+                // NVIDIA's uncached (write-combined) system memory isn't safe to
+                // rely on: with the 580.178.04 Linux driver, a Tesla P40 now and
+                // then read zeros in place of bytes the CPU had just written, in
+                // whole 64-byte cache lines, which silently corrupted weights and
+                // inputs (2026-12). Cached memory never did.
+                let cached = dev.info.vendor == crate::Vendor::Nvidia && flags.contains(F::HOST_CACHED);
+                1000 + if cached { 100 } else { 0 } - if device_local { 500 } else { 0 }
             }
             MemoryKind::Readback => {
                 if !visible {

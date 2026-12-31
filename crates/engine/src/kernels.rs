@@ -26,6 +26,7 @@ pub const GPU_TYPES: &[GgmlType] = &[
     GgmlType::Q4_K,
     GgmlType::Q5_K,
     GgmlType::Q6_K,
+    GgmlType::IQ2_XXS,
     GgmlType::IQ4_NL,
     GgmlType::MXFP4,
     GgmlType::NVFP4,
@@ -66,6 +67,13 @@ push_struct!(
     /// `rms_norm`: `rows` rows of `n` floats from float offset `x_off`;
     /// `add` 1 adds the result into the output instead of overwriting it.
     RmsParams { n: u32, rows: u32, x_off: u32, eps: f32, add: u32 });
+push_struct!(
+    /// `rms_resid`: `rows` rows of `n` floats.
+    RmsResidParams { n: u32, rows: u32, eps: f32 });
+push_struct!(
+    /// `rms_expert`: `pairs` rows of `n` floats; `list`: where the list of
+    /// them starts in the ids (`u32::MAX`: all, in order).
+    RmsExpertParams { n: u32, pairs: u32, eps: f32, list: u32 });
 push_struct!(
     /// `rope`: `n_tok` tokens of `n_heads` heads at positions `pos0..`; `mode`
     /// 0 adjacent pairs, 1 NeoX halves; `mscale`: YaRN magnitude scale.
@@ -196,10 +204,13 @@ push_struct!(
     /// `shexp_add`: adds a shared expert's output (`n_tok` rows of `n`) to
     /// the residual, gated per token by the sigmoid of `G[t * g_stride + g_off]`.
     ShexpAddParams { n_tok: u32, n: u32, g_stride: u32, g_off: u32 });
+/// What `qk_rope_store` divides values by with `vnorm` 2, so that the f16
+/// cache can hold ones of up to 16 million.
+pub const V_SCALE: f32 = 256.0;
 push_struct!(
     /// `qk_rope_store`: optional Q/K RMS norms (`norm`, `eps`), RoPE (as
     /// [`RopeParams`]), an optional weightless RMS norm of the values
-    /// (`vnorm`) and the K/V cache write (position p in slot p % `ctx`), for `n_tok` tokens.
+    /// (`vnorm` 1; 2 divides them by [`V_SCALE`]) and the K/V cache write (position p in slot p % `ctx`), for `n_tok` tokens.
     QkRopeParams {
     n_tok: u32, n_head: u32, n_kv: u32, head_dim: u32, n_rot: u32, pos0: u32, mode: u32, mscale: f32, ctx: u32, norm: u32, eps: f32,
     vnorm: u32,
@@ -502,6 +513,12 @@ pub struct Kernels {
     pub layer_norm: Kernel,
     /// RMS norm times weight.
     pub rms_norm: Kernel,
+    /// RMS norm times weight, added to an output that is scaled per channel
+    /// first (Ergo's residuals; [`RmsResidParams`]).
+    pub rms_resid: Kernel,
+    /// RMS norm of each expert's output with that expert's weights (Ergo;
+    /// [`RmsExpertParams`]).
+    pub rms_expert: Kernel,
     /// Standalone RoPE (the forward pass uses `qk_rope_store`).
     pub rope: Kernel,
     /// Standalone K/V cache write (the forward pass uses `qk_rope_store`).
@@ -947,6 +964,8 @@ impl Kernels {
             layer_norm: make(dev, "layer_norm", &[Read, Read, Write], size_of::<LayerNormParams>())?,
             ssm_norm: make(dev, "ssm_norm", &[ReadWrite, Read, Read], size_of::<SsmNormParams>())?,
             rms_norm: make(dev, "rms_norm", &[Read, Read, Write], size_of::<RmsParams>())?,
+            rms_resid: make(dev, "rms_resid", &[Read, Read, Read, ReadWrite], size_of::<RmsResidParams>())?,
+            rms_expert: make(dev, "rms_expert", &[ReadWrite, Read, Read], size_of::<RmsExpertParams>())?,
             rope: make(dev, "rope", &[ReadWrite, Read], size_of::<RopeParams>())?,
             kv_store: make(dev, "kv_store", &[Read, Read, Write, Write], size_of::<KvParams>())?,
             attn_scores: make(dev, "attn_scores", &[Read, Read, Write], size_of::<AttnParams>())?,
@@ -991,7 +1010,8 @@ impl Kernels {
     }
 
     /// Records expert matmuls for `p.pairs` (token, slot) pairs with one weight
-    /// chunk. `after_chunk`: an earlier chunk of the same tensor was just
+    /// chunk: the batch's first ones, or with flag 2 those listed in `ids`
+    /// from `p.e1` on. `after_chunk`: an earlier chunk of the same tensor was just
     /// recorded into the same `y`; the chunks write different pairs, so this
     /// one needs no barrier after it (a barrier per chunk cost generation
     /// about 3% on gemma4:26b and gpt-oss:20b with 64 MiB chunks, four GPUs).

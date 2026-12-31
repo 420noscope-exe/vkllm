@@ -36,7 +36,7 @@ pub(super) fn logits_stride(n_vocab: usize) -> usize {
 
 /// VRAM to keep free on the last device for the draft model at `path` (see
 /// [`LoadOptions::draft`]): its weights, ~5% for layout, and its buffers
-/// (64 MiB, or Inkling 2's draft's KV cache and scratch for a context of
+/// (64 MiB, or a DSpark draft's KV cache and scratch for a context of
 /// `n_ctx` and batches of `n_batch`); 0 for `None`.
 pub(super) fn reserve_bytes(path: Option<&std::path::Path>, n_ctx: usize, n_batch: usize) -> u64 {
     let Some(p) = path else { return 0 };
@@ -126,7 +126,7 @@ pub(super) fn load_tensors(dev: &Device, gguf: &GgufFile, names: &[String]) -> R
             upload(dev, &mut rec, &mut staging, p.ty, s, &mut buf).with_context(|| format!("uploading {}", p.name))?;
             chunks.push(Chunk { buf, row0, rows, d_off: repack::scale_offset_words(p.ty, row_blocks * rows as usize) });
         }
-        out.push((p.name.clone(), Tensor { ty: p.ty, k: p.k, rows_per_expert: p.rows_per_expert, chunks }));
+        out.push((p.name.clone(), Tensor { ty: p.ty, k: p.k, rows_per_expert: p.rows_per_expert, chunks, stream: None }));
     }
     Ok(out)
 }
@@ -139,7 +139,7 @@ impl Draft {
 }
 
 impl Model {
-    /// Whether a draft model (Gemma 4's or Inkling 2's, see `spark`) or a
+    /// Whether a draft model (Gemma 4's, or a DSpark one, see `spark`) or a
     /// multi-token prediction head (Nemotron 3.5's and Qwen 3.5/3.6's, see
     /// `mtp`) is loaded for speculative decoding.
     pub fn has_draft(&self) -> bool {
@@ -148,7 +148,7 @@ impl Model {
 
     /// Most tokens that can be drafted per step: [`MAX_DRAFT`],
     /// [`MTP_MAX_DRAFT`] with a multi-token prediction head, or a DSpark
-    /// block's (`dflash.block_size` − 1, 7 for Inkling 2).
+    /// block's (7 for Inkling 2, 8 for Ergo).
     pub fn max_draft(&self) -> usize {
         match self.shards.last().and_then(|s| s.spark.as_ref()) {
             Some(sp) => sp.max_draft(),
@@ -158,7 +158,7 @@ impl Model {
     }
 
     /// Loads a draft model onto the last device: Gemma 4's
-    /// (`gemma4-assistant` GGUF) or Inkling 2's (`dflash`, see `spark`).
+    /// (`gemma4-assistant` GGUF), or Inkling 2's or Ergo's (`dflash`, see `spark`).
     pub fn load_draft(&mut self, path: &std::path::Path) -> Result<()> {
         ensure!(self.draft_room, "it doesn't fit beside the model in VRAM, so no room was kept for it");
         let gguf = GgufFile::open(path)?;
@@ -320,7 +320,7 @@ impl Model {
         self.check_tokens(tokens)?;
         let n = tokens.len();
         ensure!(n <= MAX_DRAFT + 1 && n <= self.n_batch, "too many rows to verify ({n})");
-        ensure!(!self.has_spark() || n <= spark::MAX_BLOCK, "too many rows to verify ({n})");
+        ensure!(!self.has_spark() || n <= spark::MAX_ROWS, "too many rows to verify ({n})");
         ensure!((1..=TOP_K_MAX).contains(&k), "top-k of {k} is out of range");
         if self.has_nextn() {
             return self.nextn_verify(tokens, k);

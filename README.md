@@ -506,12 +506,13 @@ and proportional rope frequency factors, linear and YaRN rope scaling,
 GQA/MQA, partial rotary and per-layer head shapes are handled.
 
 Weight formats with GPU kernels: F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0,
-Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ4_NL, MXFP4, NVFP4 (all Ollama
+Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ4_NL, IQ4_XS, MXFP4, NVFP4 (all Ollama
 `Q*_K_M/S`, `Q4_0`, `Q8_0`, `F16` and gpt-oss tags, inkling-2-mini's IQ4_NL
 and Ergo's IQ2_XXS experts), plus vkllm's own Q8_A for image models' MLX 8-bit
-weights. Other IQ* formats (IQ1, IQ2_XS, IQ3, IQ4_XS) are not supported yet.
+weights. Other IQ* formats (IQ1, IQ2_XS, IQ3) are not supported yet.
 Models split into several GGUF files (`…-00001-of-00007.gguf`) load from the
-first one, and `pull` and `link` take them as one model.
+first one, and `pull` (from Hugging Face and Ollama's registry) and `link` take
+them as one model.
 
 qwen3moe, gpt-oss, gemma3 and both Nemotron-H variants are checked against
 the CPU reference on their real weights (a few layers, see Testing).
@@ -590,7 +591,7 @@ What the engine does for speed:
   (`VKLLM_SMALL_MATMUL=<n>` moves the cut-off, 0 turns it off);
 * on GPUs with hardware 8-bit dot products (NVIDIA Pascal and newer, see
   `vkllm devices -v`), prompt batches over Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K,
-  Q6_K, IQ4_NL, MXFP4, NVFP4 and Q8_A weights use 8-bit integer matmuls instead: the
+  Q6_K, IQ4_NL, IQ4_XS, MXFP4, NVFP4 and Q8_A weights use 8-bit integer matmuls instead: the
   activations are quantized to int8 per 32 values (like llama.cpp's Q8_1) and
   the weights decoded to int8 sub-blocks (`VKLLM_INT8=0` turns this off, `=1`
   forces it where the dot product is only emulated, which is much slower).

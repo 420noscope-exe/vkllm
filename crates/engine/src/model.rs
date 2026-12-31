@@ -2506,7 +2506,7 @@ impl Shard {
 /// staging buffer in GPU layout (larger than the file's for widened formats).
 fn staging_blocks(ty: GgmlType, n_blocks: usize) -> usize {
     let g = repack::scale_group(ty);
-    let per_block = ty.block_bytes().max(repack::part_bytes(ty, 1).0);
+    let per_block = ty.block_bytes().max(repack::part_bytes(ty, 1).0 + repack::scale_size(ty));
     ((STAGING_BYTES / per_block).max(g) / g * g).min(n_blocks.max(1))
 }
 
@@ -3372,7 +3372,7 @@ mod tests {
     #[test]
     fn staged_pieces_fit_the_staging_buffer() {
         use gguf::GgmlType::*;
-        for ty in [F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ4_NL, MXFP4, NVFP4, Q8_A] {
+        for ty in [F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ4_NL, IQ4_XS, MXFP4, NVFP4, Q8_A] {
             let n = staging_blocks(ty, usize::MAX / 1024);
             let (body, scales) = repack::part_bytes(ty, n);
             assert!(body + scales <= STAGING_BYTES + 4096, "{ty:?}: {n} blocks, {body} + {scales} bytes");

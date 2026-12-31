@@ -11,7 +11,7 @@ mod spirv {
     include!(concat!(env!("OUT_DIR"), "/spirv.rs"));
 }
 
-/// Weight formats the matmul kernels understand.
+/// Weight formats the matmul kernels run, some on another's (see [`kernel_type`]).
 pub const GPU_TYPES: &[GgmlType] = &[
     GgmlType::F32,
     GgmlType::F16,
@@ -28,10 +28,25 @@ pub const GPU_TYPES: &[GgmlType] = &[
     GgmlType::Q6_K,
     GgmlType::IQ2_XXS,
     GgmlType::IQ4_NL,
+    GgmlType::IQ4_XS,
     GgmlType::MXFP4,
     GgmlType::NVFP4,
     GgmlType::Q8_A,
 ];
+
+/// The format whose kernels run weights of `ty`: IQ4_XS is uploaded as IQ4_NL
+/// (see [`repack`](crate::repack)), every other format has its own.
+pub fn kernel_type(ty: GgmlType) -> GgmlType {
+    match ty {
+        GgmlType::IQ4_XS => GgmlType::IQ4_NL,
+        ty => ty,
+    }
+}
+
+/// The [`GPU_TYPES`] with kernels of their own (see [`kernel_type`]).
+pub fn kernel_types() -> impl Iterator<Item = GgmlType> {
+    GPU_TYPES.iter().copied().filter(|&ty| kernel_type(ty) == ty)
+}
 
 /// Marker for `#[repr(C)]` push-constant structs made only of 4-byte fields.
 ///
@@ -413,7 +428,8 @@ pub const Q8_TILE_TOKENS: u32 = 128;
 /// Most experts `moe_sort` can list (MAX_EXPERTS in the shader); models with
 /// more keep the per-pair expert products.
 pub const MOE_SORT_MAX_EXPERTS: usize = 1024;
-/// Weight formats with an 8-bit decoder for mul_mat_q8.
+/// Weight formats with an 8-bit decoder for mul_mat_q8 (IQ4_XS uses IQ4_NL's,
+/// see [`kernel_type`]).
 pub const Q8_TYPES: &[GgmlType] = &[GgmlType::Q4_0, GgmlType::Q4_1, GgmlType::Q5_0, GgmlType::Q5_1, GgmlType::Q8_0, GgmlType::Q4_K, GgmlType::Q6_K, GgmlType::IQ4_NL, GgmlType::MXFP4, GgmlType::NVFP4, GgmlType::Q8_A];
 /// [`MatParams::flags`] bit: add the bias buffer.
 pub const MAT_BIAS: u32 = 1;
@@ -753,12 +769,12 @@ impl Kernels {
 
     /// Rows per subgroup the matrix-vector kernels of `ty` use on large products.
     pub fn gemv_rows(&self, ty: GgmlType) -> u32 {
-        self.wide.get(&ty).map_or(1, |w| w.0)
+        self.wide.get(&kernel_type(ty)).map_or(1, |w| w.0)
     }
 
     fn set_rows(&mut self, dev: &Device, rows: u32) -> Result<()> {
         anyhow::ensure!(GEMV_ROWS.contains(&rows), "no matrix-vector kernels with {rows} rows per subgroup");
-        for &ty in GPU_TYPES {
+        for ty in kernel_types() {
             if rows == 1 {
                 self.wide.remove(&ty);
             } else {
@@ -776,7 +792,7 @@ impl Kernels {
         if self.forced || !dev.info().timestamps {
             return Ok(());
         }
-        let mut types: Vec<GgmlType> = types.iter().copied().filter(|t| GPU_TYPES.contains(t)).collect();
+        let mut types: Vec<GgmlType> = types.iter().copied().filter(|t| GPU_TYPES.contains(t)).map(kernel_type).collect();
         types.sort_by_key(|t| t.name());
         types.dedup();
         // About 24 MB of weights per product: large enough to stream from
@@ -900,7 +916,7 @@ impl Kernels {
         let mut mul_mat_vec_id = HashMap::new();
         let mut mul_mat_small = HashMap::new();
         let mut mul_mat_vec_mt = HashMap::new();
-        for &ty in GPU_TYPES {
+        for ty in kernel_types() {
             let suffix = ty.name().to_ascii_lowercase();
             mul_mat_vec.insert(ty, make(dev, &format!("mul_mat_vec_{suffix}"), &mat, size_of::<MatParams>())?);
             mul_mat.insert(ty, make(dev, &format!("mul_mat_{suffix}"), &mat, size_of::<MatParams>())?);
@@ -1031,7 +1047,7 @@ impl Kernels {
     ) -> Result<()> {
         let (k, rows) = match self.wide_for(ty, p.m, subgroup_size) {
             Some(w) => (&w.2, w.0),
-            None => (&self.mul_mat_vec_id[&ty], 1),
+            None => (&self.mul_mat_vec_id[&kernel_type(ty)], 1),
         };
         let groups = p.m.div_ceil(subgroups_per_wg(subgroup_size) * rows).min(65535);
         anyhow::ensure!(p.pairs <= 65535, "too many expert pairs in one batch");
@@ -1059,6 +1075,7 @@ impl Kernels {
         if rec.is_profiling() && std::env::var_os("VKLLM_PROFILE_SHAPES").is_some() {
             rec.label_suffix = Some(format!("{}x{}x{}", p.m, p.k, p.n));
         }
+        let ty = kernel_type(ty);
         if p.n == 1 {
             match self.wide_for(ty, p.m, subgroup_size) {
                 Some(wk) => gemv_dispatch(rec, &wk.1, wk.0, w, p, x, y, bias, subgroup_size),
@@ -1082,7 +1099,7 @@ impl Kernels {
         if !self.use_q8 || n <= self.small_tokens || k % 32 != 0 {
             return None;
         }
-        self.mul_mat_q8.get(&ty)
+        self.mul_mat_q8.get(&kernel_type(ty))
     }
 
     /// The 8-bit expert product kernel for `ty` if it should be used for a
@@ -1091,7 +1108,7 @@ impl Kernels {
         if n_expert > MOE_SORT_MAX_EXPERTS {
             return None;
         }
-        self.q8_for(ty, n, k).and(self.mul_mat_id_q8.get(&ty))
+        self.q8_for(ty, n, k).and(self.mul_mat_id_q8.get(&kernel_type(ty)))
     }
 
     /// Lists `pairs` (token, slot) pairs by expert (`ids` gives each pair's)
@@ -1182,7 +1199,7 @@ impl Kernels {
     /// The multi-row kernels for `ty`, if it has them and a product of `m`
     /// rows gives them enough workgroups.
     fn wide_for(&self, ty: GgmlType, m: u32, subgroup_size: u32) -> Option<&(u32, Kernel, Kernel)> {
-        self.wide.get(&ty).filter(|w| m.div_ceil(subgroups_per_wg(subgroup_size) * w.0) >= self.wide_min_groups)
+        self.wide.get(&kernel_type(ty)).filter(|w| m.div_ceil(subgroups_per_wg(subgroup_size) * w.0) >= self.wide_min_groups)
     }
 }
 

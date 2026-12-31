@@ -70,6 +70,7 @@ fn random_weights(rng: &mut Rng, ty: GgmlType, n_elems: usize) -> Vec<u8> {
                 match ty {
                     GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q8_0 => put(0, rng.f() * 0.1),
                     GgmlType::IQ4_NL | GgmlType::IQ2_XXS => put(0, rng.f() * 0.01),
+                    GgmlType::IQ4_XS => put(0, rng.f() * 0.001),
                     GgmlType::Q4_1 | GgmlType::Q5_1 | GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q8_A => {
                         put(0, rng.f() * 0.1);
                         put(2, rng.f() * 0.1);
@@ -546,7 +547,7 @@ fn mixture_of_experts() {
     // Expert matmuls (with biases), split over two weight chunks (the second
     // recorded without a barrier), then the weighted sum.
     let gemv: Vec<Kernels> = engine::kernels::GEMV_ROWS.iter().map(|&r| Kernels::with_gemv_rows(&dev, r).unwrap()).collect();
-    let types = [GgmlType::MXFP4, GgmlType::NVFP4, GgmlType::IQ4_NL, GgmlType::Q4_K, GgmlType::Q5_0, GgmlType::Q8_0, GgmlType::F16];
+    let types = [GgmlType::MXFP4, GgmlType::NVFP4, GgmlType::IQ4_NL, GgmlType::IQ4_XS, GgmlType::Q4_K, GgmlType::Q5_0, GgmlType::Q8_0, GgmlType::F16];
     for (ty, kernels) in types.into_iter().flat_map(|t| gemv.iter().map(move |kn| (t, kn))) {
         let k = match ty.block_size() {
             256 => 256,
@@ -888,6 +889,7 @@ fn matmul_q8_formats() {
         }
         Err(_) => engine::kernels::Q8_TYPES
             .iter()
+            .chain(&[GgmlType::IQ4_XS])
             .map(|&ty| (ty, 200, if ty.block_size() >= 64 { 768 } else { 160 }, vec![33, 130, 257]))
             .collect(),
     };
@@ -902,7 +904,7 @@ fn matmul_q8_formats() {
         let d_off = repack::scale_offset_words(ty, nb);
         let bias: Vec<f32> = (0..m).map(|_| rng.f()).collect();
         let bias_buf = host_buf(&dev, &f32_bytes(&bias));
-        let kern = &kernels.mul_mat_q8[&ty];
+        let kern = &kernels.mul_mat_q8[&engine::kernels::kernel_type(ty)];
         for &n in &ns {
             let x: Vec<f32> = (0..n * k).map(|_| rng.f() * 4.0).collect();
             // The activations as the GPU quantizes them (round half to even, like WGSL).
@@ -995,7 +997,7 @@ fn mixture_of_experts_q8() {
         .collect();
     let ib = host_buf(&dev, &ids.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
     let route = host_buf(&dev, &vec![0u8; (n_expert + 1 + pairs) * 4]);
-    for &ty in engine::kernels::Q8_TYPES {
+    for &ty in engine::kernels::Q8_TYPES.iter().chain(&[GgmlType::IQ4_XS]) {
         let k = match ty.block_size() {
             256 => 512,
             64 => 192,
@@ -1016,7 +1018,7 @@ fn mixture_of_experts_q8() {
                 (e0, e1, host_buf(&dev, &packed), repack::scale_offset_words(ty, nb))
             })
             .collect();
-        let kern = &kernels.mul_mat_id_q8[&ty];
+        let kern = &kernels.mul_mat_id_q8[&engine::kernels::kernel_type(ty)];
         for x_div in [kx, 1] {
             let rows = pairs / x_div;
             let x: Vec<f32> = (0..rows * k).map(|_| rng.f() * 4.0).collect();

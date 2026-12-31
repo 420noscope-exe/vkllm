@@ -590,10 +590,12 @@ impl LocalModel {
     }
 
     /// Paths to the files after the first of a split model, in order (for
-    /// `gguf::GgufFile::open_split`); empty for a model in one file.
+    /// `gguf::GgufFile::open_split`); empty for a model in one file. They are
+    /// [`MEDIA_MODEL_PART`] layers in our own manifests; Ollama's have a
+    /// [`MEDIA_MODEL`] layer for every file, the first file's first.
     pub fn model_parts(&self, store: &Store) -> Result<Vec<PathBuf>> {
-        let parts = self.manifest.layers.iter().filter(|l| l.media_type == MEDIA_MODEL_PART);
-        parts.map(|l| store.blob_path(&l.digest)?.with_context(|| format!("model blob {} is missing", l.digest))).collect()
+        let files = self.manifest.layers.iter().filter(|l| matches!(l.media_type.as_str(), MEDIA_MODEL | MEDIA_MODEL_PART));
+        files.skip(1).map(|l| store.blob_path(&l.digest)?.with_context(|| format!("model blob {} is missing", l.digest))).collect()
     }
 
     /// Path to the vision projector's GGUF (an image encoder kept beside the
@@ -701,6 +703,38 @@ mod tests {
         assert!(store.blob_path(&digest('a')).unwrap().is_none());
         assert_eq!(fs::read(&new).unwrap(), b"weights");
         assert!(store.link_blob(&digest('b'), &old).is_err());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn files_of_split_models() {
+        let d = scratch("split");
+        let store = Store { root: d.join("store"), extra_roots: Vec::new(), origin: Origin::Flag };
+        let blob = |c: char| format!("sha256:{}", c.to_string().repeat(64));
+        fs::create_dir_all(d.join("store/blobs")).unwrap();
+        for c in ['a', 'b', 'c', 'd'] {
+            fs::write(store.blob_dest(&blob(c)).unwrap(), [c as u8]).unwrap();
+        }
+        let files = |layers: &[(&str, char)]| {
+            let layer = |&(media, c): &(&str, char)| Layer { media_type: media.into(), digest: blob(c), size: 1, name: None };
+            let manifest = Manifest { schema_version: 2, media_type: String::new(), config: layer(&(MEDIA_CONFIG, 'd')), layers: layers.iter().map(layer).collect() };
+            let name = ModelName::parse("m").unwrap();
+            store.write_manifest(&name, &manifest).unwrap();
+            let m = store.get(&name).unwrap().unwrap();
+            let read = |p: PathBuf| fs::read_to_string(p).unwrap();
+            (read(m.model_path(&store).unwrap()), m.model_parts(&store).map(|v| v.into_iter().map(read).collect::<String>()))
+        };
+        let (one, parts) = files(&[(crate::MEDIA_PROJECTOR, 'd'), (MEDIA_MODEL, 'a')]);
+        assert_eq!((one.as_str(), parts.unwrap().as_str()), ("a", ""));
+        // Ollama's registry gives every file the same type, vkllm all but the first its own.
+        for rest in [MEDIA_MODEL, MEDIA_MODEL_PART] {
+            let (first, parts) = files(&[(MEDIA_MODEL, 'b'), (rest, 'a'), (crate::MEDIA_PROJECTOR, 'd'), (rest, 'c')]);
+            assert_eq!((first.as_str(), parts.unwrap().as_str()), ("b", "ac"));
+        }
+        // A file that isn't there is named.
+        fs::remove_file(store.blob_dest(&blob('c')).unwrap()).unwrap();
+        let (_, parts) = files(&[(MEDIA_MODEL, 'b'), (MEDIA_MODEL, 'c')]);
+        assert!(parts.unwrap_err().to_string().contains(&blob('c')));
         fs::remove_dir_all(&d).unwrap();
     }
 
